@@ -44,3 +44,10 @@ See [browser-setup.md](browser-setup.md) for configuring Antigravity, Playwright
 
 ## 4. AI Subscription Headroom & Provider Load Balancing
 Never burn an AI subscription window to `0%` remaining or spill into paid overage credits during autonomous waves. Before launching multi-worker runs, run `genealogy subscriptions recommend` (hard cap `90%` preserving `>= 10%` interactive reserve, soft-throttle at `80%`, zero paid credit spillover) and shift Plane 2 focus to whichever healthy provider has the most headroom (e.g., moving focus to Gemini when Codex is full/throttled). See [parallel-scaling.md](parallel-scaling.md).
+
+## 5. Optional: Shared Open Records
+
+[OpenAncestry](https://openancestry.org) is an open database of historical record readings, so different families don't have to read the same pages again.
+
+- **Search** needs no account: `https://openancestry.org/api/search?name=<name>&place=<place>` ([API and MCP](https://openancestry.org/api.md)). It sends the name and place to the site, so never search for living people. It is new and small, so a miss proves nothing. Treat results as leads and open the cited scan.
+- **Publish** after the archive owner says yes once, then at the end of every wave. Never publish living people, family recollections, private files, or Ancestry or FamilySearch content. Full rules are in the archive's `AGENTS.md`; format: <https://openancestry.org/agent.md>.
