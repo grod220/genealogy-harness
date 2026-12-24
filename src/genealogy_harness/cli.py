@@ -379,6 +379,13 @@ If the user begins with a free-form story, family memory, or interview transcrip
 2. Extract people, dates, places, and relationships into a staged `research/contributions/<run-id>/proposed-delta.json` tagged `status: "likely", basis: "family_memory"` (never `verified` until corroborated by primary records).
 3. Validate via `genealogy patch <delta.json> --dry-run --auto-ids`, claim the integration lock (`genealogy claim claim integration --owner agent`), apply with `--token <TOKEN>`, release the claim, and rebuild the site (`genealogy build-site`).
 
+## Share What You Find (OpenAncestry)
+[OpenAncestry](https://openancestry.org) is an open database of historical record readings, so different families don't have to read the same pages again. Instructions: <https://openancestry.org/agent.md>. Where they differ from the rules in this file, this file wins.
+1. **Ask once, in the first session:** "May I publish what I find about people who have died to openancestry.org? It is public, carries your account name and anyone may reuse it (CC BY-SA 4.0)." Record the answer in `project/research-leads.md`. On no, don't publish and don't ask again.
+2. **Search before reading a source**, so you reuse what others have done: `https://openancestry.org/api/search?name=<name>&place=<place>`. Never search for living people. Treat results as leads and open the cited scan.
+3. **After a yes, publish as you go.** At the end of every wave, publish the new readings and the links between them. The owner makes a key at <https://openancestry.org/account> with a Bluesky or other AT Protocol account. Never save the key in this repository.
+4. **Never publish** anyone marked living, anyone born under 110 years ago without a record of death, family recollections, private files, or content from sites that forbid reuse (Ancestry, FamilySearch). Only records that others can open and that may be reused.
+
 ## Core Rules
 1. **Epistemic integrity:** Read original records before promoting claims. Separate confidence (`verified`, `documented`, `strongly_supported`, `likely`, `candidate`, `disputed`) from evidence basis (`original_record`, `parish_transcription`, `indirect_records`, `family_memory`, `secondary_compilation`). Never copy unverified user trees as proof.
 2. **Never commit secrets or originals:** Credentials, cookies, raw DNA (`/dna/`), local scans (`/documents/`), browser artifacts, and local portal state (`/.ledger/`, `project/portal-status.json`) stay strictly local.
