@@ -1,0 +1,2165 @@
+"""TTL-stamped portal health, rate-limit budget, and pre-flight checker for browser/API waves."""
+
+from __future__ import annotations
+
+import argparse
+from contextlib import contextmanager
+from datetime import date, datetime, timedelta, timezone
+import json
+import os
+from pathlib import Path
+import re
+import sys
+from typing import Iterator
+from urllib.parse import urlparse
+from uuid import uuid4
+
+from genealogy_harness.config import (
+    load_local_portals as _load_local_portals,
+    parse_subscription_expiry as _parse_subscription_expiry,
+    resolve_archive_root as _resolve_archive_root,
+)
+from genealogy_harness.filelock import exclusive_lock as _exclusive_lock
+ROOT = _resolve_archive_root()
+def shared_path(path: Path) -> Path:
+    path = Path(path).resolve()
+    if path.parts[-2:] == ("project", "portal-status.json") and (path.parents[1] / ".git").is_file():
+        from genealogy_harness.engine.blackboard import git_common_dir
+        common = git_common_dir(path.parents[1])
+        if not common.is_dir():
+            raise RuntimeError("Cannot locate common portal state")
+        return common.resolve().parent / "project/portal-status.json"
+    return path
+
+
+DEFAULT_PATH = shared_path(ROOT / "project/portal-status.json")
+VALID_STATUSES = {"ok", "turnstile", "auth_expired", "down", "rate_limited", "blocked"}
+BLOCKING_STATUSES = {"turnstile", "auth_expired", "down", "rate_limited", "blocked"}
+# Portals where "blocked" usually means one restricted film/image, not the site.
+# Recording a site-wide block there requires an explicit --site-wide flag.
+FILM_LEVEL_BLOCK_ORIGINS = {"familysearch.org", "ancestry.com"}
+OVERNIGHT_SKIP_ORIGINS = {
+    "newspapers.com",
+    "babel.hathitrust.org",
+    "cdnc.ucr.edu",
+    "gedmatch.com",
+    "you.23andme.com",
+}
+
+ORIGIN_ALIASES: dict[str, str] = {
+    "gedmatch": "gedmatch.com",
+    "www.gedmatch.com": "gedmatch.com",
+    "app.gedmatch.com": "gedmatch.com",
+    "beta.gedmatch.com": "gedmatch.com",
+    "genesis.gedmatch.com": "gedmatch.com",
+    "familysearch": "familysearch.org",
+    "www.familysearch.org": "familysearch.org",
+    "ident.familysearch.org": "familysearch.org",
+    "ancestry": "ancestry.com",
+    "www.ancestry.com": "ancestry.com",
+    "newspapers": "newspapers.com",
+    "www.newspapers.com": "newspapers.com",
+    "go.newspapers.com": "newspapers.com",
+    "23andme": "you.23andme.com",
+    "23andme.com": "you.23andme.com",
+    "www.23andme.com": "you.23andme.com",
+    "auth.23andme.com": "you.23andme.com",
+    "archion": "archion.de",
+    "www.archion.de": "archion.de",
+    "fold3": "fold3.com",
+    "www.fold3.com": "fold3.com",
+    "img.fold3.com": "fold3.com",
+    "familytreedna": "familytreedna.com",
+    "www.familytreedna.com": "familytreedna.com",
+    "my.familytreedna.com": "familytreedna.com",
+}
+
+RATE_POLICIES: dict[str, dict] = {
+    "gedmatch.com": {
+        "max_concurrent": 1,
+        "max_queries_per_session": 12,
+        "max_queries_per_hour": 25,
+        "max_queries_per_day": 80,
+        "min_delay_seconds": 8,
+        "recommended_jitter_seconds": "8-14",
+        "session_cooldown_minutes": 5,
+        "cooldown_after_429_hours": 4,
+        "cooldown_after_turnstile_hours": 12,
+        "overnight_allowed": False,
+        "forbidden_patterns": [
+            "rapid sequential v_compare1.php One-to-One loops",
+            "rapid gen_search1.php GEDCOM search bursts",
+            "processing/status polling loops",
+            "multiple open GEDmatch tabs or parallel sessions",
+            "non-browser curl/Python API or cookie-replay requests",
+            "chaining GEDCOM/pedigree_graph.php or GEDCOM/pedigree_text.php on HIDDEN/privatized roots",
+        ],
+    },
+    "you.23andme.com": {
+        "max_concurrent": 1,
+        "max_queries_per_session": 20,
+        "max_queries_per_hour": 40,
+        "max_queries_per_day": 120,
+        "min_delay_seconds": 5,
+        "recommended_jitter_seconds": "5-9",
+        "session_cooldown_minutes": 5,
+        "cooldown_after_429_hours": 3,
+        "cooldown_after_turnstile_hours": 12,
+        "overnight_allowed": False,
+        "forbidden_patterns": [
+            "scraping match lists instead of querying local dna/ exports",
+            "private API or cookie-replay scripts",
+        ],
+    },
+    "familysearch.org": {
+        "max_concurrent": 1,
+        "max_queries_per_session": 60,
+        "max_queries_per_hour": 300,
+        "max_queries_per_day": 3000,
+        "min_delay_seconds": 1.0,
+        "recommended_jitter_seconds": "1-2.5",
+        "session_cooldown_minutes": 0,
+        "cooldown_after_429_hours": 1,
+        "cooldown_after_429_minutes": [10, 30, 120, 360],
+        "cooldown_after_turnstile_hours": 2,
+        "cooldown_after_turnstile_minutes": [30, 120, 720, 4320],
+        "overnight_allowed": True,
+        "forbidden_patterns": [
+            "two concurrent browser shards on the same OAuth session (kicks back to ident.familysearch.org)",
+            "multi-clause OR queries or <4s pacing on Full-Text Search",
+        ],
+    },
+    "ancestry.com": {
+        "max_concurrent": 1,
+        "max_queries_per_session": 50,
+        "max_queries_per_hour": 300,
+        "max_queries_per_day": 2500,
+        "min_delay_seconds": 1.5,
+        "recommended_jitter_seconds": "1.5-3.5",
+        "session_cooldown_minutes": 0,
+        "cooldown_after_429_hours": 1,
+        "cooldown_after_429_minutes": [10, 30, 120, 360],
+        "cooldown_after_turnstile_hours": 2,
+        "cooldown_after_turnstile_minutes": [30, 120, 720, 4320],
+        "overnight_allowed": True,
+        "forbidden_patterns": [
+            "2+ concurrent Ancestry browser shards sharing IP/session (triggers HTTP 429 on www.ancestry.com/search/)",
+            "concurrent yearbook viewers across multiple tabs",
+            "hand-assembling double-underscore location URL parameters such as birth=1890__example+place (HTTP 500)",
+        ],
+    },
+    "newspapers.com": {
+        "max_concurrent": 1,
+        "max_queries_per_session": 25,
+        "max_queries_per_hour": 100,
+        "max_queries_per_day": 600,
+        "min_delay_seconds": 2.5,
+        "recommended_jitter_seconds": "2.5-5",
+        "session_cooldown_minutes": 1,
+        "cooldown_after_429_hours": 2,
+        "cooldown_after_429_minutes": [15, 45, 180, 360],
+        "cooldown_after_turnstile_hours": 6,
+        "overnight_allowed": False,
+        "forbidden_patterns": [
+            "Turnstile bypass or unattended overnight runs",
+        ],
+    },
+    "archion.de": {
+        "max_concurrent": 1,
+        "max_queries_per_session": 40,
+        "max_queries_per_hour": 180,
+        "max_queries_per_day": 1500,
+        "min_delay_seconds": 1.5,
+        "recommended_jitter_seconds": "1.5-3.5",
+        "session_cooldown_minutes": 1,
+        "cooldown_after_429_hours": 2,
+        "cooldown_after_429_minutes": [15, 45, 180, 360],
+        "cooldown_after_turnstile_hours": 4,
+        "cooldown_after_turnstile_minutes": [30, 120, 720, 4320],
+        "overnight_allowed": True,
+        "forbidden_patterns": [
+            "scripting private tile endpoints",
+        ],
+    },
+    "fold3.com": {
+        "max_concurrent": 1,
+        "max_queries_per_session": 25,
+        "max_queries_per_hour": 100,
+        "max_queries_per_day": 500,
+        "min_delay_seconds": 2.5,
+        "recommended_jitter_seconds": "2.5-5",
+        "session_cooldown_minutes": 1,
+        "cooldown_after_429_hours": 2,
+        "cooldown_after_429_minutes": [15, 45, 180, 360],
+        "cooldown_after_turnstile_hours": 6,
+        "overnight_allowed": True,
+        "forbidden_patterns": [
+            "cookie-replay or private endpoint scraping",
+            "downloading or tile-scraping images from img.fold3.com (HTTP 500 / CORS WildcardOriginNotAllowed)",
+        ],
+    },
+    "familytreedna.com": {
+        "max_concurrent": 1,
+        "max_queries_per_session": 20,
+        "max_queries_per_hour": 60,
+        "max_queries_per_day": 200,
+        "min_delay_seconds": 4,
+        "recommended_jitter_seconds": "4-7",
+        "session_cooldown_minutes": 5,
+        "cooldown_after_429_hours": 3,
+        "cooldown_after_turnstile_hours": 12,
+        "overnight_allowed": False,
+        "forbidden_patterns": [
+            "rapid match pagination bursts",
+        ],
+    },
+    "data.matricula-online.eu": {
+        "max_concurrent": 1,
+        "max_queries_per_session": 50,
+        "max_queries_per_hour": 150,
+        "max_queries_per_day": 450,
+        "min_delay_seconds": 1.5,
+        "recommended_jitter_seconds": "1.5-3.0",
+        "session_cooldown_minutes": 1,
+        "cooldown_after_429_hours": 2,
+        "cooldown_after_429_minutes": [15, 45, 180, 360],
+        "cooldown_after_turnstile_hours": 4,
+        "overnight_allowed": True,
+        "forbidden_patterns": [
+            "parallel tile scraping",
+        ],
+    },
+    "szukajwarchiwach.gov.pl": {
+        "max_concurrent": 1,
+        "max_queries_per_session": 50,
+        "max_queries_per_hour": 150,
+        "max_queries_per_day": 450,
+        "min_delay_seconds": 1.5,
+        "recommended_jitter_seconds": "1.5-3.0",
+        "session_cooldown_minutes": 1,
+        "cooldown_after_429_hours": 2,
+        "cooldown_after_429_minutes": [15, 45, 180, 360],
+        "cooldown_after_turnstile_hours": 4,
+        "overnight_allowed": True,
+        "forbidden_patterns": [
+            "automated non-browser scraping (Incapsula on www host)",
+        ],
+    },
+}
+
+PRIORITY_AUTH_PORTALS: tuple[tuple[str, str, str], ...] = (
+    ("familysearch.org", "FamilySearch", "https://www.familysearch.org/en/search/"),
+    ("archion.de", "Archion", "https://www.archion.de/en/"),
+    ("ancestry.com", "Ancestry", "https://www.ancestry.com/search/"),
+    ("newspapers.com", "Newspapers.com", "https://www.newspapers.com/search/"),
+    ("gpa.eastview.com", "GPA EastView", "https://gpa.eastview.com/"),
+)
+
+DNA_AUTH_PORTALS: tuple[tuple[str, str, str], ...] = (
+    ("you.23andme.com", "23andMe", "https://you.23andme.com/"),
+    ("gedmatch.com", "GEDmatch", "https://www.gedmatch.com/"),
+    ("familytreedna.com", "FamilyTreeDNA", "https://www.familytreedna.com/"),
+)
+
+
+def auth_preflight(
+    path: Path = DEFAULT_PATH,
+    *,
+    include_dna: bool = False,
+    stale_ok_hours: float | None = None,
+    stale_auth_hours: float = 1.0,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """Check auth status of priority portals right before a run starts.
+
+    Returns structured `action_required`, `verify_live`, `deferred`, and `ready` lists so
+    the agent can immediately tell the user on turn 1 whether any portal login
+    action item exists before launching an overnight/timed run.
+    """
+    now_dt = now or datetime.now(timezone.utc)
+    targets = list(PRIORITY_AUTH_PORTALS) + (list(DNA_AUTH_PORTALS) if include_dna else [])
+    origins = [o for o, _, _ in targets]
+    ev = evaluate_portals(origins=origins, path=path, now=now_dt)
+    data = load_status(path)
+    raw_portals = data.get("portals", {})
+
+    by_origin: dict[str, dict[str, Any]] = {}
+    for item in ev["needs_user"]:
+        by_origin[normalize_origin(item["origin"])] = item
+    for item in ev["recheck_due"]:
+        by_origin.setdefault(normalize_origin(item["origin"]), {"status": item["kind"]})
+
+    action_required: list[dict[str, Any]] = []
+    verify_live: list[dict[str, Any]] = []
+    deferred: list[dict[str, Any]] = []
+    ready: list[dict[str, Any]] = []
+
+    for origin, label, login_url in targets:
+        rec = raw_portals.get(origin) or {}
+        eval_row = by_origin.get(origin) or {}
+        eff_status = str(eval_row.get("status") or rec.get("status") or "unknown").lower()
+        note = str(eval_row.get("note") or rec.get("note") or "").strip()
+        checked_raw = str(rec.get("checked_utc") or "").strip()
+        age_hours: float | None = None
+        if checked_raw:
+            try:
+                checked_dt = datetime.fromisoformat(checked_raw.replace("Z", "+00:00"))
+                age_hours = round(max(0.0, (now_dt - checked_dt).total_seconds()) / 3600.0, 1)
+            except ValueError:
+                age_hours = None
+
+        entry = {
+            "origin": origin,
+            "label": label,
+            "login_url": login_url,
+            "status": eff_status,
+            "note": note,
+            "checked_age_hours": age_hours,
+        }
+        ttl_hours = float(rec.get("ttl_hours", 6.0) or 6.0)
+        eff_stale_ok = ttl_hours if stale_ok_hours is None else float(stale_ok_hours)
+        if eff_status in {"turnstile", "cooldown", "down", "rate_limited"}:
+            entry["cooldown_until_utc"] = eval_row.get("cooldown_until_utc") or rec.get("cooldown_until_utc")
+            entry["action"] = "Wait for the portal cooldown or availability to change"
+            deferred.append(entry)
+        elif eff_status == "turnstile_recheck":
+            entry["action"] = f"Run one live check on {login_url} after the expired security cooldown"
+            verify_live.append(entry)
+        elif eff_status in {"auth_expired", "blocked"}:
+            if age_hours is None or age_hours >= stale_auth_hours:
+                entry["action"] = (
+                    f"Run 1-probe live browser check on {login_url} before asking user "
+                    f"(cached {eff_status} is {age_hours if age_hours is not None else '?'}h old)"
+                )
+                verify_live.append(entry)
+            else:
+                entry["action"] = (
+                    f"Sign in to {label} at {login_url}"
+                    if eff_status == "auth_expired"
+                    else f"Clear {eff_status} check on {label} at {login_url}"
+                )
+                action_required.append(entry)
+        elif eff_status in {"auth_recheck", "down_recheck", "recheck", "unknown"} or (
+            eff_status == "ok" and (age_hours is None or age_hours >= eff_stale_ok)
+        ):
+            entry["action"] = f"Run 1-probe live browser auth check on {login_url}"
+            verify_live.append(entry)
+        else:
+            ready.append(entry)
+
+    return {
+        "checked_utc": now_dt.isoformat(),
+        "has_user_action": bool(action_required),
+        "action_required": action_required,
+        "verify_live": verify_live,
+        "deferred": deferred,
+        "ready": ready,
+    }
+
+
+def normalize_origin(origin_or_url: str) -> str:
+    raw = (origin_or_url or "").strip().lower()
+    if "://" in raw:
+        host = (urlparse(raw).hostname or "").lower()
+    else:
+        host = raw.split("/", 1)[0].split(":", 1)[0].lower()
+    return ORIGIN_ALIASES.get(host, host)
+
+
+def get_rate_policy(origin_or_url: str) -> dict | None:
+    canon = normalize_origin(origin_or_url)
+    pol = RATE_POLICIES.get(canon)
+    return dict(pol) if pol else None
+
+
+def _parse_iso(ts: str | None) -> datetime | None:
+    if not ts:
+        return None
+    try:
+        dt = datetime.fromisoformat(ts.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt
+    except ValueError:
+        return None
+
+
+WAIT_QUEUE_TTL_MINUTES = 60
+ANTI_CHAIN_YIELD_WINDOW_MINUTES = 15
+_KNOWN_SERVICE_PREFIXES = ("agy", "codex", "claude", "gemini", "bt")
+
+# TCP-style AIMD adaptive rate control (Jacobson 1988):
+# Run at full 1.0x speed normally; multiplicatively decrease on real 429/Turnstile hits;
+# additively recover back to 1.0x on each subsequent clean `ok` session.
+AIMD_DECREASE_FACTOR = 0.65
+AIMD_INCREASE_STEP = 0.20
+AIMD_MIN_SCALE = 0.35
+
+
+def _aimd_scale(rec: dict) -> float:
+    raw = rec.get("aimd_scale")
+    if raw is None:
+        return 1.0
+    try:
+        return max(AIMD_MIN_SCALE, min(1.0, round(float(raw), 2)))
+    except (TypeError, ValueError):
+        return 1.0
+
+
+def _rate_limit_cooldown_minutes(policy: dict, consecutive_hits: int) -> float:
+    """Progressive exponential backoff on consecutive HTTP 429s; falls back to cooldown_after_429_hours."""
+    schedule = policy.get("cooldown_after_429_minutes")
+    if isinstance(schedule, (list, tuple)) and schedule:
+        idx = min(max(1, int(consecutive_hits)) - 1, len(schedule) - 1)
+        return float(schedule[idx])
+    return float(policy.get("cooldown_after_429_hours", 6)) * 60.0
+
+
+def _service_of_owner(owner: str | None) -> str:
+    """Normalize an owner handle (e.g. 'agy-w1', 'codex-4h-foo') to its cooperating service key."""
+    raw = (owner or "").strip().lower()
+    if not raw:
+        return ""
+    head = re.split(r"[-_:/\s]+", raw, maxsplit=1)[0]
+    if head in _KNOWN_SERVICE_PREFIXES:
+        return head
+    return raw
+
+
+@contextmanager
+def _portal_status_lock(path: Path) -> Iterator[None]:
+    """Cooperative file lock guarding read-modify-write updates to portal-status.json across harnesses."""
+    path = shared_path(path)
+    lock_path = path.parent / f".{path.name}.lock"
+    with _exclusive_lock(lock_path):
+        yield
+
+
+def _prune_wait_queue(wait_queue: list[dict] | None, now: datetime) -> list[dict]:
+    if not isinstance(wait_queue, list):
+        return []
+    cutoff = now - timedelta(minutes=WAIT_QUEUE_TTL_MINUTES)
+    kept: list[dict] = []
+    seen: set[tuple[str, str]] = set()
+    for item in wait_queue:
+        if not isinstance(item, dict):
+            continue
+        ts = _parse_iso(item.get("ts_utc"))
+        if ts is None or ts < cutoff:
+            continue
+        owner = str(item.get("owner") or "").strip()
+        svc = str(item.get("service") or _service_of_owner(owner)).strip()
+        if not owner or not svc:
+            continue
+        key = (svc, owner)
+        if key in seen:
+            continue
+        seen.add(key)
+        kept.append({"owner": owner, "service": svc, "ts_utc": ts.isoformat(timespec="seconds")})
+    return kept
+
+
+def load_status(path: Path = DEFAULT_PATH) -> dict:
+    path = shared_path(path)
+    if not path.is_file():
+        template = path.parent / "portal-status.template.json"
+        if template.is_file():
+            try:
+                data = json.loads(template.read_text(encoding="utf-8"))
+                if isinstance(data, dict) and isinstance(data.get("portals"), dict):
+                    data.setdefault("schema_version", 1)
+                    data["updated_utc"] = datetime.now(timezone.utc).isoformat()
+                    return data
+            except (OSError, ValueError):
+                pass
+        return {"schema_version": 1, "updated_utc": datetime.now(timezone.utc).isoformat(), "portals": {}}
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def save_status(data: dict, path: Path = DEFAULT_PATH) -> None:
+    path = shared_path(path)
+    data["updated_utc"] = datetime.now(timezone.utc).isoformat()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.parent / f".{path.name}.{uuid4().hex}.tmp"
+    try:
+        tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def _prune_usage_log(usage_log: list[dict], now: datetime, keep_days: int = 7) -> list[dict]:
+    cutoff = now - timedelta(days=keep_days)
+    kept: list[dict] = []
+    for item in usage_log:
+        dt = _parse_iso(item.get("ts_utc"))
+        if dt is not None and dt >= cutoff:
+            kept.append(item)
+    return kept
+
+
+def _usage_totals(usage_log: list[dict], now: datetime) -> tuple[int, int]:
+    hour_cutoff = now - timedelta(hours=1)
+    day_cutoff = now - timedelta(hours=24)
+    last_hour = 0
+    last_24h = 0
+    for item in usage_log:
+        dt = _parse_iso(item.get("ts_utc"))
+        if dt is None:
+            continue
+        q = int(item.get("queries", 0))
+        if dt >= day_cutoff:
+            last_24h += q
+        if dt >= hour_cutoff:
+            last_hour += q
+    return last_hour, last_24h
+
+
+def render_prompt_guardrail(origin: str, max_queries: int, policy: dict, session_allowance: int | None = None) -> str:
+    """Return a concise, strict pacing contract block to paste into browser subagent prompts."""
+    canon = normalize_origin(origin)
+    delay = policy["min_delay_seconds"]
+    jitter = policy.get("recommended_jitter_seconds", f"{delay}-{delay + 7}")
+    forbidden = "; ".join(policy.get("forbidden_patterns", []))
+    lines = [
+        f"STRICT PORTAL RATE-LIMIT CONTRACT ({origin}):",
+        # `max_queries` is what THIS request reserved, which is 1 when the caller asked for
+        # no particular number (e.g. `portal_status.py budget`). Rendering that alone told
+        # workers they had a single query left on a portal that allowed sixty, and at least
+        # one wave under-researched because of it. Show the session allowance whenever it is
+        # larger than the reservation.
+        (
+            f"- Hard query cap for this entire session: <= {max_queries} tool/search submissions or pedigree page loads (dashboard check = 0)."
+            if not session_allowance or session_allowance <= max_queries
+            else (
+                f"- Query budget: this request reserved {max_queries}, but THIS SESSION IS ALLOWED UP TO {session_allowance} "
+                f"tool/search submissions or pedigree page loads (dashboard check = 0). Reserve what you will actually use: "
+                f"opening a record detail page is one of these and is usually worth it."
+            )
+        ),
+        f"- Mandatory human-paced throttle: wait at least {delay} seconds (prefer {jitter}s varied pause) BEFORE every navigation, form submission, or next-page click.",
+        f"- Single-tab serial access only (max_concurrent={policy['max_concurrent']}); NEVER open extra tabs or fire parallel requests.",
+        f"- Prefer single-page high-leverage views/exports; FORBIDDEN: {forbidden or 'automated polling or burst loops'}.",
+        "- IMMEDIATE HARD STOP: if you observe HTTP 429, HTTP 403, any rate-limit/bot/security banner, CAPTCHA/Turnstile, or repeated slow error, STOP IMMEDIATELY without retrying, do not refresh, and report the exact message so cooldown can be logged.",
+        "- NO BOT-CHECK REGEXES IN CLICK SCRIPTS (host static-filter guard): NEVER put anti-bot keywords (`turnstile`, `captcha`, `cloudflare`, `verify you are human`, `recaptcha`, `hcaptcha`) inside any Playwright `script` that calls `.click()` — the host static safety filter rejects `.click()` + those strings in 0ms before navigation as false-positive `BOT_CHECK_DETECTED`. Return plain `{status, url, title, text: bodyText.slice(0, 800)}` and inspect for challenges in your model turn.",
+        "- For an ordinary sign-in redirect, follow Portal sign-in recovery in project/agent-workflow.md.",
+    ]
+    if canon == "newspapers.com":
+        lines.append(
+            f"- Query boolean limit: Newspapers.com rejects >{NEWSPAPERS_MAX_OR_OPERATORS} OR operators "
+            f"('Keyword contains too many OR operators'); keep <={NEWSPAPERS_SAFE_OR_OPERATORS} OR clauses per query "
+            "(validate/split via `genealogy portals check-query`)."
+        )
+    elif canon == "fold3.com":
+        lines.append(
+            "- Image endpoint broken: `img.fold3.com` returns CORS `WildcardOriginNotAllowed` on DeepZoom viewer tiles "
+            "and HTTP 500 on JPG downloads. Use Fold3 ONLY for search/index & NARA catalog metadata discovery (publication/roll/page/URL); "
+            "NEVER attempt image downloads or tile scraping on `img.fold3.com` — pull scans from open NARA/Internet Archive or another mirror instead."
+        )
+    elif canon == "gedmatch.com":
+        lines.append(
+            "- Broken GEDCOM pedigree endpoints: NEVER chain `individual_detail` -> `GEDCOM/pedigree_graph.php` "
+            "(throws JS `apextree` `endsWith` TypeError) or `GEDCOM/pedigree_text.php` (returns server `(64) ERROR: Database read error` on privatized/HIDDEN roots such as `I01`); "
+            "inspect at most 1 GEDCOM detail page or pivot directly to `People Who Match Both` / `One-to-Many` / `Surname` search."
+        )
+    elif canon == "ancestry.com":
+        lines.extend(
+            [
+                "- Single-shard concurrency limit: run <= 1 Ancestry browser shard at a time "
+                "(2+ concurrent shards trigger shared-session HTTP 429 on `www.ancestry.com/search/`); "
+                "merge Ancestry search targets into 1 sequential shard and pace yearbook pagination.",
+                "- Search query URLs: Use the search form UI instead of hand-assembling double-underscore "
+                "location URL parameters (e.g., `birth=1890__example+place` triggers HTTP 500).",
+            ]
+        )
+    elif canon == "familysearch.org":
+        lines.extend(
+            [
+                "- Single-session concurrency limit: <= 1 FamilySearch browser shard at a time "
+                "(2 concurrent shards kick both back to `ident.familysearch.org`).",
+                "- Full-Text Search pacing: Keep FTS queries simple <= 2 terms, avoid multi-clause OR queries, "
+                "pace >= 4s between FTS calls.",
+                "- For an ordinary sign-in page at `ident.familysearch.org`, recover sign-in in the same session. "
+                "If recovery fails, report the catalog/film locator and actual images inspected "
+                "(zero if the viewer never opened) and record usage with `--status auth_expired`.",
+                "- `blob:` Download fallback: FamilySearch `?view=explore` and `?view=index` Download buttons "
+                "emit in-memory `blob:` URLs that may not write a native file in embedded browsers. "
+                "Click Download in case a direct file lands AND always capture clean zoomed full-page screenshots "
+                "of every positive primary record.",
+                "- Single-film 'Image Restricted' / 'unavailable for online viewing' notices are film-level offline walls ONLY: "
+                "NEVER record `--status blocked` on `familysearch.org` for a single restricted film (record `--status ok` and log "
+                "the restricted film in coverage/backlog so other FamilySearch films stay unblocked).",
+            ]
+        )
+    return "\n".join(lines)
+
+
+NEWSPAPERS_MAX_OR_OPERATORS = 4
+NEWSPAPERS_SAFE_OR_OPERATORS = 3
+_QUOTED_PHRASE_RE = re.compile(r'"[^"]*"')
+_STANDALONE_OR_RE = re.compile(r"(?<![A-Za-z0-9_])OR(?![A-Za-z0-9_])")
+
+
+def _mask_quoted_phrases(query: str) -> tuple[str, list[str]]:
+    phrases: list[str] = []
+
+    def _repl(match: re.Match[str]) -> str:
+        idx = len(phrases)
+        phrases.append(match.group(0))
+        return f"\x00Q{idx}\x00"
+
+    return _QUOTED_PHRASE_RE.sub(_repl, query), phrases
+
+
+def _unmask_quoted_phrases(text: str, phrases: list[str]) -> str:
+    for idx, phrase in enumerate(phrases):
+        text = text.replace(f"\x00Q{idx}\x00", phrase)
+    return text
+
+
+def count_newspapers_or_operators(query: str) -> int:
+    """Count standalone boolean `OR` operators outside double-quoted phrases."""
+    masked, _ = _mask_quoted_phrases((query or "").strip())
+    return len(_STANDALONE_OR_RE.findall(masked))
+
+
+def _split_top_level_or(masked: str) -> list[str]:
+    """Split a masked query string on `OR` operators at parenthesis depth 0."""
+    parts: list[str] = []
+    depth = 0
+    start = 0
+    i = 0
+    n = len(masked)
+    while i < n:
+        ch = masked[i]
+        if ch == "(":
+            depth += 1
+        elif ch == ")" and depth > 0:
+            depth -= 1
+        elif depth == 0 and masked[i : i + 2] == "OR":
+            prev_ok = i == 0 or not (masked[i - 1].isalnum() or masked[i - 1] == "_")
+            next_ok = i + 2 == n or not (masked[i + 2].isalnum() or masked[i + 2] == "_")
+            if prev_ok and next_ok:
+                parts.append(masked[start:i].strip())
+                i += 2
+                start = i
+                continue
+        i += 1
+    parts.append(masked[start:].strip())
+    return [p for p in parts if p]
+
+
+def _find_outer_or_groups(masked: str) -> list[tuple[int, int, str]]:
+    """Return `(start, end, inner)` spans for top-level parenthesized groups containing `OR`."""
+    groups: list[tuple[int, int, str]] = []
+    depth = 0
+    open_idx = -1
+    for idx, ch in enumerate(masked):
+        if ch == "(":
+            if depth == 0:
+                open_idx = idx
+            depth += 1
+        elif ch == ")" and depth > 0:
+            depth -= 1
+            if depth == 0 and open_idx >= 0:
+                inner = masked[open_idx + 1 : idx]
+                if _STANDALONE_OR_RE.search(inner):
+                    groups.append((open_idx, idx + 1, inner))
+                open_idx = -1
+    return groups
+
+
+def split_newspapers_query(query: str, *, max_or: int = NEWSPAPERS_SAFE_OR_OPERATORS) -> list[str]:
+    """Split a Newspapers.com boolean query so every chunk has `<= max_or` `OR` operators (FRIC-180)."""
+    if max_or < 0:
+        raise ValueError("max_or must be >= 0")
+    cleaned = re.sub(r"\s+", " ", (query or "").strip())
+    if not cleaned:
+        return []
+    if count_newspapers_or_operators(cleaned) <= max_or:
+        return [cleaned]
+
+    masked, phrases = _mask_quoted_phrases(cleaned)
+
+    def _split_masked(expr: str) -> list[str]:
+        expr = expr.strip()
+        total_ors = len(_STANDALONE_OR_RE.findall(expr))
+        if total_ors <= max_or:
+            return [expr]
+
+        top_terms = _split_top_level_or(expr)
+        if len(top_terms) > 1:
+            step = max(1, max_or + 1)
+            out: list[str] = []
+            for idx in range(0, len(top_terms), step):
+                joined = " OR ".join(top_terms[idx : idx + step])
+                out.extend(_split_masked(joined))
+            return out
+
+        groups = _find_outer_or_groups(expr)
+        if not groups:
+            return [expr]
+        # Pick the parenthesized group with the highest internal OR count
+        best = max(groups, key=lambda g: len(_STANDALONE_OR_RE.findall(g[2])))
+        g_start, g_end, g_inner = best
+        alts = _split_top_level_or(g_inner)
+        if len(alts) <= 1:
+            # Nested parentheses inside the group: split inner expression while preserving outer wrapper
+            prefix = expr[:g_start]
+            suffix = expr[g_end:]
+            out = []
+            for sub in _split_masked(g_inner):
+                wrapped = f"({sub})" if _STANDALONE_OR_RE.search(sub) else sub
+                out.extend(_split_masked(f"{prefix}{wrapped}{suffix}".strip()))
+            return out
+
+        group_ors = len(alts) - 1
+        other_ors = total_ors - group_ors
+        if other_ors < max_or:
+            chunk_size = (max_or - other_ors) + 1
+        else:
+            chunk_size = max(1, min(len(alts) - 1, (max_or // 2) + 1 if max_or >= 1 else 1))
+        prefix = expr[:g_start]
+        suffix = expr[g_end:]
+        out = []
+        for idx in range(0, len(alts), chunk_size):
+            chunk = alts[idx : idx + chunk_size]
+            frag = f"({' OR '.join(chunk)})" if len(chunk) > 1 else chunk[0]
+            candidate = re.sub(r"\s+", " ", f"{prefix}{frag}{suffix}".strip())
+            out.extend(_split_masked(candidate))
+        return out
+
+    raw_chunks = _split_masked(masked)
+    results: list[str] = []
+    for ch in raw_chunks:
+        restored = re.sub(r"\s+", " ", _unmask_quoted_phrases(ch, phrases)).strip()
+        if restored and restored not in results:
+            results.append(restored)
+    return results
+
+
+def validate_newspapers_query(
+    query: str,
+    *,
+    max_or: int = NEWSPAPERS_MAX_OR_OPERATORS,
+    split_max_or: int = NEWSPAPERS_SAFE_OR_OPERATORS,
+) -> dict:
+    """Validate a Newspapers.com query against the >4 OR limit and emit safe split queries if needed."""
+    cleaned = re.sub(r"\s+", " ", (query or "").strip())
+    or_count = count_newspapers_or_operators(cleaned)
+    valid = bool(cleaned) and or_count <= max_or
+    reason = None
+    if not cleaned:
+        reason = "empty query"
+    elif or_count > max_or:
+        reason = (
+            f"Query contains {or_count} OR operators (Newspapers.com rejects >{max_or} OR operators; "
+            f"split into <={split_max_or} OR clauses per query)"
+        )
+    suggested = [cleaned] if valid else split_newspapers_query(cleaned, max_or=split_max_or)
+    return {
+        "origin": "newspapers.com",
+        "query": cleaned,
+        "valid": valid,
+        "or_count": or_count,
+        "max_or": max_or,
+        "safe_split_max_or": split_max_or,
+        "reason": reason,
+        "suggested_queries": suggested,
+    }
+
+
+COOLDOWN_TIMER_GUIDANCE = (
+    "When waiting on a portal cooldown or overnight wakeup, ALWAYS schedule the timer with "
+    "TimerCondition='never' (NEVER 'any' while subagents are active) and verify active timers "
+    "via manage_task(action='list') before ending the turn (FRIC-307)."
+)
+
+_BROWSER_PIPE_ERROR_RE = re.compile(
+    r"(?:"
+    r"native\s+pipe(?:\s+path)?(?:\s+is)?\s+unavailable|"
+    r"in[- ]app\s+browser.*unavailable|"
+    r"cua\s+iab.*(?:unavailable|failed|could\s+not\s+open)|"
+    r"conversation\s+is\s+not\s+open\s+in\s+any\s+hub\s+window|"
+    r"browser\s+adapter.*(?:pipe|unavailable)|"
+    r"failed\s+to\s+start\s+helper.*(?:no such file or directory|ENOENT)|"
+    r"broken\s+pipe.*browser"
+    r")",
+    re.I,
+)
+
+_CHROME_STATE_CHANGED_RE = re.compile(
+    r"(?:"
+    r"changed[- ]app(?:\s+state)?|"
+    r"user\s+changed\s+the\s+app|"
+    r"native\s+chrome.*(?:state\s+changed|rejected|window\s+changed)|"
+    r"desktop\s+chrome.*changed|"
+    r"named\s+chrome\s+(?:tab|browser).*unavailable|"
+    r"native_chrome_state_changed|"
+    r"desktop_chrome_focus_contention"
+    r")",
+    re.I,
+)
+
+_SCREEN_STREAM_FAILURE_RE = re.compile(
+    r"(?:"
+    r"screencapturekit|"
+    r"screen\s+stream.*(?:fail|interrupt|unavailable)|"
+    r"audio/video\s+capture\s+failure|"
+    r"native_screen_stream_interruption"
+    r")",
+    re.I,
+)
+
+_CUA_ROUND_LIMIT_RE = re.compile(
+    r"(?:"
+    r"(?:10\s+)?interaction[- ]round\s+limit|"
+    r"action\s+round\s+limit|"
+    r"cua_ax_action_round_limit"
+    r")",
+    re.I,
+)
+
+
+def diagnose_browser_pipe(
+    error_text: str = "",
+    *,
+    pipe_path: str | None = None,
+    env: dict[str, str] | None = None,
+) -> dict:
+    """Classify native browser pipe / desktop CUA failures and recommend fallback (FRIC-340/344/367-369)."""
+    env_map = env if env is not None else dict(os.environ)
+    raw_err = (error_text or "").strip()
+    candidate_pipe = (
+        (pipe_path or "").strip()
+        or env_map.get("CODEX_BROWSER_PIPE", "").strip()
+        or env_map.get("IAB_NATIVE_PIPE", "").strip()
+    )
+    matched_err = bool(raw_err and _BROWSER_PIPE_ERROR_RE.search(raw_err))
+    pipe_missing = bool(candidate_pipe and not Path(candidate_pipe).exists())
+    unavailable = matched_err or pipe_missing
+
+    if unavailable:
+        reasons: list[str] = []
+        if matched_err:
+            reasons.append("matched native browser pipe / headless adapter unavailability signature")
+        if pipe_missing:
+            reasons.append(f"configured native pipe path does not exist: {candidate_pipe}")
+        return {
+            "browser_pipe_available": False,
+            "recommended_mode": "cli_open",
+            "failure_class": "native_browser_pipe_unavailable",
+            "should_retry_browser": False,
+            "do_not_infer_from_thumbnail": True,
+            "do_not_mark_portal_blocked": True,
+            "pipe_path": candidate_pipe or None,
+            "reasons": reasons,
+            "guidance": (
+                "Native browser pipe is unavailable (FRIC-340/FRIC-344). Do NOT retry the broken adapter or mark "
+                "the portal blocked in portal-status.json; switch this run to `cli_open` (Tier 1/2 open archives "
+                "and public inventories), leave interactive viewer checks explicitly unread/outstanding for a "
+                "working `browser_portal` session, and never infer interior dates/contents from a cover thumbnail."
+            ),
+        }
+
+    matched_chrome_changed = bool(raw_err and _CHROME_STATE_CHANGED_RE.search(raw_err))
+    matched_stream_fail = bool(raw_err and _SCREEN_STREAM_FAILURE_RE.search(raw_err))
+    if matched_chrome_changed or matched_stream_fail:
+        reasons = []
+        if matched_chrome_changed:
+            reasons.append("desktop Chrome focus/app-state changed while profile was in active use")
+        if matched_stream_fail:
+            reasons.append("ScreenCaptureKit screen stream interrupted before completing viewer read")
+        failure_class = (
+            "native_chrome_state_changed" if matched_chrome_changed else "native_screen_stream_interruption"
+        )
+        guidance = (
+            "Leave the user's active Chrome tab alone (FRIC-369/FRIC-358); do NOT steal focus or retry tab "
+            "creation in a loop. Pivot this run to `cli_open` while the Chrome profile is in use and do NOT "
+            "mark the portal blocked in portal-status.json."
+            if matched_chrome_changed
+            else (
+                "ScreenCaptureKit / native screen stream failed (FRIC-368/FRIC-330). Do NOT mark the portal "
+                "blocked; pivot to `cli_open` for open holdings, bound coverage to observed pages, and reopen "
+                "the viewer in a later browser session to rederive the frame control before retrying."
+            )
+        )
+        return {
+            "browser_pipe_available": False,
+            "recommended_mode": "cli_open",
+            "failure_class": failure_class,
+            "should_retry_browser": False,
+            "do_not_infer_from_thumbnail": True,
+            "do_not_mark_portal_blocked": True,
+            "pipe_path": candidate_pipe or None,
+            "reasons": reasons,
+            "guidance": guidance,
+        }
+
+    if raw_err and _CUA_ROUND_LIMIT_RE.search(raw_err):
+        return {
+            "browser_pipe_available": True,
+            "recommended_mode": "browser_portal",
+            "failure_class": "cua_ax_action_round_limit",
+            "should_retry_browser": True,
+            "max_actions_per_batch": 3,
+            "do_not_infer_from_thumbnail": True,
+            "do_not_mark_portal_blocked": True,
+            "pipe_path": candidate_pipe or None,
+            "reasons": ["native CUA hit the 10-round AX/menu interaction limit"],
+            "guidance": (
+                "Native CUA reached the 10 interaction-round limit (FRIC-367). Reset the browser controller, "
+                "keep each native interaction group small (<= 3 actions per batch), return a filtered AX state, "
+                "use small evidence crops, and split Finder transfers into selection, destination, and paste."
+            ),
+        }
+
+    return {
+        "browser_pipe_available": True,
+        "recommended_mode": "browser_portal",
+        "failure_class": None,
+        "should_retry_browser": True,
+        "do_not_infer_from_thumbnail": True,
+        "do_not_mark_portal_blocked": False,
+        "pipe_path": candidate_pipe or None,
+        "reasons": [],
+        "guidance": "No native browser pipe failure detected; proceed with normal portal preflight.",
+    }
+
+
+DEFAULT_TURNSTILE_COOLDOWN_HOURS = 6.0
+DEFAULT_AUTH_RECHECK_HOURS = 12.0
+VALID_CLIENTS = {"browser", "cli", "private_browser"}
+
+CANONICAL_RECHECK_URLS: dict[str, str] = {
+    "ancestry.com": "https://www.ancestry.com/search/",
+    "familysearch.org": "https://www.familysearch.org/en/search/",
+    "archion.de": "https://www.archion.de/en/",
+}
+
+_CHALLENGE_NOTE_RE = re.compile(
+    r"\b(?:turnstile|recaptcha|hcaptcha|captcha|cloudflare|cf-mitigated|managed\s+challenge|"
+    r"security\s+verification|anubis|imperva|just\s+a\s+moment|bot\s+check|are\s+you\s+human)\b",
+    re.I,
+)
+_CLI_403_NOTE_RE = re.compile(
+    r"(?:\bterminal\s+request\b|\bdirect\s+(?:https?|open|public|publisher|fetch)\b|"
+    r"\bweb\s+reader\b|\bcurl\b|\burllib\b|\bheadless\s+(?:fetch|request)\b|\bcli_open\b)",
+    re.I,
+)
+
+
+def _turnstile_cooldown_minutes(origin: str, consecutive_hits: int) -> float:
+    """Progressive Turnstile backoff in minutes.
+
+    High-velocity signed-in research portals use a step ladder (e.g. 30m -> 2h -> 12h -> 72h)
+    so transient burst/JS bot checks recover cleanly after a polite cool-off while persistent
+    challenges escalate steeply. Other origins keep their strict hour-based ladder
+    (1st hit -> base 6-12h, 2nd -> 12-36h, 3rd+ -> 72h).
+    """
+    pol = get_rate_policy(origin) or {}
+    hits = max(1, int(consecutive_hits or 1))
+    ladder = pol.get("cooldown_after_turnstile_minutes")
+    if isinstance(ladder, (list, tuple)) and ladder:
+        idx = min(hits - 1, len(ladder) - 1)
+        return float(ladder[idx])
+    base = float(pol.get("cooldown_after_turnstile_hours", DEFAULT_TURNSTILE_COOLDOWN_HOURS))
+    if hits == 1:
+        return base * 60.0
+    if hits == 2:
+        return max(12.0, base * 3.0) * 60.0
+    return 72.0 * 60.0
+
+
+def _turnstile_cooldown_hours(origin: str, consecutive_hits: int) -> float:
+    """Progressive Turnstile backoff in hours (derived from _turnstile_cooldown_minutes)."""
+    return _turnstile_cooldown_minutes(origin, consecutive_hits) / 60.0
+
+
+def _down_cooldown_hours(consecutive_hits: int) -> float:
+    """Progressive server-outage backoff: 1st hit -> 1h, 2nd -> 6h, 3rd+ -> 24h."""
+    hits = max(1, int(consecutive_hits or 1))
+    if hits == 1:
+        return 1.0
+    if hits == 2:
+        return 6.0
+    return 24.0
+
+
+def _turnstile_effective_cooldown(record: dict, cooldown: datetime | None, origin: str = "") -> datetime | None:
+    checked_dt = _parse_iso(record.get("checked_utc"))
+    hits = max(1, int(record.get("consecutive_turnstile_hits", 1) or 1))
+    floor_h = _turnstile_cooldown_hours(origin, hits)
+    floor_dt = (checked_dt + timedelta(hours=floor_h)) if checked_dt is not None else None
+    candidates = [d for d in (cooldown, floor_dt) if d is not None]
+    return max(candidates) if candidates else None
+
+
+def _down_effective_cooldown(record: dict, cooldown: datetime | None) -> datetime | None:
+    checked_dt = _parse_iso(record.get("checked_utc"))
+    hits = max(1, int(record.get("consecutive_down_hits", 1) or 1))
+    floor_h = _down_cooldown_hours(hits)
+    floor_dt = (checked_dt + timedelta(hours=floor_h)) if checked_dt is not None else None
+    candidates = [d for d in (cooldown, floor_dt) if d is not None]
+    return max(candidates) if candidates else None
+
+
+def _auth_recheck_due(record: dict, now: datetime) -> bool:
+    checked_dt = _parse_iso(record.get("checked_utc"))
+    if checked_dt is None:
+        return False
+    return (checked_dt + timedelta(hours=DEFAULT_AUTH_RECHECK_HOURS)) <= now
+
+
+def _effective_status(
+    record: dict,
+    now: datetime,
+    cooldown: datetime | None,
+    origin: str = "",
+    *,
+    overnight: bool = False,
+) -> str:
+    status = record.get("status", "unknown")
+    if status == "rate_limited" and cooldown is not None and cooldown <= now:
+        return "cooldown_expired"
+    if status == "turnstile":
+        eff_cd = _turnstile_effective_cooldown(record, cooldown, origin=origin)
+        if eff_cd is not None and eff_cd <= now:
+            return "turnstile_recheck"
+        return "turnstile"
+    if status == "down":
+        eff_cd = _down_effective_cooldown(record, cooldown)
+        if eff_cd is not None and eff_cd <= now:
+            return "down_recheck"
+        return "down"
+    if status == "auth_expired":
+        if not overnight and _auth_recheck_due(record, now):
+            return "auth_recheck"
+        return "auth_expired"
+    return status
+
+
+def evaluate_budget(
+    origin_or_url: str,
+    requested_queries: int = 1,
+    path: Path = DEFAULT_PATH,
+    now: datetime | None = None,
+    overnight: bool = False,
+    *,
+    reauth: bool = False,
+    client: str = "browser",
+    owner: str = "",
+) -> dict:
+    """Check whether a portal session is permitted right now under status, lock, cooldown, and rolling caps."""
+    if client not in VALID_CLIENTS:
+        raise ValueError(f"Invalid client '{client}' (allowed: {', '.join(sorted(VALID_CLIENTS))})")
+    now = now or datetime.now(timezone.utc)
+    origin = normalize_origin(origin_or_url)
+    data = load_status(path)
+    rec = data.get("portals", {}).get(origin, {})
+    policy = get_rate_policy(origin) or {
+        "max_concurrent": 1,
+        "max_queries_per_session": 15,
+        "max_queries_per_hour": 45,
+        "max_queries_per_day": 150,
+        "min_delay_seconds": 3,
+        "recommended_jitter_seconds": "3-6",
+        "session_cooldown_minutes": 5,
+        "cooldown_after_429_hours": 6,
+        "overnight_allowed": True,
+        "forbidden_patterns": [],
+    }
+
+    reasons: list[str] = []
+    cooldown_dt = _parse_iso(rec.get("cooldown_until_utc"))
+    raw_status = rec.get("status", "unknown")
+    if raw_status == "turnstile":
+        eff_turnstile_cd = _turnstile_effective_cooldown(rec, cooldown_dt, origin=origin)
+        if eff_turnstile_cd is not None:
+            cooldown_dt = eff_turnstile_cd
+    elif raw_status == "down":
+        eff_down_cd = _down_effective_cooldown(rec, cooldown_dt)
+        if eff_down_cd is not None:
+            cooldown_dt = eff_down_cd
+    status = _effective_status(rec, now, cooldown_dt, origin=origin, overnight=overnight)
+    if client == "cli" and rec.get("cli_status") == "blocked":
+        reasons.append(
+            f"cli/non-browser HTTP access is blocked on this origin ({rec.get('cli_note', 'use browser_portal')})"
+        )
+    if status in BLOCKING_STATUSES and not (reauth and status == "auth_expired"):
+        reasons.append(f"portal status is '{status}' ({rec.get('note', 'no note')})")
+    if overnight and (
+        not policy.get("overnight_allowed", True) or (reauth and origin in OVERNIGHT_SKIP_ORIGINS)
+    ):
+        reasons.append("portal is disallowed during unattended overnight waves")
+
+    active = rec.get("active_session")
+    active_dt = _parse_iso(active.get("expires_utc")) if isinstance(active, dict) else None
+    active_held = isinstance(active, dict) and active_dt is not None and active_dt > now
+    if active_held:
+        reasons.append(
+            f"active session lock held by '{active.get('owner', 'unknown')}' until {active.get('expires_utc')}"
+        )
+
+    # FairPortalScheduler anti-chaining yield rule (RFC-021 / FRIC-379):
+    # When the portal is free and a peer service is waiting in wait_queue, the service that just
+    # released the slot yields 1 turn instead of monopolizing back-to-back sessions.
+    req_service = _service_of_owner(owner)
+    wait_queue = _prune_wait_queue(rec.get("wait_queue"), now)
+    if not active_held and req_service and wait_queue:
+        last_svc = str(rec.get("last_owner_service") or _service_of_owner(rec.get("last_owner"))).strip()
+        last_rel = _parse_iso(rec.get("last_released_utc"))
+        within_yield_window = (
+            last_rel is None or (now - last_rel) <= timedelta(minutes=ANTI_CHAIN_YIELD_WINDOW_MINUTES)
+        )
+        if last_svc and last_svc == req_service and within_yield_window:
+            peer = next((w for w in wait_queue if w.get("service") != req_service), None)
+            if peer is not None:
+                reasons.append(
+                    f"anti_chain_yield_to:{peer['service']} "
+                    f"(fairness yield for waiting peer '{peer['owner']}'; FRIC-379)"
+                )
+
+    if cooldown_dt is not None and cooldown_dt > now:
+        remaining_min = int((cooldown_dt - now).total_seconds() // 60) + 1
+        cd_iso = cooldown_dt.isoformat(timespec="seconds")
+        reasons.append(f"in cooldown until {cd_iso} (~{remaining_min} min remaining)")
+
+    usage_log = rec.get("usage_log", []) if isinstance(rec.get("usage_log"), list) else []
+    last_hour, last_24h = _usage_totals(usage_log, now)
+    aimd_scale = _aimd_scale(rec)
+    eff_hour_cap = max(1, int(round(int(policy["max_queries_per_hour"]) * aimd_scale)))
+    eff_session_cap = max(1, int(round(int(policy["max_queries_per_session"]) * aimd_scale)))
+    rem_hour = max(0, eff_hour_cap - last_hour)
+    rem_day = max(0, int(policy["max_queries_per_day"]) - last_24h)
+    max_session = eff_session_cap
+    allowed_queries = min(max_session, rem_hour, rem_day)
+
+    eff_policy = dict(policy)
+    if aimd_scale < 1.0:
+        eff_policy["min_delay_seconds"] = round(min(12.0, float(policy["min_delay_seconds"]) / aimd_scale), 1)
+        eff_policy["max_queries_per_session"] = eff_session_cap
+        eff_policy["max_queries_per_hour"] = eff_hour_cap
+
+    if rem_hour <= 0:
+        reasons.append(f"hourly query budget exhausted ({last_hour}/{eff_hour_cap}, aimd_scale={aimd_scale:.2f})")
+    if rem_day <= 0:
+        reasons.append(f"daily 24h query budget exhausted ({last_24h}/{policy['max_queries_per_day']})")
+    if requested_queries > allowed_queries and allowed_queries > 0:
+        reasons.append(
+            f"requested {requested_queries} queries exceeds current allowed cap ({allowed_queries}; "
+            f"session<={max_session}, rem_hour={rem_hour}, rem_day={rem_day}, aimd_scale={aimd_scale:.2f})"
+        )
+
+    allowed = (len(reasons) == 0) and (allowed_queries >= max(1, requested_queries))
+    effective_cap = min(max(1, requested_queries), allowed_queries) if allowed else allowed_queries
+    next_allowed_dt = max(
+        [d for d in (active_dt, cooldown_dt) if d is not None and d > now],
+        default=None,
+    )
+    in_cooldown = cooldown_dt is not None and cooldown_dt > now
+    guardrail = render_prompt_guardrail(origin, max(1, effective_cap), eff_policy, session_allowance=allowed_queries)
+    if aimd_scale < 1.0:
+        guardrail += (
+            f"\n- ADAPTIVE AIMD PACING (scale={aimd_scale:.2f}x after recent throttle): "
+            f"effective cap={eff_session_cap}/sess, {eff_hour_cap}/hr, min_delay={eff_policy['min_delay_seconds']}s; "
+            "a clean `--status ok` session additively recovers speed (+0.20x)."
+        )
+    if status == "turnstile_recheck":
+        canon_url = CANONICAL_RECHECK_URLS.get(origin)
+        probe_target = (
+            f"the canonical search/home URL first ({canon_url}) rather than immediately re-hitting a deep imageviewer URL"
+            if canon_url
+            else "ONE ordinary target page cleanly"
+        )
+        guardrail += (
+            f"\n- TURNSTILE COOLDOWN EXPIRED (single-probe recheck): Load {probe_target}. "
+            "If it loads normally with NO Cloudflare/Turnstile/CAPTCHA/bot interstitial, proceed within your "
+            "AIMD-paced session cap and record `--status ok` (resets backoff). If ANY Turnstile/CAPTCHA/security gate "
+            "appears again, STOP IMMEDIATELY (0 clicks, 0 retries, 0 waiting/bypassing) and record "
+            "`--status turnstile` (escalates cooldown backoff)."
+        )
+    elif status == "down_recheck":
+        guardrail += (
+            "\n- OUTAGE COOLDOWN EXPIRED (single-probe recheck): Load ONE ordinary target page cleanly. "
+            "If the host responds normally, proceed and record `--status ok` (resets outage backoff). "
+            "If it still times out or returns 5xx, stop immediately and record `--status down` (escalates backoff)."
+        )
+    elif status == "auth_recheck":
+        guardrail += (
+            "\n- STALE AUTH_EXPIRED (>=12h old — single-probe recheck): Open ONE ordinary landing page in the "
+            "signed-in Hub browser. If already signed in, proceed normally and record `--status ok`. If still "
+            "signed out, run routine sign-in recovery once or re-record `--status auth_expired` (NEVER let an "
+            "isolated/private signed-out browser overwrite a signed-in Hub session — pass `--client private_browser`)."
+        )
+    return {
+        "origin": origin,
+        "status": status,
+        "allowed": allowed,
+        "requested_queries": requested_queries,
+        "allowed_queries": allowed_queries,
+        "usage_last_hour": last_hour,
+        "usage_last_24h": last_24h,
+        "remaining_hour": rem_hour,
+        "remaining_24h": rem_day,
+        "aimd_scale": aimd_scale,
+        "next_allowed_utc": next_allowed_dt.isoformat(timespec="seconds") if next_allowed_dt else None,
+        "reasons": reasons,
+        "policy": eff_policy,
+        "prompt_guardrail": guardrail,
+        "wakeup_timer_guidance": COOLDOWN_TIMER_GUIDANCE if in_cooldown else None,
+    }
+
+
+def start_session(
+    origin_or_url: str,
+    owner: str,
+    planned_queries: int | None = None,
+    ttl_minutes: int = 45,
+    path: Path = DEFAULT_PATH,
+    now: datetime | None = None,
+    overnight: bool = False,
+    *,
+    reauth: bool = False,
+    client: str = "browser",
+) -> dict:
+    """Acquire a metered portal slot with FairPortalScheduler anti-chaining yield (RFC-021 / FRIC-379)."""
+    now = now or datetime.now(timezone.utc)
+    origin = normalize_origin(origin_or_url)
+    req_service = _service_of_owner(owner)
+    with _portal_status_lock(path):
+        eval_req = 1 if planned_queries is None else max(1, int(planned_queries))
+        check = evaluate_budget(
+            origin,
+            requested_queries=eval_req,
+            path=path,
+            now=now,
+            overnight=overnight,
+            reauth=reauth,
+            client=client,
+            owner=owner,
+        )
+        if not check["allowed"]:
+            # If blocked by an active session or anti-chain yield, register requester in wait_queue
+            # so the current holder yields fairly on next release.
+            if owner and any(
+                r.startswith("active session lock held by") or r.startswith("anti_chain_yield_to:")
+                for r in check["reasons"]
+            ):
+                data = load_status(path)
+                rec = data.get("portals", {}).get(origin)
+                if isinstance(rec, dict):
+                    wq = _prune_wait_queue(rec.get("wait_queue"), now)
+                    if not any(w["owner"] == owner for w in wq):
+                        wq.append({"owner": owner, "service": req_service, "ts_utc": now.isoformat(timespec="seconds")})
+                        rec["wait_queue"] = wq
+                        save_status(data, path)
+            return check
+        eff_planned = (
+            max(1, int(check.get("allowed_queries") or 5))
+            if planned_queries is None
+            else min(max(1, int(planned_queries)), max(1, int(check.get("allowed_queries") or planned_queries)))
+        )
+        if planned_queries is None and eff_planned != eval_req:
+            check = evaluate_budget(
+                origin,
+                requested_queries=eff_planned,
+                path=path,
+                now=now,
+                overnight=overnight,
+                reauth=reauth,
+                client=client,
+                owner=owner,
+            )
+            if not check["allowed"]:
+                return check
+        data = load_status(path)
+        rec = data.setdefault("portals", {}).setdefault(
+            origin,
+            {
+                "status": "ok",
+                "auth_required": True,
+                "ttl_hours": 12.0,
+                "checked_utc": now.isoformat(timespec="seconds"),
+                "note": "",
+            },
+        )
+        wq = [w for w in _prune_wait_queue(rec.get("wait_queue"), now) if w["owner"] != owner]
+        if wq:
+            rec["wait_queue"] = wq
+        else:
+            rec.pop("wait_queue", None)
+        expires = now + timedelta(minutes=max(5, ttl_minutes))
+        check["session_id"] = uuid4().hex
+        rec["active_session"] = {
+            "session_id": check["session_id"],
+            "owner": owner,
+            "service": req_service,
+            "started_utc": now.isoformat(timespec="seconds"),
+            "expires_utc": expires.isoformat(timespec="seconds"),
+            "planned_queries": eff_planned,
+        }
+        save_status(data, path)
+        check["active_session"] = rec["active_session"]
+        check["planned_queries"] = eff_planned
+        if reauth:
+            check["prompt_guardrail"] += (
+                "\n- Sign-in-only slot. Verify the expected account, record the outcome, "
+                "and acquire a normal slot before running research queries."
+            )
+        return check
+
+
+def cancel_session(origin, owner, session_id, path=DEFAULT_PATH):
+    """Roll back a reservation that never started work."""
+    with _portal_status_lock(path):
+        data = load_status(path)
+        rec = data["portals"].get(normalize_origin(origin), {})
+        active = rec.get("active_session") or {}
+        if session_id and active.get("session_id") == session_id and active.get("owner") == owner:
+            rec.pop("active_session")
+            save_status(data, path)
+            return True
+        return False
+
+
+def record_usage(
+    origin_or_url: str,
+    queries: int,
+    owner: str = "",
+    status: str = "ok",
+    note: str = "",
+    path: Path = DEFAULT_PATH,
+    now: datetime | None = None,
+    site_wide: bool = False,
+    client: str = "browser",
+    session_id: str = "",
+) -> dict:
+    """Log query count, release active_session lock, and apply mandatory session or 429 cooldown."""
+    with _portal_status_lock(path):
+        return _record_usage_unlocked(
+            origin_or_url,
+            queries,
+            owner=owner,
+            status=status,
+            note=note,
+            path=path,
+            now=now,
+            site_wide=site_wide,
+            client=client,
+            session_id=session_id,
+        )
+
+
+def _record_usage_unlocked(
+    origin_or_url: str,
+    queries: int,
+    owner: str = "",
+    status: str = "ok",
+    note: str = "",
+    path: Path = DEFAULT_PATH,
+    now: datetime | None = None,
+    site_wide: bool = False,
+    client: str = "browser",
+    session_id: str = "",
+) -> dict:
+    if status not in VALID_STATUSES:
+        raise ValueError(f"Invalid portal status '{status}' (allowed: {', '.join(sorted(VALID_STATUSES))})")
+    if client not in VALID_CLIENTS:
+        raise ValueError(f"Invalid client '{client}' (allowed: {', '.join(sorted(VALID_CLIENTS))})")
+    if status == "blocked" and normalize_origin(origin_or_url) in FILM_LEVEL_BLOCK_ORIGINS and not site_wide:
+        # A single "Image Restricted" film is a film-level wall, not a site-wide portal block.
+        status = "ok"
+        note = f"[film-level restriction, portal not blocked] {note}".strip()
+    # Auto-classify transient bot/CAPTCHA challenges logged as 'blocked' into 'turnstile' so they
+    # receive progressive backoff instead of permanently locking the origin.
+    if status == "blocked" and not site_wide and _CHALLENGE_NOTE_RE.search(note or ""):
+        status = "turnstile"
+        note = f"[reclassified from blocked -> turnstile] {note}".strip()
+    if queries < 0:
+        raise ValueError("queries must be >= 0")
+    now = now or datetime.now(timezone.utc)
+    origin = normalize_origin(origin_or_url)
+    policy = get_rate_policy(origin) or {
+        "session_cooldown_minutes": 5,
+        "cooldown_after_429_hours": 6,
+    }
+    data = load_status(path)
+    prev_exists = origin in data.get("portals", {})
+    rec = data.setdefault("portals", {}).setdefault(
+        origin,
+        {
+            "status": "ok" if (status == "blocked" and (client == "cli" or (not site_wide and _CLI_403_NOTE_RE.search(note or "")))) else status,
+            "auth_required": True,
+            "ttl_hours": 12.0,
+            "checked_utc": now.isoformat(timespec="seconds"),
+            "note": "",
+        },
+    )
+    usage_log = _prune_usage_log(
+        rec.get("usage_log", []) if isinstance(rec.get("usage_log"), list) else [],
+        now,
+    )
+    active = rec.get("active_session") or {}
+    active_expired = bool(active) and ((_parse_iso(active.get("expires_utc")) or now) <= now)
+    if active:
+        if active_expired:
+            stale = True
+        else:
+            sid_given = bool(session_id)
+            owner_given = bool(owner)
+            sid_ok = (session_id == active.get("session_id", "")) if sid_given else True
+            owner_ok = (owner == active.get("owner", "")) if owner_given else True
+            stale = not ((sid_given or owner_given) and sid_ok and owner_ok)
+    else:
+        stale = bool(session_id)
+    cooldown = _parse_iso(rec.get("cooldown_until_utc"))
+    protected = cooldown and cooldown > now and rec.get("status") in BLOCKING_STATUSES
+    # Late reports count toward query caps. Only a current holder can release a slot.
+    if (stale and status != "rate_limited") or (protected and status == "ok"):
+        usage_log.append({"ts_utc": now.isoformat(timespec="seconds"), "queries": queries,
+                          "owner": owner, "status": status, "ignored_transition": True})
+        rec["usage_log"] = usage_log
+        lock_released = False
+        if active and not stale:
+            rec.pop("active_session", None)
+            lock_released = True
+        save_status(data, path)
+        hourly, daily = _usage_totals(usage_log, now)
+        out = {
+            "origin": origin, "status": rec["status"], "recorded_queries": queries,
+            "usage_last_hour": hourly, "usage_last_24h": daily, "stale": stale,
+            "lock_released": lock_released,
+            "ignored_transition": True, "cooldown_until_utc": rec.get("cooldown_until_utc"),
+        }
+        if stale and active and not active_expired:
+            out["active_session_owner"] = active.get("owner", "")
+        return out
+    # 1) Never let a CLI/terminal HTTP 403 poison real browser_portal access
+    is_cli_403 = status == "blocked" and not site_wide and (
+        client == "cli" or bool(_CLI_403_NOTE_RE.search(note or ""))
+    )
+    if is_cli_403:
+        rec["cli_status"] = "blocked"
+        rec["cli_checked_utc"] = now.isoformat(timespec="seconds")
+        rec["cli_note"] = note or "Non-browser/CLI HTTP 403; use real browser_portal."
+        lock_released = bool(rec.pop("active_session", None))
+        usage_log.append(
+            {
+                "ts_utc": now.isoformat(timespec="seconds"),
+                "queries": queries,
+                "owner": owner,
+                "status": "cli_blocked",
+                "client": "cli",
+                "note": note,
+            }
+        )
+        rec["usage_log"] = usage_log
+        if not prev_exists:
+            rec["status"] = "ok"
+            rec["note"] = "CLI HTTP 403 recorded in cli_status; browser_portal remains available."
+        save_status(data, path)
+        last_hour, last_24h = _usage_totals(usage_log, now)
+        return {
+            "origin": origin,
+            "status": rec["status"],
+            "cli_status": rec["cli_status"],
+            "stale": stale,
+            "lock_released": lock_released,
+            "recorded_queries": queries,
+            "usage_last_hour": last_hour,
+            "usage_last_24h": last_24h,
+            "cooldown_until_utc": rec.get("cooldown_until_utc"),
+            "note": rec.get("cli_note", ""),
+        }
+
+    # 2) Never let an isolated/private signed-out browser overwrite a live signed-in Hub browser's 'ok' status
+    if client == "private_browser" and status == "auth_expired" and rec.get("status") == "ok":
+        rec["private_browser_note"] = note or "Isolated/private browser was signed out; main Hub browser status preserved."
+        lock_released = bool(rec.pop("active_session", None))
+        usage_log.append(
+            {
+                "ts_utc": now.isoformat(timespec="seconds"),
+                "queries": queries,
+                "owner": owner,
+                "status": "private_auth_expired",
+                "client": client,
+                "note": note,
+            }
+        )
+        rec["usage_log"] = usage_log
+        save_status(data, path)
+        last_hour, last_24h = _usage_totals(usage_log, now)
+        return {
+            "origin": origin,
+            "status": rec["status"],
+            "stale": stale,
+            "lock_released": lock_released,
+            "recorded_queries": queries,
+            "usage_last_hour": last_hour,
+            "usage_last_24h": last_24h,
+            "cooldown_until_utc": rec.get("cooldown_until_utc"),
+            "note": rec.get("private_browser_note", ""),
+        }
+
+    if queries > 0 or status != "ok":
+        usage_log.append(
+            {
+                "ts_utc": now.isoformat(timespec="seconds"),
+                "queries": queries,
+                "owner": owner,
+                "status": status,
+                "note": note,
+            }
+        )
+    rec["usage_log"] = usage_log
+    previous_status = rec.get("status")
+    rec["status"] = status
+    rec["checked_utc"] = now.isoformat(timespec="seconds")
+    if note or status == "turnstile":
+        rec["note"] = note or "Security challenge reported during the portal session."
+    elif previous_status == "turnstile" and status == "ok":
+        rec.pop("note", None)
+    prev_active = None if stale else rec.pop("active_session", None)
+    lock_released = prev_active is not None
+    eff_owner = owner or (prev_active.get("owner", "") if isinstance(prev_active, dict) else "")
+    if eff_owner and not stale:
+        rec["last_owner"] = eff_owner
+        rec["last_owner_service"] = _service_of_owner(eff_owner)
+        rec["last_released_utc"] = now.isoformat(timespec="seconds")
+    wq = _prune_wait_queue(rec.get("wait_queue"), now)
+    if wq:
+        rec["wait_queue"] = wq
+    else:
+        rec.pop("wait_queue", None)
+
+    if status == "rate_limited":
+        prev_429 = int(rec.get("consecutive_429_hits", 0) or 0)
+        hits_429 = prev_429 + 1
+        rec["consecutive_429_hits"] = hits_429
+        rec["aimd_scale"] = max(AIMD_MIN_SCALE, round(_aimd_scale(rec) * AIMD_DECREASE_FACTOR, 2))
+        cd_minutes = _rate_limit_cooldown_minutes(policy, hits_429)
+        rec["cooldown_until_utc"] = (now + timedelta(minutes=cd_minutes)).isoformat(timespec="seconds")
+    elif status == "turnstile":
+        prev_hits = int(rec.get("consecutive_turnstile_hits", 0) or 0)
+        hits = prev_hits + 1
+        rec["consecutive_turnstile_hits"] = hits
+        rec["aimd_scale"] = max(AIMD_MIN_SCALE, round(_aimd_scale(rec) * AIMD_DECREASE_FACTOR, 2))
+        cd_hours = _turnstile_cooldown_hours(origin, hits)
+        rec["cooldown_until_utc"] = (now + timedelta(hours=cd_hours)).isoformat(timespec="seconds")
+    elif status == "down":
+        prev_down = int(rec.get("consecutive_down_hits", 0) or 0)
+        down_hits = prev_down + 1
+        rec["consecutive_down_hits"] = down_hits
+        cd_hours = _down_cooldown_hours(down_hits)
+        rec["cooldown_until_utc"] = (now + timedelta(hours=cd_hours)).isoformat(timespec="seconds")
+    elif status == "blocked":
+        # Manual unblock required; also set a long floor cooldown.
+        rec["cooldown_until_utc"] = (now + timedelta(hours=72)).isoformat(timespec="seconds")
+    else:
+        if status == "ok":
+            rec["consecutive_turnstile_hits"] = 0
+            rec["consecutive_down_hits"] = 0
+            rec["consecutive_429_hits"] = 0
+            if queries > 0:
+                rec["aimd_scale"] = min(1.0, round(_aimd_scale(rec) + AIMD_INCREASE_STEP, 2))
+            if client == "cli":
+                rec.pop("cli_status", None)
+                rec.pop("cli_note", None)
+        if queries > 0:
+            cd_min = float(policy.get("session_cooldown_minutes", 5))
+            if cd_min > 0:
+                rec["cooldown_until_utc"] = (now + timedelta(minutes=cd_min)).isoformat(timespec="seconds")
+            else:
+                rec.pop("cooldown_until_utc", None)
+
+    if protected and (_parse_iso(rec.get("cooldown_until_utc")) or now) < cooldown:
+        rec["cooldown_until_utc"] = cooldown.isoformat(timespec="seconds")
+    save_status(data, path)
+    last_hour, last_24h = _usage_totals(usage_log, now)
+    out_rec = {
+        "origin": origin,
+        "status": rec["status"],
+        "stale": stale,
+        "lock_released": lock_released,
+        "recorded_queries": queries,
+        "usage_last_hour": last_hour,
+        "usage_last_24h": last_24h,
+        "cooldown_until_utc": rec.get("cooldown_until_utc"),
+        "note": rec.get("note", ""),
+    }
+    if rec["status"] in {"turnstile", "rate_limited", "down"} and rec.get("cooldown_until_utc"):
+        out_rec["recheck_after_utc"] = rec["cooldown_until_utc"]
+        out_rec["wakeup_timer_guidance"] = COOLDOWN_TIMER_GUIDANCE
+        if rec["status"] == "turnstile":
+            out_rec["consecutive_turnstile_hits"] = int(rec.get("consecutive_turnstile_hits", 1) or 1)
+            if origin in CANONICAL_RECHECK_URLS:
+                out_rec["canonical_recheck_url"] = CANONICAL_RECHECK_URLS[origin]
+    return out_rec
+
+
+def clear_cooldown(
+    origin_or_url: str,
+    note: str = "",
+    ttl_hours: float = 12.0,
+    path: Path = DEFAULT_PATH,
+    now: datetime | None = None,
+) -> dict:
+    """Explicitly mark a portal ok and clear cooldown/lock after confirmed user unblock."""
+    now = now or datetime.now(timezone.utc)
+    origin = normalize_origin(origin_or_url)
+    with _portal_status_lock(path):
+        data = load_status(path)
+        rec = data.setdefault("portals", {}).setdefault(origin, {"auth_required": True})
+        rec["status"] = "ok"
+        rec["ttl_hours"] = ttl_hours
+        rec["checked_utc"] = now.isoformat(timespec="seconds")
+        rec["consecutive_turnstile_hits"] = 0
+        rec["consecutive_down_hits"] = 0
+        rec["consecutive_429_hits"] = 0
+        rec["aimd_scale"] = 1.0
+        if note:
+            rec["note"] = note
+        rec.pop("cooldown_until_utc", None)
+        rec.pop("active_session", None)
+        save_status(data, path)
+        return rec
+
+
+def evaluate_portals(
+    origins: list[str] | None = None,
+    overnight: bool = False,
+    path: Path = DEFAULT_PATH,
+    now: datetime | None = None,
+    *,
+    browser_urls: list[str] | None = None,
+) -> dict:
+    now = now or datetime.now(timezone.utc)
+    data = load_status(path)
+    portals = data.get("portals", {})
+    selected = list(dict.fromkeys(normalize_origin(o) for o in origins)) if origins else sorted(portals)
+    familysearch_signed_out = any(
+        urlparse(url).hostname == "ident.familysearch.org" for url in browser_urls or []
+    )
+    if familysearch_signed_out and "familysearch.org" not in selected:
+        selected.append("familysearch.org")
+
+    ready: list[str] = []
+    needs_user: list[dict] = []
+    stale: list[str] = []
+    turnstile_recheck: list[str] = []
+    recheck_due: list[dict] = []
+
+    for origin in selected:
+        rec = portals.get(origin, {})
+        cooldown_dt = _parse_iso(rec.get("cooldown_until_utc"))
+        if rec.get("status") == "turnstile":
+            eff_ts_cd = _turnstile_effective_cooldown(rec, cooldown_dt, origin=origin)
+            if eff_ts_cd is not None:
+                cooldown_dt = eff_ts_cd
+        elif rec.get("status") == "down":
+            eff_down_cd = _down_effective_cooldown(rec, cooldown_dt)
+            if eff_down_cd is not None:
+                cooldown_dt = eff_down_cd
+        status = _effective_status(rec, now, cooldown_dt, origin=origin, overnight=overnight)
+        ttl_h = float(rec.get("ttl_hours", 6))
+        checked_raw = rec.get("checked_utc")
+        expired = True
+        if checked_raw:
+            checked_dt = _parse_iso(checked_raw)
+            if checked_dt is not None:
+                expired = (now - checked_dt) > timedelta(hours=ttl_h)
+        if overnight and origin in OVERNIGHT_SKIP_ORIGINS:
+            needs_user.append({"origin": origin, "status": "turnstile_overnight_skip", "note": rec.get("note", "")})
+            continue
+        if status in BLOCKING_STATUSES:
+            entry: dict = {"origin": origin, "status": status, "note": rec.get("note", "")}
+            if status in {"turnstile", "down"} and cooldown_dt is not None and cooldown_dt > now:
+                entry["cooldown_until_utc"] = cooldown_dt.isoformat(timespec="seconds")
+                entry["remaining_hours"] = round(max(0.0, (cooldown_dt - now).total_seconds() / 3600.0), 1)
+                if status == "turnstile":
+                    entry["consecutive_turnstile_hits"] = max(1, int(rec.get("consecutive_turnstile_hits", 1) or 1))
+                else:
+                    entry["consecutive_down_hits"] = max(1, int(rec.get("consecutive_down_hits", 1) or 1))
+            needs_user.append(entry)
+            continue
+        if cooldown_dt is not None and cooldown_dt > now:
+            needs_user.append(
+                {
+                    "origin": origin,
+                    "status": "cooldown",
+                    "note": f"Cooldown active until {cooldown_dt.isoformat(timespec='seconds')}",
+                }
+            )
+            continue
+        if origin == "familysearch.org" and familysearch_signed_out:
+            needs_user.append({
+                "origin": origin,
+                "status": "auth_expired",
+                "note": "Current browser is at FamilySearch Identity. Try portal sign-in recovery before dispatch.",
+            })
+            continue
+        if status == "turnstile_recheck":
+            turnstile_recheck.append(origin)
+            recheck_due.append({"origin": origin, "kind": "turnstile_recheck"})
+            stale.append(origin)
+        elif status in {"down_recheck", "auth_recheck"}:
+            recheck_due.append({"origin": origin, "kind": status})
+            stale.append(origin)
+        elif expired or status == "cooldown_expired":
+            stale.append(origin)
+        else:
+            ready.append(origin)
+
+    return {
+        "ready": ready,
+        "needs_user": needs_user,
+        "stale": stale,
+        "turnstile_recheck": turnstile_recheck,
+        "recheck_due": recheck_due,
+    }
+
+
+def set_portal(
+    origin: str,
+    status: str,
+    note: str = "",
+    ttl_hours: float = 6.0,
+    auth_required: bool = False,
+    path: Path = DEFAULT_PATH,
+) -> dict:
+    if status not in VALID_STATUSES:
+        raise ValueError(f"Invalid portal status '{status}' (allowed: {', '.join(sorted(VALID_STATUSES))})")
+    canon = normalize_origin(origin)
+    with _portal_status_lock(path):
+        data = load_status(path)
+        prev = data.setdefault("portals", {}).get(canon, {})
+        rec = dict(prev)
+        now_dt = datetime.now(timezone.utc)
+        rec.update(
+            {
+                "status": status,
+                "auth_required": auth_required or bool(prev.get("auth_required", False)),
+                "ttl_hours": ttl_hours,
+                "checked_utc": now_dt.isoformat(timespec="seconds"),
+                "note": note or prev.get("note", ""),
+            }
+        )
+        if status == "turnstile":
+            hits = int(prev.get("consecutive_turnstile_hits", 0) or 0) + 1
+            rec["consecutive_turnstile_hits"] = hits
+            cd_hours = _turnstile_cooldown_hours(canon, hits)
+            rec["cooldown_until_utc"] = (now_dt + timedelta(hours=cd_hours)).isoformat(timespec="seconds")
+        elif status == "down":
+            down_hits = int(prev.get("consecutive_down_hits", 0) or 0) + 1
+            rec["consecutive_down_hits"] = down_hits
+            cd_hours = _down_cooldown_hours(down_hits)
+            rec["cooldown_until_utc"] = (now_dt + timedelta(hours=cd_hours)).isoformat(timespec="seconds")
+        elif status == "ok":
+            rec["consecutive_turnstile_hits"] = 0
+            rec["consecutive_down_hits"] = 0
+            rec.pop("cooldown_until_utc", None)
+        data["portals"][canon] = rec
+        save_status(data, path)
+        return rec
+
+
+def main(argv: list[str] | None = None) -> int:
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    if not raw_argv:
+        raw_argv = ["preflight"]
+    parser = argparse.ArgumentParser(description=__doc__)
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    pf = sub.add_parser("preflight", aliases=["summary", "status"], help="Check portal readiness before launching a parallel wave")
+    pf.add_argument("--origins", nargs="*", default=None)
+    pf.add_argument("--overnight", action="store_true", help="Flag Turnstile/strict portals as skip-overnight")
+    pf.add_argument("--browser-url", action="append", metavar="URL",
+                    help="Observed address in the reused browser tab (read-only; detects FamilySearch Identity)")
+    pf.add_argument("--path", type=Path, default=DEFAULT_PATH)
+    pf.add_argument("--json", action="store_true")
+
+    apf = sub.add_parser("auth-preflight", help="Step-0 check of priority portal auth status to immediately flag login action items to the user")
+    apf.add_argument("--include-dna", action="store_true", help="Also check DNA portals (23andMe, GEDmatch, FTDNA)")
+    apf.add_argument(
+        "--stale-hours",
+        type=float,
+        default=None,
+        help="Override per-portal TTL when flagging 'ok' portals for a 1-probe live check (default: each portal's own ttl_hours so preflight matches evaluate_portals)",
+    )
+    apf.add_argument("--strict-exit", action="store_true", help="Exit 2 when user login action is required")
+    apf.add_argument("--path", type=Path, default=DEFAULT_PATH)
+    apf.add_argument("--json", action="store_true")
+
+    st = sub.add_parser("set", help="Record an observed portal status")
+    st.add_argument("origin")
+    st.add_argument("status", choices=sorted(VALID_STATUSES))
+    st.add_argument("--note", default="")
+    st.add_argument("--ttl-hours", type=float, default=6.0)
+    st.add_argument("--auth-required", action="store_true")
+    st.add_argument("--path", type=Path, default=DEFAULT_PATH)
+
+    bg = sub.add_parser("budget", help="Check rate-limit budget and emit browser pacing contract")
+    bg.add_argument("origin")
+    bg.add_argument("--queries", type=int, default=1)
+    bg.add_argument("--overnight", action="store_true")
+    bg.add_argument("--client", choices=sorted(VALID_CLIENTS), default="browser")
+    bg.add_argument("--path", type=Path, default=DEFAULT_PATH)
+    bg.add_argument("--quiet-banner", action="store_true", help="Emit 1-line compact rate-limit summary instead of full banner")
+    bg.add_argument("--json", action="store_true")
+
+    ss = sub.add_parser("start-session", help="Acquire an exclusive metered portal session slot")
+    ss.add_argument("origin")
+    ss.add_argument("--owner", required=True)
+    ss.add_argument(
+        "--queries",
+        "--planned-queries",
+        dest="queries",
+        type=int,
+        default=None,
+        help="Planned query budget (default: auto-size to live allowed_queries, FRIC-434)",
+    )
+    ss.add_argument("--ttl-minutes", type=int, default=45)
+    ss.add_argument("--overnight", action="store_true")
+    ss.add_argument("--reauth", action="store_true", help="Reserve a sign-in-only slot, even when login has expired")
+    ss.add_argument("--client", choices=sorted(VALID_CLIENTS), default="browser")
+    ss.add_argument("--path", type=Path, default=DEFAULT_PATH)
+    ss.add_argument("--quiet-banner", action="store_true", help="Emit 1-line compact rate-limit summary instead of full banner")
+    ss.add_argument("--json", action="store_true")
+
+    ru = sub.add_parser("record-usage", help="Record completed portal queries and enforce cooldown")
+    ru.add_argument("--session-id", default="")
+    ru.add_argument("origin")
+    ru.add_argument("--queries", type=int, required=True)
+    ru.add_argument("--owner", default="")
+    ru.add_argument("--status", "--outcome", dest="status", choices=sorted(VALID_STATUSES), default="ok")
+    ru.add_argument("--note", default="")
+    ru.add_argument("--site-wide", action="store_true",
+                    help="Confirm a site-wide block on FamilySearch/Ancestry (otherwise a film-level note)")
+    ru.add_argument("--client", choices=sorted(VALID_CLIENTS), default="browser",
+                    help="Client context: browser (Hub signed-in), cli (curl/Python), or private_browser (isolated)")
+    ru.add_argument("--path", type=Path, default=DEFAULT_PATH)
+    ru.add_argument("--json", action="store_true")
+
+    cc = sub.add_parser("clear-cooldown", help="Clear portal cooldown/block after user confirms unblock")
+    cc.add_argument("origin")
+    cc.add_argument("--note", default="")
+    cc.add_argument("--ttl-hours", type=float, default=12.0)
+    cc.add_argument("--path", type=Path, default=DEFAULT_PATH)
+
+    cq = sub.add_parser("check-query", help="Validate/split a Newspapers.com boolean query against the >4 OR limit")
+    cq.add_argument("query", help="Search query string")
+    cq.add_argument("--max-or", type=int, default=NEWSPAPERS_MAX_OR_OPERATORS)
+    cq.add_argument("--split-max-or", type=int, default=NEWSPAPERS_SAFE_OR_OPERATORS)
+    cq.add_argument("--json", action="store_true")
+
+    bp = sub.add_parser("check-browser-pipe", help="Diagnose native browser pipe availability and open-API fallback")
+    bp.add_argument("--error", default="", help="Observed browser/IAB adapter error message")
+    bp.add_argument("--pipe-path", default=None, help="Optional native browser pipe socket path to check")
+    bp.add_argument("--json", action="store_true")
+
+    cfg_p = sub.add_parser("configure", help="Configure local portal subscriptions & browser mode in .ledger/local/portals.json")
+    cfg_p.add_argument("origin", nargs="?", default=None, help="Optional portal origin (e.g. archion.de, ancestry.com, familysearch.org)")
+    cfg_p.add_argument("--expires", default=None, help="Optional subscription expiry date (YYYY-MM-DD)")
+    cfg_p.add_argument("--plan", default=None, help="Optional plan description (e.g. monthly-pass, free)")
+    cfg_p.add_argument("--inactive", action="store_true", help="Mark this portal subscription inactive")
+    cfg_p.add_argument("--browser-mode", choices=["auto", "antigravity", "mcp", "open"], default=None, help="Preferred browser integration mode")
+    cfg_p.add_argument("--json", action="store_true")
+
+    args = parser.parse_args(raw_argv)
+    if args.command == "auth-preflight":
+        res = auth_preflight(path=args.path, include_dna=args.include_dna, stale_ok_hours=args.stale_hours)
+        if args.json:
+            print(json.dumps(res, indent=2, ensure_ascii=False))
+        else:
+            if res["action_required"]:
+                print("PORTAL AUTH PREFLIGHT — ACTION REQUIRED (flag to user immediately before starting run):")
+                for row in res["action_required"]:
+                    note_bit = f" — {row['note'][:110]}" if row["note"] else ""
+                    action = "LOGIN NEEDED" if row["status"] == "auth_expired" else "ACCESS BLOCKED"
+                    print(f"  - [{action}] {row['label']} ({row['origin']}, {row['status']}): {row['login_url']}{note_bit}")
+            elif res["verify_live"] or res["deferred"]:
+                print("PORTAL AUTH PREFLIGHT — no confirmed login action needed.")
+            else:
+                print("PORTAL AUTH PREFLIGHT — ALL CLEAR (no user login action needed).")
+            if res["verify_live"]:
+                print("  1-probe live browser auth check recommended:")
+                for row in res["verify_live"]:
+                    age_s = f", checked {row['checked_age_hours']}h ago" if row["checked_age_hours"] is not None else ""
+                    print(f"  - [VERIFY LIVE] {row['label']} ({row['origin']}, {row['status']}{age_s}): {row['login_url']}")
+            for row in res["deferred"]:
+                until = f" until {row['cooldown_until_utc']}" if row["cooldown_until_utc"] else ""
+                print(f"  - [DEFERRED] {row['label']} ({row['origin']}, {row['status']}){until}")
+            if res["ready"]:
+                ok_list = ", ".join(f"{r['label']} ({r['status']})" for r in res["ready"])
+                print(f"  Ready: {ok_list}")
+        return 2 if (args.strict_exit and res["has_user_action"]) else 0
+
+    if args.command == "configure":
+        from genealogy_harness.config import resolve_roots as _resolve_roots
+        roots = _resolve_roots(ROOT)
+        portals_file = roots.local_state_root / "portals.json"
+        portals_file.parent.mkdir(parents=True, exist_ok=True)
+        local_data = _load_local_portals(roots.archive_root)
+        local_data.setdefault("schema_version", 1)
+        subs = local_data.setdefault("subscriptions", {})
+        prefs = local_data.setdefault("preferences", {})
+        if args.browser_mode:
+            prefs["browser_mode"] = args.browser_mode
+        if args.origin:
+            canon = normalize_origin(args.origin)
+            entry = dict(subs.get(canon) or {})
+            entry["active"] = not args.inactive
+            if args.expires:
+                date.fromisoformat(args.expires)  # validate ISO date
+                entry["expires"] = args.expires
+            if args.plan is not None:
+                entry["plan"] = args.plan
+            subs[canon] = entry
+        portals_file.write_text(json.dumps(local_data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        if args.json:
+            print(json.dumps({"path": str(portals_file), "config": local_data}, indent=2, ensure_ascii=False))
+        else:
+            print(f"Updated local portal config: {portals_file}")
+            print(f"  browser_mode  : {prefs.get('browser_mode', 'auto')}")
+            print(f"  subscriptions : {', '.join(sorted(subs)) or '(none)'}")
+        return 0
+    if args.command == "check-browser-pipe":
+        diag = diagnose_browser_pipe(args.error, pipe_path=args.pipe_path)
+        if args.json:
+            print(json.dumps(diag, indent=2, ensure_ascii=False))
+        else:
+            tag = "AVAILABLE" if diag["browser_pipe_available"] else "UNAVAILABLE -> cli_open"
+            print(f"Browser Pipe [{tag}]: {diag['guidance']}")
+        return 0 if diag["browser_pipe_available"] else 2
+    if args.command == "check-query":
+        res = validate_newspapers_query(args.query, max_or=args.max_or, split_max_or=args.split_max_or)
+        if args.json:
+            print(json.dumps(res, indent=2, ensure_ascii=False))
+        else:
+            tag = "OK" if res["valid"] else "INVALID"
+            print(f"Newspapers.com Query [{tag}] or_count={res['or_count']} (max={res['max_or']})")
+            if res["reason"]:
+                print(f"  - {res['reason']}")
+            for idx, sq in enumerate(res["suggested_queries"], 1):
+                print(f"  [{idx}] {sq}")
+        return 0 if res["valid"] else 2
+    if args.command == "set":
+        rec = set_portal(
+            args.origin,
+            args.status,
+            note=args.note,
+            ttl_hours=args.ttl_hours,
+            auth_required=args.auth_required,
+            path=args.path,
+        )
+        print(json.dumps({normalize_origin(args.origin): rec}, indent=2))
+        return 0
+
+    if args.command == "clear-cooldown":
+        rec = clear_cooldown(args.origin, note=args.note, ttl_hours=args.ttl_hours, path=args.path)
+        print(json.dumps({normalize_origin(args.origin): rec}, indent=2))
+        return 0
+
+    if args.command == "budget":
+        res = evaluate_budget(
+            args.origin, requested_queries=args.queries, path=args.path, overnight=args.overnight, client=args.client,
+        )
+        if args.json:
+            print(json.dumps(res, indent=2))
+        else:
+            verdict = "ALLOWED" if res["allowed"] else "DENIED"
+            print(
+                f"Portal Budget [{verdict}] {res['origin']}: allowed_queries={res['allowed_queries']} "
+                f"(max_concurrent={res['policy']['max_concurrent']}, "
+                f"last_1h={res['usage_last_hour']}/{res['policy']['max_queries_per_hour']}, "
+                f"last_24h={res['usage_last_24h']}/{res['policy']['max_queries_per_day']}, "
+                f"min_delay={res['policy']['min_delay_seconds']}s)"
+            )
+            for reason in res["reasons"]:
+                print(f"  - BLOCKED: {reason}")
+            if res.get("wakeup_timer_guidance"):
+                print(f"  - TIMER RULE: {res['wakeup_timer_guidance']}")
+            if res["allowed"]:
+                quiet = bool(getattr(args, "quiet_banner", False) or os.environ.get("GENEALOGY_QUIET_PORTAL_BANNER") == "1")
+                if quiet:
+                    pol = res["policy"]
+                    recheck_note = ""
+                    if res.get("status") == "turnstile_recheck":
+                        canon = CANONICAL_RECHECK_URLS.get(res["origin"], "canonical home/search page")
+                        recheck_note = f" [TURNSTILE RECHECK: probe {canon} first; stop immediately on gate]"
+                    print(
+                        f"Contract ({res['origin']}): <= {res['allowed_queries']} queries, "
+                        f"min_delay={pol['min_delay_seconds']}s, max_concurrent={pol['max_concurrent']}, "
+                        f"stop immediately on 429/403/CAPTCHA; NEVER put bot/CAPTCHA keywords in `.click()` scripts "
+                        f"(return plain status/title/text instead).{recheck_note}"
+                    )
+                else:
+                    print("\n" + res["prompt_guardrail"])
+        return 0 if res["allowed"] else 2
+
+    if args.command == "start-session":
+        res = start_session(
+            args.origin,
+            owner=args.owner,
+            planned_queries=args.queries,
+            ttl_minutes=args.ttl_minutes,
+            path=args.path,
+            overnight=args.overnight,
+            reauth=args.reauth,
+            client=args.client,
+        )
+        if args.json:
+            print(json.dumps(res, indent=2))
+        else:
+            verdict = "LOCKED" if res["allowed"] else "DENIED"
+            eff_q = (
+                res.get("planned_queries")
+                or (res.get("active_session") or {}).get("planned_queries")
+                or res.get("allowed_queries")
+                or args.queries
+                or 5
+            )
+            print(f"Portal Session [{verdict}] {res['origin']} owner={args.owner} planned_queries={eff_q} session_id={res.get('session_id', '')}")
+            for reason in res["reasons"]:
+                print(f"  - BLOCKED: {reason}")
+            if res.get("wakeup_timer_guidance"):
+                print(f"  - TIMER RULE: {res['wakeup_timer_guidance']}")
+            if res["allowed"]:
+                quiet = bool(getattr(args, "quiet_banner", False) or os.environ.get("GENEALOGY_QUIET_PORTAL_BANNER") == "1")
+                if quiet:
+                    pol = res.get("policy") or {}
+                    recheck_note = ""
+                    if res.get("status") == "turnstile_recheck":
+                        canon = CANONICAL_RECHECK_URLS.get(res["origin"], "canonical home/search page")
+                        recheck_note = f" [TURNSTILE RECHECK: probe {canon} first; stop immediately on gate]"
+                    print(
+                        f"Contract ({res['origin']}): <= {eff_q} queries, "
+                        f"min_delay={pol.get('min_delay_seconds', '?')}s, "
+                        f"max_concurrent={pol.get('max_concurrent', 1)}, stop immediately on 429/403/CAPTCHA; "
+                        f"NEVER put bot/CAPTCHA keywords in `.click()` scripts (return plain status/title/text instead).{recheck_note}"
+                    )
+                else:
+                    print("\n" + res["prompt_guardrail"])
+        return 0 if res["allowed"] else 2
+
+    if args.command == "record-usage":
+        res = record_usage(
+            args.origin,
+            queries=args.queries,
+            owner=args.owner,
+            session_id=args.session_id,
+            status=args.status,
+            note=args.note,
+            path=args.path,
+            site_wide=args.site_wide,
+            client=args.client,
+        )
+        if args.json:
+            print(json.dumps(res, indent=2))
+        else:
+            print(
+                f"Recorded {res['recorded_queries']} queries on {res['origin']} "
+                f"[status={res['status']}, lock_released={res.get('lock_released', False)}, "
+                f"1h={res['usage_last_hour']}, 24h={res['usage_last_24h']}, "
+                f"cooldown_until={res['cooldown_until_utc']}]"
+            )
+            if res.get("status") in {"turnstile", "rate_limited"} and res.get("recheck_after_utc"):
+                canon = res.get("canonical_recheck_url") or "canonical home/search URL"
+                hits = res.get("consecutive_turnstile_hits")
+                hit_tag = f" (hit #{hits})" if hits else ""
+                print(
+                    f"  Next: schedule TimerCondition='never' wakeup at {res['recheck_after_utc']} "
+                    f"for a single-probe recheck on {canon}{hit_tag}; do NOT park permanently on a first transient hit."
+                )
+            if res.get("stale"):
+                holder = res.get("active_session_owner")
+                holder_msg = f" (still held by owner={holder!r})" if holder else ""
+                print(
+                    f"WARNING: stale/mismatched session report for {res['origin']}{holder_msg} — "
+                    "active_session lock was NOT released; pass the matching --session-id or --owner.",
+                    file=sys.stderr,
+                )
+        return 2 if res.get("stale") else 0
+
+    report = evaluate_portals(
+        origins=args.origins, overnight=args.overnight, path=args.path, browser_urls=args.browser_url
+    )
+    local_cfg = _load_local_portals(args.path.parent.parent if args.path.parent.name == "project" else ROOT)
+    local_subs = local_cfg.get("subscriptions") or {}
+    local_prefs = local_cfg.get("preferences") or {}
+    sub_summary: dict[str, dict] = {}
+    today_d = date.today()
+    for skey, sdata in local_subs.items():
+        if not isinstance(sdata, dict):
+            continue
+        exp = _parse_subscription_expiry(local_cfg, skey)
+        days_left = (exp - today_d).days if exp else None
+        sub_summary[normalize_origin(skey)] = {
+            "active": bool(sdata.get("active", True)) and (days_left is None or days_left >= 0),
+            "expires": exp.isoformat() if exp else None,
+            "days_remaining": days_left,
+            "plan": sdata.get("plan") or "",
+        }
+    report["local_browser_mode"] = local_prefs.get("browser_mode", "auto")
+    report["local_subscriptions"] = sub_summary
+    if args.json:
+        print(json.dumps(report, indent=2))
+        return 0
+    print(f"Portal Preflight — Ready ({len(report['ready'])}): {', '.join(report['ready']) or 'none'}")
+    if report.get("recheck_due"):
+        priority_recheck = [
+            f"{r['origin']} ({r['kind']})"
+            for r in report["recheck_due"]
+            if get_rate_policy(r["origin"]) is not None or r["origin"] in sub_summary
+        ]
+        other_cnt = len(report["recheck_due"]) - len(priority_recheck)
+        if priority_recheck:
+            suffix = f" (+{other_cnt} other hosts)" if other_cnt > 0 else ""
+            print(f"Recheck ready (single-probe): {', '.join(priority_recheck)}{suffix}")
+        else:
+            sample = [f"{r['origin']} ({r['kind']})" for r in report["recheck_due"][:6]]
+            suffix = f" (+{other_cnt - len(sample)} more)" if other_cnt > len(sample) else ""
+            print(f"Recheck ready (single-probe): {', '.join(sample)}{suffix}")
+    if sub_summary:
+        parts = []
+        for orig, info in sorted(sub_summary.items()):
+            tag = "active" if info["active"] else "expired/inactive"
+            if info["days_remaining"] is not None:
+                tag += f", {info['days_remaining']}d left"
+            parts.append(f"{orig} ({tag})")
+        print(f"Configured subscriptions ({report['local_browser_mode']}): {', '.join(parts)}")
+    else:
+        print(f"Browser mode: {report['local_browser_mode']} (no local subscriptions in .ledger/local/portals.json)")
+    if report["needs_user"]:
+        print("Access needs attention (attempt routine sign-in recovery for auth_expired before handoff):")
+        for item in report["needs_user"]:
+            cd_hint = ""
+            if item.get("status") in {"turnstile", "down"} and item.get("cooldown_until_utc"):
+                hits = item.get("consecutive_turnstile_hits") or item.get("consecutive_down_hits") or 1
+                rem_h = float(item.get("remaining_hours") or 0.0)
+                rem_label = f"~{max(1, int(round(rem_h * 60)))}m" if rem_h < 1.0 else f"~{rem_h}h"
+                cd_hint = (
+                    f" [cooldown {rem_label} remaining until {item['cooldown_until_utc']}, "
+                    f"hit #{hits}; auto single-probe recheck after expiry]"
+                )
+            print(f"  - {item['origin']} [{item['status']}]: {item['note']}{cd_hint}")
+    if report.get("turnstile_recheck"):
+        print(f"Turnstile cooldown expired (safe single-probe recheck): {', '.join(report['turnstile_recheck'])}")
+    other_recheck = [
+        f"{r['origin']} ({r['kind']})"
+        for r in (report.get("recheck_due") or [])
+        if r.get("kind") != "turnstile_recheck"
+    ]
+    if other_recheck:
+        print(f"Outage/Auth cooldown expired (safe single-probe recheck): {', '.join(other_recheck)}")
+    if report["stale"]:
+        print(f"Stale TTL (re-verify): {', '.join(report['stale'])}")
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except (OSError, ValueError) as err:
+        sys.exit(str(err))

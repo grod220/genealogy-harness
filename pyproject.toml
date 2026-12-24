@@ -1,0 +1,59 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "genealogy-harness"
+version = "0.2.1"
+description = "Evidence-first multi-agent genealogy research harness and offline Family Ledger site engine."
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [
+  { name = "grod220" },
+]
+keywords = ["genealogy", "family-history", "gedcom", "ai-agents", "mcp", "archival-research"]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Intended Audience :: End Users/Desktop",
+  "Intended Audience :: Developers",
+  "Operating System :: OS Independent",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Topic :: Sociology :: Genealogy",
+]
+requires-python = ">=3.11"
+dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/grod220/genealogy-harness"
+Repository = "https://github.com/grod220/genealogy-harness"
+Issues = "https://github.com/grod220/genealogy-harness/issues"
+
+[project.optional-dependencies]
+imaging = ["pillow>=10.0"]
+web = ["beautifulsoup4>=4.12"]
+faces = ["pillow>=10.0", "numpy>=1.26", "onnxruntime>=1.18"]
+htr = [
+  "pillow>=10.0",
+  "mlx>=0.18; sys_platform == 'darwin' and platform_machine == 'arm64'",
+  "mlx-vlm>=0.1; sys_platform == 'darwin' and platform_machine == 'arm64'",
+]
+evocations = [
+  "pillow>=10.0",
+  "mlx>=0.18; sys_platform == 'darwin' and platform_machine == 'arm64'",
+  "mflux>=0.4; sys_platform == 'darwin' and platform_machine == 'arm64'",
+]
+
+[project.scripts]
+genealogy = "genealogy_harness.cli:main"
+genealogy-harness = "genealogy_harness.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+genealogy_harness = ["site_engine/static/*"]
+"genealogy_harness.site_engine" = ["static/*"]

@@ -1,0 +1,67 @@
+{
+  "schema_version": 2,
+  "updated": "2026-01-15",
+  "root": "jordanVance",
+  "description": "Synthetic fictional test archive for genealogy-harness automated tests.",
+  "people": [
+    {
+      "id": "jordanVance",
+      "name": "Jordan Vance",
+      "living": true,
+      "aliases": [],
+      "events": [{"type": "birth", "date": "1992-05-14", "place": "Portland, Oregon, USA", "source": "S001", "status": "likely", "basis": "family_memory"}],
+      "sources": ["S001"]
+    },
+    {
+      "id": "elenaMorales",
+      "name": "Elena Morales",
+      "living": true,
+      "aliases": [],
+      "events": [{"type": "birth", "date": "1993-09-02", "place": "Santa Fe, New Mexico, USA", "source": "S001", "status": "likely", "basis": "family_memory"}],
+      "sources": ["S001"]
+    },
+    {
+      "id": "davidVance",
+      "name": "David Vance",
+      "living": true,
+      "aliases": [],
+      "events": [{"type": "birth", "date": "1964-03-11", "place": "Tacoma, Washington, USA", "source": "S001", "status": "likely", "basis": "family_memory"}],
+      "sources": ["S001"]
+    },
+    {
+      "id": "claireKowalski",
+      "name": "Claire Kowalski",
+      "living": true,
+      "aliases": [],
+      "events": [{"type": "birth", "date": "1966-08-21", "place": "Duluth, Minnesota, USA", "source": "S001", "status": "likely", "basis": "family_memory"}],
+      "sources": ["S001"]
+    },
+    {
+      "id": "arthurVance",
+      "name": "Arthur Vance",
+      "aliases": [],
+      "events": [
+        {"type": "birth", "date": "1935-02-04", "place": "Spokane, Washington, USA", "source": "S002", "status": "verified"},
+        {"type": "death", "date": "2012-11-19", "place": "Tacoma, Washington, USA", "source": "S002", "status": "verified"}
+      ],
+      "sources": ["S002"]
+    },
+    {
+      "id": "martaLindholm",
+      "name": "Marta Lindholm",
+      "aliases": [],
+      "events": [
+        {"type": "birth", "date": "1938-06-17", "place": "Gothenburg, Sweden", "source": "S002", "status": "documented"},
+        {"type": "death", "date": "2019-01-08", "place": "Tacoma, Washington, USA", "source": "S002", "status": "verified"}
+      ],
+      "sources": ["S002"]
+    }
+  ],
+  "relationships": [
+    {"type": "spouse", "person1": "jordanVance", "person2": "elenaMorales", "status": "documented", "sources": ["S001"]},
+    {"type": "parent", "parent": "davidVance", "child": "jordanVance", "parent_kind": "biological", "status": "verified", "sources": ["S001"], "note": "Synthetic birth record"},
+    {"type": "parent", "parent": "claireKowalski", "child": "jordanVance", "parent_kind": "biological", "status": "verified", "sources": ["S001"], "note": "Synthetic birth record"},
+    {"type": "parent", "parent": "arthurVance", "child": "davidVance", "parent_kind": "biological", "status": "verified", "sources": ["S002"], "note": "Synthetic census and birth"},
+    {"type": "parent", "parent": "martaLindholm", "child": "davidVance", "parent_kind": "biological", "status": "verified", "sources": ["S002"], "note": "Synthetic census and birth"}
+  ]
+}

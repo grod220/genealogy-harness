@@ -1,0 +1,1165 @@
+#!/usr/bin/env python3
+"""Common-dir CRDT Blackboard & OCC Delta Partitioner (graduated from RFC-021 Component C).
+
+Provides cross-service, cross-worktree awareness across Antigravity (`agy`), Codex (`codex`),
+and Claude Code (`claude`) by appending idempotent CRDT events to `<git-common-dir>/nexus-blackboard.jsonl`
+under a cooperative `fcntl.flock` lock, and partitions staged `proposed-delta.json` payloads via
+Optimistic Concurrency Control (Union-Find connected components + deterministic content hashes).
+
+Zero external dependencies; Python 3.9+ compatible.
+"""
+
+from __future__ import annotations
+
+import argparse
+from collections import defaultdict
+from contextlib import contextmanager
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
+import hashlib
+from uuid import uuid4
+from genealogy_harness.engine import integrity
+import json
+from pathlib import Path
+import re
+import subprocess
+import sys
+from typing import Any, Iterator
+import unicodedata
+
+from genealogy_harness.config import resolve_archive_root as _resolve_archive_root
+from genealogy_harness.filelock import exclusive_lock as _exclusive_lock
+ROOT = _resolve_archive_root()
+DEFAULT_LEASE_TTL_MINUTES = 120
+MAX_LEASE_TTL_MINUTES = 240
+AUTO_ID_PLACEHOLDERS = frozenset({"", "auto", "new", "tbd"})
+
+
+def git_common_dir(root: Path = ROOT) -> Path:
+    """Resolve the shared `.git` common directory visible to primary checkout and all linked worktrees."""
+    base = Path(root).resolve()
+    try:
+        out = subprocess.check_output(
+            ["git", "rev-parse", "--git-common-dir"],
+            cwd=base,
+            text=True,
+            stderr=subprocess.DEVNULL,
+        ).strip()
+        p = Path(out)
+        if not p.is_absolute():
+            p = (base / p).resolve()
+        return p
+    except (OSError, subprocess.CalledProcessError):
+        return base / ".git"
+
+
+def _shared_cache_dir(root: Path = ROOT) -> Path:
+    """Return a shared writable `.cache` directory (main checkout `.cache` when writable, else `root/.cache`)."""
+    cdir = git_common_dir(root)
+    primary_cache = cdir.parent / ".cache"
+    if _can_write_dir(primary_cache):
+        return primary_cache
+    return Path(root).resolve() / ".cache"
+
+
+def _can_write_dir(directory: Path) -> bool:
+    """Return True if `directory` can be created/written to (False inside read-only `.git` sandboxes)."""
+    try:
+        directory.mkdir(parents=True, exist_ok=True)
+        probe = directory / ".bb-write-probe"
+        with probe.open("a", encoding="utf-8"):
+            pass
+        probe.unlink(missing_ok=True)
+        return True
+    except OSError:
+        return False
+
+
+def _all_blackboard_event_paths(root: Path = ROOT) -> list[Path]:
+    """Return all candidate blackboard JSONL paths (`.git` common dir + `.cache` fallback) in deterministic order."""
+    cdir = git_common_dir(root)
+    candidates = [
+        cdir / "nexus-blackboard.jsonl",
+        cdir.parent / ".cache" / "nexus-blackboard.jsonl",
+        Path(root).resolve() / ".cache" / "nexus-blackboard.jsonl",
+    ]
+    seen: list[Path] = []
+    for p in candidates:
+        rp = p.resolve()
+        if rp not in seen:
+            seen.append(rp)
+    return seen
+
+
+def blackboard_paths(root: Path = ROOT) -> tuple[Path, Path]:
+    """Return `(events_jsonl_path, lock_path)` in the shared git common dir, falling back to `.cache` if `.git` is read-only."""
+    cdir = git_common_dir(root)
+    # Writable and read-only Git checkouts must serialize on the same mutex.
+    cache_dir = cdir.parent / ".cache"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    events = cdir if _can_write_dir(cdir) else cache_dir
+    return events / "nexus-blackboard.jsonl", cache_dir / "nexus-blackboard.lock"
+
+
+@contextmanager
+def _blackboard_lock(lock_path: Path) -> Iterator[None]:
+    with _exclusive_lock(lock_path):
+        yield
+
+
+def _parse_iso(ts: str | None) -> datetime | None:
+    if not ts:
+        return None
+    try:
+        dt = datetime.fromisoformat(str(ts).replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt
+    except ValueError:
+        return None
+
+
+def canonical_work_unit_id(archival_id: str, band: str = "", surname_skel: str = "") -> str:
+    """Deterministic 16-hex work-unit ID invariant to retries, timestamps, or AI service prefix."""
+    norm_id = re.sub(r"\s+", " ", (archival_id or "").strip().lower())
+    norm_band = re.sub(r"\s+", "", (band or "").strip().lower())
+    payload = f"{norm_id}|{norm_band}|{(surname_skel or '').strip().upper()}"
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
+
+
+def source_content_hash(src: dict[str, Any]) -> str:
+    """Deterministic SHA-256 fingerprint for a source record, replacing placeholder `id='auto'`."""
+    return "src:" + integrity.digest({k: v for k, v in src.items() if k not in {"id", "alias"}})
+
+
+def source_title_url_hash(src: dict[str, Any]) -> str:
+    """Secondary match hash on `(title, url)` for detecting already-merged sources even when citation/path normalized."""
+    title = re.sub(r"\s+", " ", str(src.get("title") or "").strip().lower())
+    url = str(src.get("url") or "").strip().lower().rstrip("/")
+    if not title and not url:
+        return ""
+    return "srctu:" + hashlib.sha256(f"{title}|{url}".encode("utf-8")).hexdigest()[:12]
+
+
+def coverage_content_hash(cov: dict[str, Any]) -> str:
+    """Deterministic SHA-256 fingerprint for a search-coverage record."""
+    return "cov:" + integrity.digest({k: v for k, v in cov.items() if k != "id"})
+
+
+@dataclass
+class BlackboardState:
+    """Commutative, associative, idempotent CRDT join-semilattice state for cross-service awareness."""
+
+    leases: dict[str, dict[str, Any]] = field(default_factory=dict)
+    negative_bands: dict[str, dict[str, Any]] = field(default_factory=dict)
+    clues: dict[str, dict[str, Any]] = field(default_factory=dict)
+    version_epoch: int = 0
+
+    def apply_event(self, ev: dict[str, Any]) -> bool:
+        """Idempotently merge one CRDT event. Returns True if state changed."""
+        if not isinstance(ev, dict):
+            return False
+        etype = ev.get("kind")
+        if etype == "lease":
+            uid = str(ev.get("unit_id") or "").strip()
+            if not uid:
+                return False
+            raw_clk = ev.get("clock") or [0, ""]
+            clk = (int(raw_clk[0]), str(raw_clk[1]))
+            cur = self.leases.get(uid)
+            cur_clk = (int(cur["clock"][0]), str(cur["clock"][1])) if cur and cur.get("clock") else None
+            if cur is None or cur_clk is None or cur_clk < clk:
+                self.leases[uid] = {
+                    "unit_id": uid,
+                    "generation": ev.get("generation"),
+                    "service": str(ev.get("service") or ""),
+                    "run_id": str(ev.get("run_id") or ""),
+                    "person_id": str(ev.get("person_id") or ""),
+                    "archival_id": str(ev.get("archival_id") or ""),
+                    "band": str(ev.get("band") or ""),
+                    "released": bool(ev.get("released", False)),
+                    "expires_utc": str(ev.get("expires_utc") or ""),
+                    "clock": [clk[0], clk[1]],
+                }
+                self.version_epoch = max(self.version_epoch, clk[0])
+                return True
+            return False
+
+        if etype == "negative_band":
+            uid = str(ev.get("unit_id") or "").strip()
+            if not uid:
+                return False
+            candidate = {
+                "unit_id": uid,
+                "archival_id": str(ev.get("archival_id") or ""),
+                "band": str(ev.get("band") or ""),
+                "service": str(ev.get("service") or ""),
+                "run_id": str(ev.get("run_id") or ""),
+                "scope": str(ev.get("scope") or ""),
+                "evidence_hash": str(ev.get("evidence_hash") or ""),
+            }
+            cur = self.negative_bands.get(uid)
+            # Deterministic tie-break on (evidence_hash, service, run_id) preserves commutativity
+            if cur is None or (candidate["evidence_hash"], candidate["service"], candidate["run_id"]) > (
+                cur["evidence_hash"], cur["service"], cur["run_id"]
+            ):
+                self.negative_bands[uid] = candidate
+                return True
+            return False
+
+        if etype == "clue":
+            cid = str(ev.get("clue_id") or "").strip()
+            if not cid:
+                return False
+            candidate = {
+                "clue_id": cid,
+                "person_id": str(ev.get("person_id") or ""),
+                "service": str(ev.get("service") or ""),
+                "run_id": str(ev.get("run_id") or ""),
+                "summary": str(ev.get("summary") or ""),
+                "artifact_sha256": str(ev.get("artifact_sha256") or ""),
+            }
+            cur = self.clues.get(cid)
+            if cur is None or (candidate["artifact_sha256"], candidate["service"], candidate["run_id"]) > (
+                cur["artifact_sha256"], cur["service"], cur["run_id"]
+            ):
+                self.clues[cid] = candidate
+                return True
+            return False
+
+        return False
+
+    def merge(self, other: "BlackboardState") -> "BlackboardState":
+        """Join-semilattice merge (commutative, associative, idempotent)."""
+        merged = BlackboardState(version_epoch=max(self.version_epoch, other.version_epoch))
+        for src in (self, other):
+            for lease in src.leases.values():
+                merged.apply_event({"kind": "lease", **lease})
+            for nb in src.negative_bands.values():
+                merged.apply_event({"kind": "negative_band", **nb})
+            for cl in src.clues.values():
+                merged.apply_event({"kind": "clue", **cl})
+        return merged
+
+    def active_leases(self, now: datetime | None = None) -> dict[str, dict[str, Any]]:
+        now = now or datetime.now(timezone.utc)
+        out: dict[str, dict[str, Any]] = {}
+        for uid, lease in self.leases.items():
+            if lease.get("released"):
+                continue
+            exp = _parse_iso(lease.get("expires_utc"))
+            if exp is not None and exp <= now:
+                continue
+            out[uid] = lease
+        return out
+
+    def active_leased_persons(self, now: datetime | None = None) -> set[str]:
+        return {
+            lease["person_id"]
+            for lease in self.active_leases(now=now).values()
+            if lease.get("person_id")
+        }
+
+
+def load_state(root: Path = ROOT) -> BlackboardState:
+    """Load the shared CRDT state by replaying `<git-common-dir>` and `.cache` blackboard logs."""
+    state = BlackboardState()
+    for events_path in _all_blackboard_event_paths(root):
+        if not events_path.is_file():
+            continue
+        try:
+            for line in events_path.read_text(encoding="utf-8").splitlines():
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    ev = json.loads(line)
+                except ValueError:
+                    continue
+                state.apply_event(ev)
+        except OSError:
+            continue
+    return state
+
+
+def append_event(event: dict[str, Any], root: Path = ROOT) -> BlackboardState:
+    """Atomically append one CRDT event under cooperative flock and return updated state."""
+    events_path, lock_path = blackboard_paths(root)
+    with _blackboard_lock(lock_path):
+        events_path.parent.mkdir(parents=True, exist_ok=True)
+        with events_path.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(event, ensure_ascii=False, sort_keys=True) + "\n")
+        return load_state(root)
+
+
+def check_collision(
+    *,
+    archival_id: str = "",
+    band: str = "",
+    surname_skel: str = "",
+    person_id: str = "",
+    service: str = "",
+    run_id: str = "",
+    root: Path = ROOT,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """Check whether a work unit or person is already leased or exhausted by another worker."""
+    now = now or datetime.now(timezone.utc)
+    state = load_state(root)
+    active = state.active_leases(now=now)
+    uid = canonical_work_unit_id(archival_id, band, surname_skel) if archival_id else ""
+
+    if uid and uid in state.negative_bands:
+        return {
+            "collision": True,
+            "reason": "negative_band_exhausted",
+            "unit_id": uid,
+            "holder": state.negative_bands[uid],
+        }
+    if uid and uid in active:
+        holder = active[uid]
+        if not (run_id and holder.get("run_id") == run_id):
+            return {
+                "collision": True,
+                "reason": "active_unit_lease",
+                "unit_id": uid,
+                "holder": holder,
+            }
+    if person_id:
+        for holder in active.values():
+            if holder.get("person_id") == person_id:
+                if run_id and holder.get("run_id") == run_id:
+                    continue
+                if service and holder.get("service") == service and not archival_id:
+                    continue
+                return {
+                    "collision": True,
+                    "reason": "active_person_lease",
+                    "unit_id": holder.get("unit_id", ""),
+                    "holder": holder,
+                }
+    return {"collision": False, "reason": "clear", "unit_id": uid, "holder": None}
+
+
+def lease_unit(
+    *,
+    archival_id: str,
+    band: str = "",
+    surname_skel: str = "",
+    person_id: str = "",
+    service: str,
+    run_id: str,
+    ttl_minutes: int = DEFAULT_LEASE_TTL_MINUTES,
+    root: Path = ROOT,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """Acquire an advisory CRDT lease on `(archival_id, band, surname_skel)` unless collided."""
+    now = now or datetime.now(timezone.utc)
+    uid = canonical_work_unit_id(archival_id, band, surname_skel)
+    events_path, lock_path = blackboard_paths(root)
+    with _blackboard_lock(lock_path):
+        state = load_state(root)
+        active = state.active_leases(now=now)
+        if uid in state.negative_bands:
+            return {
+                "granted": False,
+                "reason": "negative_band_exhausted",
+                "unit_id": uid,
+                "holder": state.negative_bands[uid],
+            }
+        if uid in active and (active[uid].get("run_id"), active[uid].get("service")) != (run_id, service):
+            return {
+                "granted": False,
+                "reason": "active_unit_lease",
+                "unit_id": uid,
+                "holder": active[uid],
+            }
+        if uid in active:
+            return {"granted": True, "reason": "already_owned", "unit_id": uid, "lease": active[uid]}
+        for held in active.values():
+            if person_id and held.get("person_id") == person_id and (held.get("run_id"), held.get("service")) != (run_id, service):
+                return {"granted": False, "reason": "active_person_lease", "unit_id": uid, "holder": held}
+        next_clk = state.version_epoch + 1
+        effective_ttl = min(MAX_LEASE_TTL_MINUTES, max(5, int(ttl_minutes)))
+        expires = (now + timedelta(minutes=effective_ttl)).isoformat(timespec="seconds")
+        ev = {
+            "kind": "lease",
+            "unit_id": uid,
+            "service": service,
+            "run_id": run_id,
+            "person_id": person_id,
+            "archival_id": archival_id,
+            "band": band,
+            "released": False,
+            "generation": uuid4().hex,
+            "expires_utc": expires,
+            "ts_utc": now.isoformat(timespec="seconds"),
+            "clock": [next_clk, run_id],
+        }
+        events_path.parent.mkdir(parents=True, exist_ok=True)
+        with events_path.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(ev, ensure_ascii=False, sort_keys=True) + "\n")
+    return {"granted": True, "reason": "granted", "unit_id": uid, "lease": ev}
+
+
+def release_unit(
+    *,
+    generation: str | None = None,
+    unit_id: str,
+    service: str,
+    run_id: str,
+    root: Path = ROOT,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """Release an active CRDT work-unit lease."""
+    now = now or datetime.now(timezone.utc)
+    events_path, lock_path = blackboard_paths(root)
+    with _blackboard_lock(lock_path):
+        state = load_state(root)
+        cur = state.active_leases(now=now).get(unit_id) or {}
+        if not cur or cur.get("released"):
+            return {"released": False, "reason": "not_active", "unit_id": unit_id}
+        cur_gen = cur.get("generation")
+        gen_ok = bool(cur_gen and generation and generation == cur_gen)
+        if cur_gen and generation != cur_gen:
+            return {"released": False, "reason": "generation_mismatch", "unit_id": unit_id}
+        if not gen_ok and (not service or not run_id):
+            return {"released": False, "reason": "missing_service_or_run_id", "unit_id": unit_id}
+        if service and service != cur.get("service"):
+            return {"released": False, "reason": "not_current_holder", "unit_id": unit_id}
+        if run_id and run_id != cur.get("run_id"):
+            return {"released": False, "reason": "not_current_holder", "unit_id": unit_id}
+        eff_service = service or cur.get("service", "")
+        eff_run_id = run_id or cur.get("run_id", "")
+        next_clk = state.version_epoch + 1
+        ev = {
+            "kind": "lease",
+            "unit_id": unit_id,
+            "service": eff_service,
+            "run_id": eff_run_id,
+            "person_id": cur.get("person_id", ""),
+            "archival_id": cur.get("archival_id", ""),
+            "band": cur.get("band", ""),
+            "released": True,
+            "expires_utc": now.isoformat(timespec="seconds"),
+            "ts_utc": now.isoformat(timespec="seconds"),
+            "clock": [next_clk, eff_run_id or "release"],
+        }
+        events_path.parent.mkdir(parents=True, exist_ok=True)
+        with events_path.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(ev, ensure_ascii=False, sort_keys=True) + "\n")
+    return {"released": True, "unit_id": unit_id, "lease": ev}
+
+
+def record_negative_band(
+    *,
+    archival_id: str,
+    band: str = "",
+    surname_skel: str = "",
+    service: str,
+    run_id: str,
+    scope: str = "",
+    evidence_hash: str = "",
+    root: Path = ROOT,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """Broadcast an exhausted negative band so sibling services immediately skip re-sweeping it."""
+    now = now or datetime.now(timezone.utc)
+    uid = canonical_work_unit_id(archival_id, band, surname_skel)
+    ev_hash = evidence_hash or hashlib.sha256(f"{uid}|{scope}".encode("utf-8")).hexdigest()[:12]
+    ev = {
+        "kind": "negative_band",
+        "unit_id": uid,
+        "archival_id": archival_id,
+        "band": band,
+        "service": service,
+        "run_id": run_id,
+        "scope": scope,
+        "evidence_hash": ev_hash,
+        "ts_utc": now.isoformat(timespec="seconds"),
+    }
+    append_event(ev, root=root)
+    return ev
+
+
+def record_clue(
+    *,
+    person_id: str,
+    summary: str,
+    service: str,
+    run_id: str,
+    artifact_sha256: str = "",
+    clue_id: str = "",
+    root: Path = ROOT,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """Broadcast a cross-service discovery clue (e.g., portrait lead, deed link, surname alias)."""
+    now = now or datetime.now(timezone.utc)
+    cid = clue_id or "clue-" + hashlib.sha256(f"{person_id}|{summary}|{artifact_sha256}".encode("utf-8")).hexdigest()[:12]
+    ev = {
+        "kind": "clue",
+        "clue_id": cid,
+        "person_id": person_id,
+        "service": service,
+        "run_id": run_id,
+        "summary": summary,
+        "artifact_sha256": artifact_sha256,
+        "ts_utc": now.isoformat(timespec="seconds"),
+    }
+    append_event(ev, root=root)
+    return ev
+
+
+# ---------------------------------------------------------------------------
+# OCC Connected-Component Delta Partitioning & Phantom Staging Detection
+# ---------------------------------------------------------------------------
+
+def build_head_fingerprints(
+    existing_sources: list[dict[str, Any]] | None = None,
+    existing_coverage: list[dict[str, Any]] | None = None,
+) -> tuple[set[str], set[str], set[str]]:
+    """Build deterministic content-hash sets from HEAD sources.json and search-coverage.json."""
+    src_hashes: set[str] = set()
+    src_tu_hashes: set[str] = set()
+    for src in existing_sources or []:
+        if not isinstance(src, dict):
+            continue
+        h = source_content_hash(src)
+        if h:
+            src_hashes.add(h)
+        tu = source_title_url_hash(src)
+        if tu:
+            src_tu_hashes.add(tu)
+    cov_hashes: set[str] = set()
+    for cov in existing_coverage or []:
+        if not isinstance(cov, dict):
+            continue
+        ch = coverage_content_hash(cov)
+        if ch:
+            cov_hashes.add(ch)
+    return src_hashes, src_tu_hashes, cov_hashes
+
+
+def is_delta_already_merged_in_head(
+    delta: dict[str, Any],
+    *,
+    existing_pids: set[str],
+    existing_sids: set[str],
+    head_src_hashes: set[str],
+    head_src_tu_hashes: set[str],
+    head_cov_hashes: set[str],
+) -> bool:
+    """Return True if a delta adds >=1 people/sources/coverage, has no other pending mutations, and EVERY added item is already in HEAD."""
+    if not isinstance(delta, dict):
+        return False
+    try:
+        integrity.validate_shape(delta)
+    except ValueError:
+        return False
+    if any(delta.get(k) for k in integrity.OPERATIONS if k not in ("add_sources", "add_coverage")):
+        return False
+    # An explicit ID alone never proves equivalence. Only generated-ID rows
+    # with complete matching payloads can be recognized without a receipt.
+    checks = set()
+    for key, fn, known in (("add_sources", source_content_hash, head_src_hashes),
+                           ("add_coverage", coverage_content_hash, head_cov_hashes)):
+        for row in delta.get(key, []):
+            fingerprint = fn(row)
+            if (str(row.get("id", "")).lower() not in AUTO_ID_PLACEHOLDERS
+                    or fingerprint not in known or fingerprint in checks):
+                return False
+            checks.add(fingerprint)
+    return bool(checks)
+
+
+_DELTA_MUTATION_KEYS = integrity.OPERATIONS
+
+_NAME_IGNORE_TOKENS = frozenset({
+    "sr", "jr", "elder", "younger", "ii", "iii", "iv",
+    "mr", "mrs", "ms", "dr", "rev", "capt", "col", "maj", "lt", "sgt", "ens", "gen",
+    "herr", "frau", "jungfer", "meister", "pastor", "cantor", "don", "dona", "doña",
+    "der", "die", "das", "des", "den", "dem", "von", "van", "de", "del", "la", "y",
+})
+_GENERIC_NAME_TOKENS = frozenset({
+    "", "unknown", "unnamed", "child", "infant", "sohn", "tochter", "kind", "frau",
+    "widow", "witwe", "wife", "husband", "nn", "none", "tbd",
+})
+_PLACE_STOPWORDS = frozenset({
+    "county", "province", "state", "states", "united", "germany", "england", "france",
+    "italy", "spain", "poland", "canada", "puerto", "rico", "lower", "upper", "north",
+    "south", "east", "west", "new", "old", "parish", "church", "register", "town",
+    "city", "village", "district", "kreis", "amt", "land", "saxony", "prussia",
+    "about", "before", "after", "between", "born", "died", "buried", "married",
+    "baptized", "living", "widow", "wife", "husband", "father", "mother", "daughter",
+    "son", "original", "record", "will", "deed", "census", "probate",
+})
+
+
+def _fold_token(raw: str) -> str:
+    s = raw.replace("ß", "s").replace("ẞ", "s").lower()
+    s = unicodedata.normalize("NFKD", s)
+    s = "".join(ch for ch in s if not unicodedata.combining(ch))
+    s = re.sub(r"[^a-z0-9]+", "", s)
+    # Collapse double consonants so Strauß/Strauss and Müller/Muller match cleanly.
+    s = re.sub(r"(.)\1+", r"\1", s)
+    return s
+
+
+def _person_name_keys(person: dict[str, Any]) -> set[tuple[str, str]]:
+    """Return normalized (first, last) token pairs for a person's primary name and aliases."""
+    keys: set[tuple[str, str]] = set()
+    raw_names: list[str] = []
+    if person.get("name"):
+        raw_names.append(str(person["name"]))
+    for alias in person.get("aliases") or []:
+        if alias:
+            raw_names.append(str(alias))
+    for nm in raw_names:
+        cleaned = re.sub(r"\([^)]*\)", " ", nm)
+        cleaned = re.sub(r'["“”\'‘’]', " ", cleaned)
+        toks = []
+        for piece in re.split(r"[\s,;/]+", cleaned):
+            ft = _fold_token(piece)
+            if ft and len(ft) >= 2 and ft not in _NAME_IGNORE_TOKENS:
+                toks.append(ft)
+        if len(toks) >= 2:
+            first, last = toks[0], toks[-1]
+            if first not in _GENERIC_NAME_TOKENS and last not in _GENERIC_NAME_TOKENS and first != last:
+                keys.add((first, last))
+    return keys
+
+
+def _person_place_tokens(person: dict[str, Any]) -> set[str]:
+    """Return specific locality tokens extracted from a person's events and summary/notes."""
+    parts: list[str] = []
+    for k in ("birthPlace", "deathPlace", "locality", "place"):
+        if person.get(k):
+            parts.append(str(person[k]))
+    for ev in person.get("events") or []:
+        if isinstance(ev, dict) and ev.get("place"):
+            parts.append(str(ev["place"]))
+    for k in ("summary", "notes"):
+        if person.get(k):
+            parts.append(str(person[k])[:280])
+    tokens: set[str] = set()
+    for part in parts:
+        for piece in re.split(r"[^A-Za-zÀ-ÖØ-öø-ÿß]+", part):
+            ft = _fold_token(piece)
+            if len(ft) >= 4 and ft not in _PLACE_STOPWORDS:
+                tokens.add(ft)
+    return tokens
+
+
+def is_noop_delta(delta: dict[str, Any]) -> bool:
+    """Return True if a proposed-delta.json payload contains zero actionable mutations."""
+    if not isinstance(delta, dict):
+        return True
+    for key in _DELTA_MUTATION_KEYS:
+        val = delta.get(key)
+        if isinstance(val, (list, dict)) and len(val) > 0:
+            return False
+    return True
+
+
+def occ_partition_deltas(
+    deltas: list[tuple[str, dict[str, Any]]],
+    *,
+    existing_pids: set[str],
+    existing_sids: set[str],
+    existing_sources: list[dict[str, Any]] | None = None,
+    existing_coverage: list[dict[str, Any]] | None = None,
+    existing_people: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Partition staged `proposed-delta.json` payloads via OCC Union-Find + deterministic content hashes.
+
+    Replaces `"id": "auto"` placeholder ambiguity with deterministic content hashes so disjoint
+    deltas never falsely conflict, separates already-merged staging phantoms and empty no-op deltas
+    from genuinely pending work, flags new `add_people` that near-duplicate existing HEAD people by
+    name + locality (FRIC-444), and groups true resource collisions into serial conflict clusters.
+    """
+    head_src_hashes, head_src_tu_hashes, head_cov_hashes = build_head_fingerprints(
+        existing_sources, existing_coverage
+    )
+    head_people_by_name: dict[tuple[str, str], list[tuple[str, str, set[str]]]] = defaultdict(list)
+    for hp in existing_people or []:
+        if not isinstance(hp, dict) or not hp.get("id"):
+            continue
+        hpid = str(hp["id"])
+        hname = str(hp.get("name") or "")
+        hplaces = _person_place_tokens(hp)
+        for nk in _person_name_keys(hp):
+            head_people_by_name[nk].append((hpid, hname, hplaces))
+
+    active_deltas: list[tuple[str, dict[str, Any]]] = []
+    already_merged_phantoms: list[str] = []
+    noop_skipped: list[str] = []
+    stale_against_main: list[str] = []
+    near_dup_against_head: dict[str, list[dict[str, Any]]] = {}
+
+    for cid, d in deltas:
+        if not isinstance(d, dict):
+            continue
+        if is_noop_delta(d):
+            noop_skipped.append(cid)
+            continue
+        if is_delta_already_merged_in_head(
+            d,
+            existing_pids=existing_pids,
+            existing_sids=existing_sids,
+            head_src_hashes=head_src_hashes,
+            head_src_tu_hashes=head_src_tu_hashes,
+            head_cov_hashes=head_cov_hashes,
+        ):
+            already_merged_phantoms.append(cid)
+            continue
+        active_deltas.append((cid, d))
+
+    parent = list(range(len(active_deltas)))
+
+    def find(x: int) -> int:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    def union(a: int, b: int) -> None:
+        ra, rb = find(a), find(b)
+        if ra != rb:
+            parent[rb] = ra
+
+    resource_owners: dict[str, list[int]] = defaultdict(list)
+
+    for idx, (cid, d) in enumerate(active_deltas):
+        touched_res: set[str] = set()
+        new_pids = {str(x.get("id")) for x in (d.get("add_people") or []) if isinstance(x, dict) and x.get("id")}
+        upd_pids = {str(x.get("id")) for x in (d.get("update_people") or []) if isinstance(x, dict) and x.get("id")}
+        rel_pids: set[str] = set()
+        for r in list(d.get("add_relationships") or []) + list(d.get("update_relationships") or []) + list(d.get("remove_relationships") or []):
+            if isinstance(r, dict):
+                for k in ("child", "parent", "person1", "person2"):
+                    if r.get(k):
+                        rel_pids.add(str(r[k]))
+        for m in d.get("merge_people") or []:
+            if isinstance(m, dict):
+                for k in ("keep", "keep_id", "drop", "drop_id", "merge", "from", "into", "source", "target"):
+                    if m.get(k):
+                        rel_pids.add(str(m[k]))
+        for c_entry in d.get("add_ceilings") or []:
+            if isinstance(c_entry, dict) and c_entry.get("person_id"):
+                touched_res.add(f"ceil:{c_entry['person_id']}")
+
+        src_ids: set[str] = set()
+        src_keys: set[str] = set()
+        for x in d.get("add_sources") or []:
+            if not isinstance(x, dict):
+                continue
+            sid_val = str(x.get("id") or "").strip()
+            if sid_val and sid_val.lower() not in AUTO_ID_PLACEHOLDERS and not sid_val.startswith("SRC-"):
+                src_ids.add(sid_val)
+            else:
+                sh = source_content_hash(x)
+                if sh:
+                    src_keys.add(sh)
+        for x in d.get("update_sources") or []:
+            if isinstance(x, dict) and x.get("id"):
+                src_keys.add(str(x["id"]))
+
+        cov_keys: set[str] = set()
+        for x in d.get("add_coverage") or []:
+            if not isinstance(x, dict):
+                continue
+            cid_val = str(x.get("id") or "").strip()
+            if cid_val and cid_val.lower() not in AUTO_ID_PLACEHOLDERS and not cid_val.startswith("COV-auto"):
+                cov_keys.add(cid_val)
+            else:
+                ch = coverage_content_hash(x)
+                if ch:
+                    cov_keys.add(ch)
+
+        if (new_pids & existing_pids) or (src_ids & existing_sids):
+            stale_against_main.append(cid)
+
+        if head_people_by_name:
+            merged_ids: set[str] = set()
+            for m in d.get("merge_people") or []:
+                if isinstance(m, dict):
+                    for k in ("keep", "keep_id", "drop", "drop_id", "merge", "from", "into"):
+                        if m.get(k):
+                            merged_ids.add(str(m[k]))
+            nd_hits: list[dict[str, Any]] = []
+            for p_obj in d.get("add_people") or []:
+                if not isinstance(p_obj, dict):
+                    continue
+                npid = str(p_obj.get("id") or "")
+                if not npid or npid in existing_pids or npid in merged_ids:
+                    continue
+                p_places = _person_place_tokens(p_obj)
+                if not p_places:
+                    continue
+                matched_hids: set[str] = set()
+                for nk in _person_name_keys(p_obj):
+                    for hpid, hname, hplaces in head_people_by_name.get(nk, ()):
+                        if hpid in matched_hids or hpid in merged_ids:
+                            continue
+                        shared = sorted(p_places & hplaces)
+                        if shared:
+                            matched_hids.add(hpid)
+                            nd_hits.append({
+                                "new_id": npid,
+                                "new_name": str(p_obj.get("name") or ""),
+                                "head_id": hpid,
+                                "head_name": hname,
+                                "shared_places": shared[:5],
+                            })
+            if nd_hits:
+                near_dup_against_head[cid] = nd_hits
+
+        for p in new_pids | upd_pids | rel_pids:
+            touched_res.add(f"pid:{p}")
+        for s in src_ids | src_keys:
+            touched_res.add(f"sid:{s}")
+        for c in cov_keys:
+            touched_res.add(f"cov:{c}")
+        # Include dependencies, not only IDs a patch creates.
+        def references(obj):
+            if isinstance(obj, list):
+                for child in obj:
+                    references(child)
+            elif isinstance(obj, dict):
+                for field, val in obj.items():
+                    prefix = {
+                        "person_id": "pid", "people": "pid", "person_ids": "pid",
+                        "distinct_from_person_ids": "pid", "source_ids": "sid", "sources": "sid",
+                        "add_sources": "sid", "source": "sid", "supporting_sources": "sid",
+                        "contradicting_sources": "sid", "depends_on": "hyp",
+                    }.get(field)
+                    if prefix:
+                        for ref in val if isinstance(val, list) else [val]:
+                            if isinstance(ref, str):
+                                touched_res.add(f"{prefix}:{ref}")
+                    references(val)
+        references(d)
+        for op, prefix in (("add_hypotheses", "hyp"), ("add_disambiguations", "dis"),
+                           ("add_leads", "lead"), ("close_leads", "lead")):
+            for row in d.get(op, []):
+                rid = str(row.get("id") or "")
+                if rid.lower() in AUTO_ID_PLACEHOLDERS:
+                    rid = integrity.digest({k: v for k, v in row.items() if k != "id"})
+                touched_res.add(f"{prefix}:{rid}")
+        for row in d.get("add_sources", []):
+            if row.get("path"):
+                touched_res.add("path:" + row["path"])
+        for rkey in touched_res:
+            resource_owners[rkey].append(idx)
+
+    contended_resources = 0
+    for idxs in resource_owners.values():
+        if len(idxs) > 1:
+            contended_resources += 1
+            for other in idxs[1:]:
+                union(idxs[0], other)
+
+    components: dict[int, list[str]] = defaultdict(list)
+    for idx in range(len(active_deltas)):
+        components[find(idx)].append(active_deltas[idx][0])
+
+    blocked_singletons = set(stale_against_main) | set(near_dup_against_head)
+    conflict_free_singletons = sorted(grp[0] for grp in components.values() if len(grp) == 1 and grp[0] not in blocked_singletons)
+    conflict_clusters = sorted((sorted(grp) for grp in components.values() if len(grp) > 1), key=lambda g: (-len(g), g[0]))
+
+    return {
+        "deltas_scanned": len(deltas),
+        "active_pending_deltas": len(active_deltas),
+        "already_merged_phantoms": sorted(already_merged_phantoms),
+        "already_merged_phantom_count": len(already_merged_phantoms),
+        "noop_skipped": sorted(noop_skipped),
+        "noop_skipped_count": len(noop_skipped),
+        "disjoint_occ_partitions": len(components),
+        "conflict_free_singletons": conflict_free_singletons,
+        "conflict_free_singleton_count": len(conflict_free_singletons),
+        "conflict_clusters": conflict_clusters,
+        "overlapping_cluster_count": len(conflict_clusters),
+        "contended_resource_keys": contended_resources,
+        "cas_stale_id_collisions_with_head": sorted(stale_against_main),
+        "near_dup_collisions_with_head": near_dup_against_head,
+        "near_dup_collision_count": len(near_dup_against_head),
+    }
+
+
+def _read_git_head_json(root: Path, relpath: str) -> Any | None:
+    """Read a canonical JSON file from git HEAD when available, else fall back to disk."""
+    try:
+        proc = subprocess.run(
+            ["git", "show", f"HEAD:{relpath}"],
+            cwd=root,
+            capture_output=True,
+            text=True,
+        )
+        if proc.returncode == 0 and proc.stdout.strip():
+            return json.loads(proc.stdout)
+    except (OSError, ValueError, json.JSONDecodeError):
+        pass
+    disk_path = root / relpath
+    if disk_path.is_file():
+        return json.loads(disk_path.read_text(encoding="utf-8"))
+    return None
+
+
+def _load_head_state(root: Path = ROOT) -> tuple[set[str], set[str], list[dict[str, Any]], list[dict[str, Any]]]:
+    pids: set[str] = set()
+    sids: set[str] = set()
+    sources: list[dict[str, Any]] = []
+    coverage: list[dict[str, Any]] = []
+    tdata = _read_git_head_json(root, "family/tree.json")
+    if isinstance(tdata, dict):
+        pids = {str(p["id"]) for p in tdata.get("people", []) if isinstance(p, dict) and p.get("id")}
+    sdata = _read_git_head_json(root, "family/sources.json")
+    if sdata is not None:
+        sources = sdata.get("sources", []) if isinstance(sdata, dict) else sdata
+        sids = {str(s["id"]) for s in sources if isinstance(s, dict) and s.get("id")}
+    cdata = _read_git_head_json(root, "project/search-coverage.json")
+    if isinstance(cdata, dict):
+        coverage = cdata.get("entries", [])
+    return pids, sids, sources, coverage
+
+
+def _load_head_people(root: Path = ROOT) -> list[dict[str, Any]]:
+    tdata = _read_git_head_json(root, "family/tree.json")
+    if isinstance(tdata, dict):
+        return [p for p in tdata.get("people", []) if isinstance(p, dict) and p.get("id")]
+    return []
+
+
+def build_live_occ_plan(root: Path = ROOT) -> dict[str, Any]:
+    """Scan unintegrated contribution deltas on disk and partition them via OCC."""
+    from check_contribution import TREE_DELTA_NAMES, find_unintegrated_runs
+
+    pids, sids, sources, coverage = _load_head_state(root)
+    head_people = _load_head_people(root)
+    runs = find_unintegrated_runs(root, include_merged_phantoms=True)
+    deltas: list[tuple[str, dict[str, Any]]] = []
+    contrib_root = root / "research/contributions"
+    held = {}
+    for item in runs:
+        cid = item["run_id"]
+        cdir = contrib_root / cid
+        if item.get("hold"):
+            held[cid] = item["hold"]
+            continue
+        for fn in TREE_DELTA_NAMES:
+            df = cdir / fn
+            if df.is_file():
+                try:
+                    data = json.loads(df.read_text(encoding="utf-8"))
+                    integrity.validate_shape(data)
+                    deltas.append((cid, data))
+                except (OSError, ValueError) as exc:
+                    held[cid] = str(exc)
+                break
+    plan = occ_partition_deltas(
+        deltas,
+        existing_pids=pids,
+        existing_sids=sids,
+        existing_sources=sources,
+        existing_coverage=coverage,
+        existing_people=head_people,
+    )
+    plan["held_for_review"] = held
+    plan["held_count"] = len(held)
+    _blind_markers = (
+        "second-reading",
+        "second reading",
+        "proposal sha256",
+        "independent review",
+        "distinct reviewer",
+    )
+    blind_items: list[tuple[float, str]] = []
+    for cid, reason in held.items():
+        if any(m in str(reason).lower() for m in _blind_markers):
+            cdir = contrib_root / cid
+            mtime = cdir.stat().st_mtime if cdir.exists() else 0.0
+            blind_items.append((mtime, cid))
+    blind_items.sort(reverse=True)
+    plan["needs_blind_review"] = [cid for _, cid in blind_items]
+    plan["needs_blind_review_count"] = len(blind_items)
+    _img_exts = (".jpg", ".jpeg", ".png", ".webp", ".tif", ".tiff")
+    visual_audit: list[str] = []
+    for cid, data in deltas:
+        if not isinstance(data, dict):
+            continue
+        if not (data.get("add_people") or data.get("add_relationships")):
+            continue
+        has_local_img = any(
+            isinstance(s, dict)
+            and str(s.get("path") or "").strip()
+            and not str(s.get("path") or "").strip().startswith(("http://", "https://"))
+            and str(s.get("path") or "").strip().lower().endswith(_img_exts)
+            for s in (data.get("add_sources") or [])
+        )
+        if not has_local_img:
+            continue
+        sr_path = contrib_root / cid / "second-reading.md"
+        if sr_path.is_file() and len(sr_path.read_text(encoding="utf-8", errors="replace").strip()) >= 40:
+            continue
+        visual_audit.append(cid)
+    plan["visual_audit_recommended"] = sorted(visual_audit)
+    plan["visual_audit_recommended_count"] = len(visual_audit)
+    return plan
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--root", type=Path, default=ROOT)
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    ls = sub.add_parser("lease", help="Acquire a cross-service CRDT work-unit lease")
+    ls.add_argument("--archival-id", required=True)
+    ls.add_argument("--band", default="")
+    ls.add_argument("--surname-skel", default="")
+    ls.add_argument("--person-id", default="")
+    ls.add_argument("--service", required=True, help="e.g., agy, codex, claude")
+    ls.add_argument("--run-id", required=True)
+    ls.add_argument("--ttl-minutes", type=int, default=DEFAULT_LEASE_TTL_MINUTES)
+    ls.add_argument("--json", action="store_true")
+
+    rl = sub.add_parser("release", help="Release an active CRDT work-unit lease")
+    rl.add_argument("--unit-id", required=True)
+    rl.add_argument("--generation")
+    rl.add_argument("--service", default="")
+    rl.add_argument("--run-id", default="")
+    rl.add_argument("--json", action="store_true")
+
+    nb = sub.add_parser("negative", help="Record an exhausted negative band across services")
+    nb.add_argument("--archival-id", required=True)
+    nb.add_argument("--band", default="")
+    nb.add_argument("--surname-skel", default="")
+    nb.add_argument("--service", required=True)
+    nb.add_argument("--run-id", required=True)
+    nb.add_argument("--scope", default="")
+    nb.add_argument("--json", action="store_true")
+
+    cl = sub.add_parser("clue", help="Broadcast a discovery clue across services")
+    cl.add_argument("--person-id", required=True)
+    cl.add_argument("--summary", required=True)
+    cl.add_argument("--service", required=True)
+    cl.add_argument("--run-id", required=True)
+    cl.add_argument("--artifact-sha256", default="")
+    cl.add_argument("--json", action="store_true")
+
+    ck = sub.add_parser("check", help="Check whether a work unit or person has an active lease or negative band")
+    ck.add_argument("--archival-id", default="")
+    ck.add_argument("--band", default="")
+    ck.add_argument("--surname-skel", default="")
+    ck.add_argument("--person-id", default="")
+    ck.add_argument("--service", default="")
+    ck.add_argument("--run-id", default="")
+    ck.add_argument("--json", action="store_true")
+
+    st = sub.add_parser("status", aliases=["list", "leases"], help="Show live CRDT blackboard summary")
+    st.add_argument("--json", action="store_true")
+
+    op = sub.add_parser("occ-plan", help="Partition unintegrated proposed-delta.json bundles via OCC")
+    op.add_argument("--json", action="store_true")
+
+    args = parser.parse_args(argv)
+    root = args.root
+
+    if args.command == "lease":
+        res = lease_unit(
+            archival_id=args.archival_id,
+            band=args.band,
+            surname_skel=args.surname_skel,
+            person_id=args.person_id,
+            service=args.service,
+            run_id=args.run_id,
+            ttl_minutes=args.ttl_minutes,
+            root=root,
+        )
+        print(json.dumps(res, indent=2) if args.json else f"Lease [{res['reason']}] unit={res['unit_id']} generation={res.get('lease', {}).get('generation', '')}")
+        return 0 if res["granted"] else 2
+
+    if args.command == "release":
+        res = release_unit(unit_id=args.unit_id, service=args.service, run_id=args.run_id, root=root, generation=args.generation)
+        if args.json:
+            print(json.dumps(res, indent=2))
+        else:
+            reason_bit = f" reason={res['reason']}" if not res["released"] and res.get("reason") else ""
+            print(f"Released={res['released']} unit={res['unit_id']}{reason_bit}")
+        return 0 if res["released"] else 2
+
+    if args.command == "negative":
+        res = record_negative_band(
+            archival_id=args.archival_id,
+            band=args.band,
+            surname_skel=args.surname_skel,
+            service=args.service,
+            run_id=args.run_id,
+            scope=args.scope,
+            root=root,
+        )
+        print(json.dumps(res, indent=2) if args.json else f"Recorded negative band unit={res['unit_id']}")
+        return 0
+
+    if args.command == "clue":
+        res = record_clue(
+            person_id=args.person_id,
+            summary=args.summary,
+            service=args.service,
+            run_id=args.run_id,
+            artifact_sha256=args.artifact_sha256,
+            root=root,
+        )
+        print(json.dumps(res, indent=2) if args.json else f"Recorded clue {res['clue_id']} for {res['person_id']}")
+        return 0
+
+    if args.command == "check":
+        res = check_collision(
+            archival_id=args.archival_id,
+            band=args.band,
+            surname_skel=args.surname_skel,
+            person_id=args.person_id,
+            service=args.service,
+            run_id=args.run_id,
+            root=root,
+        )
+        print(json.dumps(res, indent=2) if args.json else f"Collision={res['collision']} ({res['reason']})")
+        return 2 if res["collision"] else 0
+
+    if args.command == "occ-plan":
+        res = build_live_occ_plan(root)
+        if args.json:
+            print(json.dumps(res, indent=2, ensure_ascii=False))
+        else:
+            print(
+                f"OCC Delta Plan: scanned={res['deltas_scanned']}, active_pending={res['active_pending_deltas']}, "
+                f"already_merged_phantoms={res['already_merged_phantom_count']}, "
+                f"conflict_free_singletons={res['conflict_free_singleton_count']}, "
+                f"conflict_clusters={res['overlapping_cluster_count']}"
+            )
+            if res["conflict_free_singletons"]:
+                print("  Fast-merge singletons: " + ", ".join(res["conflict_free_singletons"][:10]))
+        return 0
+
+    state = load_state(root)
+    active = state.active_leases()
+    summary = {
+        "common_dir": str(git_common_dir(root)),
+        "version_epoch": state.version_epoch,
+        "active_leases": len(active),
+        "total_leases_recorded": len(state.leases),
+        "negative_bands": len(state.negative_bands),
+        "clues": len(state.clues),
+        "active_leased_persons": sorted(state.active_leased_persons()),
+    }
+    if args.json:
+        print(json.dumps(summary, indent=2))
+    else:
+        print(
+            f"Blackboard ({summary['common_dir']}): active_leases={summary['active_leases']}, "
+            f"negative_bands={summary['negative_bands']}, clues={summary['clues']}"
+        )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

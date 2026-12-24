@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>The Family Ledger</title>
+  <link rel="stylesheet" href="styles.css">
+  <script defer src="data.js"></script>
+  <script defer src="app.js"></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-dot" aria-hidden="true"></span>
+      <div>
+        <h1 id="archive-title">The Family Ledger</h1>
+        <p id="archive-subtitle" class="muted"></p>
+      </div>
+    </div>
+    <div class="controls">
+      <input id="search-input" type="search" placeholder="Search people, places, sources…" aria-label="Search archive">
+    </div>
+  </header>
+  <main class="layout">
+    <section id="stats-bar" class="stats-bar"></section>
+    <section id="worlds-bar" class="worlds-bar"></section>
+    <div class="grid">
+      <section class="card">
+        <h2>People</h2>
+        <ul id="people-list" class="list"></ul>
+      </section>
+      <section class="card" id="detail-panel">
+        <h2>Select a person</h2>
+        <p class="muted">Click any person on the left to inspect their life events, parents, children, and source citations.</p>
+      </section>
+    </div>
+  </main>
+</body>
+</html>

@@ -1,0 +1,7 @@
+{
+  "updated": "2026-01-15",
+  "sources": [
+    {"id": "S001", "title": "Synthetic intake notes", "type": "family recollection", "review": "Fixture testimony"},
+    {"id": "S002", "title": "Synthetic 1940 Federal Census & Civil Vital Extract", "type": "census", "review": "Fixture record"}
+  ]
+}
