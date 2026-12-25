@@ -75,5 +75,55 @@ class TestEmptyDeltaWarning(unittest.TestCase):
             self.assertTrue(any("zero substantive operations (empty delta)" in w for w in res["warnings"]), res["warnings"])
 
 
+
+class TestDisputedReadingNegationGuard(unittest.TestCase):
+    """A report saying there is NO disputed reading must not trip the gate that the
+    presence of one trips (a clean report was blocked for writing the phrase in a
+    sentence denying it)."""
+
+    DENIES = [
+        "There is no disputed reading in this entry.",
+        "No disputed transcription arose.",
+        "The entry is free of any disputed reading.",
+        "This is not a disputed reading.",
+        "Nothing here is a disputed reading.",
+        "Neither frame shows a disputed reading.",
+    ]
+    ASSERTS = [
+        "A disputed reading of the surname blocks promotion.",
+        "The month sign is a disputed reading.",
+        "No ambiguity in the date. The surname is a disputed reading.",
+        "There is no disputed reading of the date, but the place is a disputed reading.",
+        "No disputed reading of the year, however the given name is a disputed transcription.",
+    ]
+
+    def test_denials_do_not_count(self) -> None:
+        for text in self.DENIES:
+            with self.subTest(text=text):
+                self.assertFalse(check_contribution.has_disputed_reading(text))
+
+    def test_assertions_still_count(self) -> None:
+        for text in self.ASSERTS:
+            with self.subTest(text=text):
+                self.assertTrue(check_contribution.has_disputed_reading(text))
+
+    def test_empty_text(self) -> None:
+        self.assertFalse(check_contribution.has_disputed_reading(""))
+
+    def test_denial_in_report_does_not_demand_second_reading(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            run_dir = Path(td) / "run-alpha"
+            run_dir.mkdir()
+            (run_dir / "report.md").write_text(
+                "# Alpha check\n\n## Outcome\n\nOne baptism located at Nordhollen.\n\n"
+                "## Proposed knowledge changes\n\nRecord the trade only. "
+                "There is no disputed reading of the surname.\n\n"
+                "## New leads\n\nNone identified\n\n## Handoff\n\nReady.\n",
+                encoding="utf-8",
+            )
+            report = check_contribution.inspect_contribution(run_dir)
+            flag = report.get("needs_second_reading") if isinstance(report, dict) else None
+            self.assertFalse(bool(flag))
+
 if __name__ == "__main__":
     unittest.main()
