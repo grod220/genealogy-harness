@@ -91,6 +91,16 @@ class TestWaveOps(unittest.TestCase):
         self.assertTrue(Path(res["delta_path"]).is_file())
         self.assertIsNotNone(res["dry_run_summary"])
 
+    def test_restaging_only_the_delta_keeps_a_hand_written_report(self) -> None:
+        lead = {"run_id": "demo-restage", "add_leads": []}
+        first = wave_ops.stage_contribution({**lead, "summary": "First pass."}, root=self.root)
+        report = Path(first["report_path"])
+        report.write_text("# Demo sweep\n\nWritten by hand.\n", encoding="utf-8")
+        wave_ops.stage_contribution(lead, root=self.root, overwrite=True)
+        self.assertIn("Written by hand.", report.read_text(encoding="utf-8"))
+        wave_ops.stage_contribution({**lead, "summary": "Second pass."}, root=self.root, overwrite=True)
+        self.assertIn("Second pass.", report.read_text(encoding="utf-8"))
+
     def test_stage_contribution_requires_explicit_evidence_level_for_absence_claims(self) -> None:
         base_cov = {
             "repository": "DemoArchive",

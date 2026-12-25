@@ -16,7 +16,7 @@ import tempfile
 import unittest
 from unittest import mock
 
-from genealogy_harness.engine import check_contribution, checkpoint, private_evidence, task_claim, tree_patch, wave_ops
+from genealogy_harness.engine import check_contribution, checkpoint, friction_log, private_evidence, task_claim, tree_patch, wave_ops
 
 
 def _init_minimal_archive(repo: Path) -> None:
@@ -208,6 +208,39 @@ class TestCodexRunFixes(unittest.TestCase):
             self.assertNotEqual(proc.returncode, 0)
             self.assertIn("not running", proc.stderr + proc.stdout)
             self.assertFalse((repo / ".git" / "agent-claims" / "integration").exists())
+
+    def test_acquire_registers_a_file_already_copied_into_the_evidence_folder(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "archive"
+            repo.mkdir()
+            _init_minimal_archive(repo)
+
+            def acquire(name: str, source: Path):
+                return private_evidence.acquire(
+                    repo, run_id="demo-run", name=name, reference="Demo register p. 1",
+                    publisher="DemoArchive", source_file=str(source),
+                    skip_manifest=True, auto_index=False,
+                )
+
+            first = Path(tmp) / "first.txt"
+            first.write_text("page one", encoding="utf-8")
+            folder = (repo / acquire("first.txt", first)["path"]).parent
+
+            # Copied in by hand: same bytes and no provenance row, so it gets registered.
+            stray = folder / "stray.txt"
+            stray.write_text("page two", encoding="utf-8")
+            record = acquire("stray.txt", stray)
+            rows = json.loads((folder / "provenance.json").read_text())["files"]
+            self.assertEqual([row["path"] for row in rows].count(record["path"]), 1)
+            self.assertEqual(stray.read_text(encoding="utf-8"), "page two")
+
+            # A registered file, or different bytes under the same name, is still refused.
+            other = folder / "other.txt"
+            other.write_text("page three", encoding="utf-8")
+            for name, source in (("stray.txt", stray), ("other.txt", first)):
+                with self.assertRaisesRegex(ValueError, "Already acquired"):
+                    acquire(name, source)
+            self.assertEqual(other.read_text(encoding="utf-8"), "page three")
 
     def test_mixed_case_run_id_accepted_by_private_evidence_checkpoint_and_stage(self) -> None:
         mixed_id = "codex-2h-20261209-w6-cli-1-samplePersonGamma"
@@ -623,3 +656,12 @@ class ShadowedEventWarnsOnAppendedDuplicate(unittest.TestCase):
         self.assertEqual(
             self._apply([], [{"type": "death", "date": "1885-07-14", "status": "documented", "source": "SRC_X"}]), []
         )
+
+
+class FrictionLogPathTests(unittest.TestCase):
+    def test_a_file_that_is_not_a_log_gets_a_plain_error(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            wrong = Path(tmp) / "some_tool.py"
+            wrong.write_text("import json\n", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "not a friction log"):
+                friction_log.load_entries(wrong)

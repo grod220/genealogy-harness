@@ -44,7 +44,12 @@ def load_entries(path: Path = DEFAULT_LOG) -> list[dict]:
     for line in path.read_text(encoding="utf-8").splitlines():
         line = line.strip()
         if line:
-            rec = json.loads(line)
+            try:
+                rec = json.loads(line)
+            except json.JSONDecodeError as exc:
+                raise ValueError(
+                    f"{path} is not a friction log. --path names the log file, not the file the friction is about."
+                ) from exc
             rec.setdefault("kind", "spark" if str(rec.get("id", "")).startswith("SPARK-") else "friction")
             out.append(rec)
     return out

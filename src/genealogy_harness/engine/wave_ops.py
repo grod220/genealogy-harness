@@ -192,8 +192,12 @@ def stage_contribution(
 
     run_dir.mkdir(parents=True, exist_ok=True)
     report_text = str(spec.get("report_md") or "").strip()
+    has_report_input = any(spec.get(k) for k in ("summary", "handoff", "findings", "outcome"))
     if report_text:
         report_text = report_text.rstrip() + "\n"
+    elif report_path.exists() and not has_report_input:
+        # Restaging only the delta must not replace a report written by hand.
+        report_text = report_path.read_text(encoding="utf-8")
     else:
         report_text = _render_report_md(spec, delta, run_id=run_id)
     report_path.write_text(report_text, encoding="utf-8")

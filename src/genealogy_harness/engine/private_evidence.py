@@ -1096,6 +1096,15 @@ def _trigger_visual_index(root: Path, rel_path: str, *, auto_index: bool = True,
         return {"triggered": False, "reason": f"spawn_failed:{exc}"}
 
 
+def _provenance_lists(provenance, relative_path):
+    """Whether the folder's provenance.json already has a row for this file."""
+    if not provenance.exists():
+        return False
+    data = json.loads(provenance.read_text())
+    rows = data.get("files", []) if isinstance(data, dict) else data
+    return any(isinstance(row, dict) and row.get("path") == relative_path for row in rows)
+
+
 def acquire(root, run_id, name, reference, publisher, url=None, source_file=None,
             headers=(), skip_manifest=False, verify_image=False, expected_sha256=None,
             auto_index=True, min_free_bytes=DEFAULT_MIN_FREE_BYTES):
@@ -1114,7 +1123,15 @@ def acquire(root, run_id, name, reference, publisher, url=None, source_file=None
         raise ValueError("Give --url, --file, or both (--file to copy locally and --url to record provenance)")
     relative = Path(_contributions_media_dir(root)) / run_id / name
     destination = root / relative
-    if destination.exists():
+    provenance = destination.parent / "provenance.json"
+    # A file copied into the evidence folder by hand has no provenance row yet.
+    # Register it when the caller names the same bytes, instead of refusing.
+    adopting = destination.exists()
+    if adopting and not (
+        source_file
+        and not _provenance_lists(provenance, relative.as_posix())
+        and digest(Path(source_file)) == digest(destination)
+    ):
         raise ValueError(f"Already acquired: {relative}")
     est_bytes = 0
     if source_file:
@@ -1125,7 +1142,6 @@ def acquire(root, run_id, name, reference, publisher, url=None, source_file=None
     preflight_evidence_lock(root)
     destination.parent.mkdir(parents=True, exist_ok=True)
     temporary = destination.parent / f".{name}.{uuid4().hex}.tmp"
-    provenance = destination.parent / "provenance.json"
     manifest = root / "project/private-evidence-manifest.json"
     try:
         if source_file:
@@ -1159,9 +1175,13 @@ def acquire(root, run_id, name, reference, publisher, url=None, source_file=None
         if source_file:
             record["copied_from"] = Path(source_file).name
         with evidence_lock(root):
-            if destination.exists():
+            if adopting:
+                if _provenance_lists(provenance, relative.as_posix()):
+                    raise ValueError(f"Already acquired: {relative}")
+            elif destination.exists():
                 raise ValueError(f"Already acquired: {relative}")
-            os.link(temporary, destination)  # Exclusive: never overwrite an original.
+            else:
+                os.link(temporary, destination)  # Exclusive: never overwrite an original.
             try:
                 data = json.loads(provenance.read_text()) if provenance.exists() else {
                     "run_id": run_id, "files": []}
@@ -1174,11 +1194,12 @@ def acquire(root, run_id, name, reference, publisher, url=None, source_file=None
                         {"path": prov_rel, "bytes": provenance.stat().st_size, "sha256": digest(provenance)},
                     ])
             except BaseException:
-                destination.unlink(missing_ok=True)
+                if not adopting:
+                    destination.unlink(missing_ok=True)
                 raise
     finally:
         temporary.unlink(missing_ok=True)
-    print(f"Acquired {relative} ({record['bytes']} bytes)")
+    print(f"{'Registered existing' if adopting else 'Acquired'} {relative} ({record['bytes']} bytes)")
     _trigger_visual_index(root, relative.as_posix(), auto_index=auto_index, wait=False)
     return record
 
