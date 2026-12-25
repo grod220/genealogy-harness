@@ -166,7 +166,13 @@ RATE_POLICIES: dict[str, dict] = {
     },
     "archion.de": {
         "max_concurrent": 1,
-        "max_queries_per_session": 40,
+        # The hourly and daily caps below are the real limits. A per-session cap
+        # well under the hourly one conserves nothing here, because the session
+        # cooldown is a single minute: a worker simply stops, waits, and reopens.
+        # Its only effect is to end waves mid-band, so it is set high enough that
+        # the hour, not the session, is what stops a sweep. Wave size is bounded
+        # by what a worker can finish and by its screenshot budget, not by this.
+        "max_queries_per_session": 120,
         "max_queries_per_hour": 180,
         "max_queries_per_day": 1500,
         "min_delay_seconds": 1.5,
