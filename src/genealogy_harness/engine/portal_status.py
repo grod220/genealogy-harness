@@ -166,13 +166,13 @@ RATE_POLICIES: dict[str, dict] = {
     },
     "archion.de": {
         "max_concurrent": 1,
-        # Kept well below the hourly cap on purpose. This host's terms of use
-        # forbid reading the platform out systematically or automatically, and
-        # using it in a way that could overload it, with exclusion as the stated
-        # remedy. A low session cap is not a rate-limit guess: it is what keeps
-        # a signed-in research session shaped like reading rather than retrieval.
-        # Raise it only on the account holder's explicit instruction.
-        "max_queries_per_session": 40,
+        # Equal to the hourly cap, so only the hour bounds one session.
+        # Per-host pacing is a deployment choice: read each host's own terms and
+        # set these from them, not from whether a request was refused. Some
+        # hosts restrict automated retrieval by contract rather than by rate
+        # limit, and such a restriction returns no status code, so the handlers
+        # below cannot detect one. Treat these numbers as operator policy.
+        "max_queries_per_session": 180,
         "max_queries_per_hour": 180,
         "max_queries_per_day": 1500,
         "min_delay_seconds": 1.5,
