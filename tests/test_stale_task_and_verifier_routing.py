@@ -101,8 +101,24 @@ class VerifierProviderRoutingTests(unittest.TestCase):
                     now_ts=now,
                 )
             self.assertEqual(rec["verifier_providers"], ["claude", "codex"])
+            self.assertEqual(rec["verifier_routing"]["visual"], ["claude", "codex"])
+            self.assertEqual(rec["verifier_routing"]["text"], ["codex", "claude"])
             txt = sub_budget.format_recommend_text(rec)
             self.assertIn("verifiers   : claude, codex", txt)
+            self.assertIn("codex, claude (text-only", txt)
+
+            # When Codex utilization is warm (>= 60%), text-only verification falls back to Claude first.
+            warm_snap = dict(snap, used_percent=65.0)
+            with patch.object(sub_budget, "_now_ts", return_value=now):
+                rec_warm = sub_budget.recommend_plane2_routing(
+                    total_slots=4,
+                    state_path=state_path,
+                    codex_snapshot_override=warm_snap,
+                    codex_logged_in_override=(True, "ok"),
+                    claude_available_override=True,
+                    now_ts=now,
+                )
+            self.assertEqual(rec_warm["verifier_routing"]["text"], ["claude", "codex"])
 
             with patch.object(sub_budget, "_now_ts", return_value=now):
                 rec_no_claude = sub_budget.recommend_plane2_routing(
@@ -115,6 +131,7 @@ class VerifierProviderRoutingTests(unittest.TestCase):
                     now_ts=now,
                 )
             self.assertEqual(rec_no_claude["verifier_providers"], ["codex"])
+            self.assertEqual(rec_no_claude["verifier_routing"]["text"], ["codex"])
 
 
 if __name__ == "__main__":

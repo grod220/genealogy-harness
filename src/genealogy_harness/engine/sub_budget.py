@@ -84,14 +84,14 @@ DEFAULT_PROVIDER_CONFIGS: dict[str, dict[str, Any]] = {
     "codex": {
         "enabled": True,
         "plane2_role": "primary",
-        "capacity_weight": 1.0,
+        "capacity_weight": 1.3,
         "max_workers": DEFAULT_MAX_PER_PROVIDER_WORKERS,
         "throttled_max_workers": 2,
         "hard_cap_percent": DEFAULT_HARD_CAP_PERCENT,
         "throttle_percent": DEFAULT_THROTTLE_PERCENT,
         "allow_paid_credits": False,
         "paused": False,
-        "runner_hint": "tools/codex_wave.py --auto-wave (service_tier=default, reasoning=medium)",
+        "runner_hint": "tools/codex_wave.py --auto-wave / --verify-dir (service_tier=default, reasoning=medium)",
     },
     "claude": {
         "enabled": True,
@@ -1527,6 +1527,7 @@ def recommend_plane2_routing(
         )
 
     verifier_providers = recommend_verifier_providers(providers)
+    verifier_routing = recommend_verifier_routing(providers)
 
     return {
         "checked_utc": report["checked_utc"],
@@ -1537,6 +1538,7 @@ def recommend_plane2_routing(
         "action": action,
         "allocations": allocations,
         "verifier_providers": verifier_providers,
+        "verifier_routing": verifier_routing,
         "excluded_providers": sorted(excluded),
         "solo_guard_applied": solo_guard_applied,
         "rationale": rationale,
@@ -1566,6 +1568,29 @@ def recommend_verifier_providers(providers: dict[str, dict[str, Any]]) -> list[s
         )
     )
     return [ev["provider"] for ev in candidates]
+
+
+def recommend_verifier_routing(providers: dict[str, dict[str, Any]]) -> dict[str, list[str]]:
+    """Return modality-aware Plane 4 cross-model blind-verifier rankings.
+
+    - ``visual``: prefers ``claude`` (Opus visual/paleographic audits) then ``codex``.
+    - ``text``: prefers ``codex`` first whenever Codex is healthy and below the warm
+      utilization threshold, offloading text-only blind reviews away from Gemini/Claude.
+    """
+    visual = recommend_verifier_providers(providers)
+    codex_ev = providers.get("codex") or {}
+    codex_used = _parse_float(codex_ev.get("used_percent"))
+    codex_abundant = (
+        codex_ev.get("eligible")
+        and int(codex_ev.get("recommended_max_workers") or 0) > 0
+        and codex_ev.get("status") == "healthy"
+        and (codex_used is None or codex_used < DEFAULT_WARM_PERCENT)
+    )
+    if codex_abundant and "codex" in visual:
+        text = ["codex"] + [p for p in visual if p != "codex"]
+    else:
+        text = list(visual)
+    return {"visual": visual, "text": text}
 
 
 def record_wave_audit(
@@ -1660,7 +1685,15 @@ def format_recommend_text(rec: dict[str, Any]) -> str:
         f"  rationale   : {rec['rationale']}",
     ]
     if rec.get("verifier_providers"):
-        lines.append(f"  verifiers   : {', '.join(rec['verifier_providers'])} (Plane 4 cross-model blind readings)")
+        vr = rec.get("verifier_routing") or {}
+        text_v = vr.get("text") or []
+        if text_v and text_v != rec["verifier_providers"]:
+            lines.append(
+                f"  verifiers   : {', '.join(rec['verifier_providers'])} (visual) | "
+                f"{', '.join(text_v)} (text-only Plane 4 blind readings)"
+            )
+        else:
+            lines.append(f"  verifiers   : {', '.join(rec['verifier_providers'])} (Plane 4 cross-model blind readings)")
     if rec.get("blocked_notes"):
         for note in rec["blocked_notes"]:
             lines.append(f"  blocked     : {note}")
