@@ -1121,6 +1121,14 @@ def acquire(root, run_id, name, reference, publisher, url=None, source_file=None
         raise ValueError(f"Use a plain file name: {name}")
     if not url and not source_file:
         raise ValueError("Give --url, --file, or both (--file to copy locally and --url to record provenance)")
+    effective_source = source_file
+    harvested_fallback = None
+    if source_file and not Path(source_file).is_file():
+        from .browser_shot_harvester import resolve_evicted_source
+
+        harvested_fallback = resolve_evicted_source(root, source_file)
+        if harvested_fallback is not None:
+            effective_source = str(harvested_fallback["harvested_path"])
     relative = Path(_contributions_media_dir(root)) / run_id / name
     destination = root / relative
     provenance = destination.parent / "provenance.json"
@@ -1128,14 +1136,14 @@ def acquire(root, run_id, name, reference, publisher, url=None, source_file=None
     # Register it when the caller names the same bytes, instead of refusing.
     adopting = destination.exists()
     if adopting and not (
-        source_file
+        effective_source
         and not _provenance_lists(provenance, relative.as_posix())
-        and digest(Path(source_file)) == digest(destination)
+        and digest(Path(effective_source)) == digest(destination)
     ):
         raise ValueError(f"Already acquired: {relative}")
     est_bytes = 0
-    if source_file:
-        src_path = Path(source_file)
+    if effective_source:
+        src_path = Path(effective_source)
         if src_path.is_file():
             est_bytes = src_path.stat().st_size
     require_disk_space(destination.parent, required_bytes=est_bytes, min_free_bytes=min_free_bytes)
@@ -1144,8 +1152,8 @@ def acquire(root, run_id, name, reference, publisher, url=None, source_file=None
     temporary = destination.parent / f".{name}.{uuid4().hex}.tmp"
     manifest = root / "project/private-evidence-manifest.json"
     try:
-        if source_file:
-            shutil.copy2(source_file, temporary)
+        if effective_source:
+            shutil.copy2(effective_source, temporary)
         else:
             request = Request(url, headers=default_request_headers(url, headers))
             with urlopen(request, timeout=60) as response:
@@ -1174,6 +1182,9 @@ def acquire(root, run_id, name, reference, publisher, url=None, source_file=None
                   "bytes": temporary.stat().st_size, "sha256": digest(temporary)}
         if source_file:
             record["copied_from"] = Path(source_file).name
+        if harvested_fallback is not None:
+            record["harvested_fallback"] = True
+            record["harvested_run_id"] = harvested_fallback["run_id"]
         with evidence_lock(root):
             if adopting:
                 if _provenance_lists(provenance, relative.as_posix()):
@@ -1199,7 +1210,8 @@ def acquire(root, run_id, name, reference, publisher, url=None, source_file=None
                 raise
     finally:
         temporary.unlink(missing_ok=True)
-    print(f"{'Registered existing' if adopting else 'Acquired'} {relative} ({record['bytes']} bytes)")
+    fallback_note = f" [harvester-fallback:{harvested_fallback['run_id']}]" if harvested_fallback is not None else ""
+    print(f"{'Registered existing' if adopting else 'Acquired'} {relative} ({record['bytes']} bytes){fallback_note}")
     _trigger_visual_index(root, relative.as_posix(), auto_index=auto_index, wait=False)
     return record
 
