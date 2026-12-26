@@ -585,6 +585,9 @@ def render_prompt_guardrail(origin: str, max_queries: int, policy: dict, session
                 "(2 concurrent shards kick both back to `ident.familysearch.org`).",
                 "- Full-Text Search pacing: Keep FTS queries simple <= 2 terms, avoid multi-clause OR queries, "
                 "pace >= 4s between FTS calls.",
+                "- Catalog/film-first vs. indexed personas search: Prefer direct Catalog/DGS film URLs over "
+                "`/search/record/results?count=100` (`/service/search/hr/v2/personas`), which throttles to HTTP 429 "
+                "far earlier; if indexed search is unavoidable, keep `count<=20` and pace >= 2s between queries.",
                 "- For an ordinary sign-in page at `ident.familysearch.org`, recover sign-in in the same session. "
                 "If recovery fails, report the catalog/film locator and actual images inspected "
                 "(zero if the viewer never opened) and record usage with `--status auth_expired`.",

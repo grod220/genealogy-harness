@@ -99,6 +99,12 @@ class PortalTurnstileRecheckTests(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertIn("NEVER put bot/CAPTCHA keywords in `.click()` scripts", buf.getvalue())
 
+    def test_familysearch_guardrail_warns_catalog_first_over_personas_count_100(self) -> None:
+        b = portal_status.evaluate_budget("familysearch.org", path=self.psp, now=self.now)
+        self.assertIn("Catalog/film-first", b["prompt_guardrail"])
+        self.assertIn("/service/search/hr/v2/personas", b["prompt_guardrail"])
+        self.assertIn("count<=20", b["prompt_guardrail"])
+
 
 if __name__ == "__main__":
     unittest.main()
