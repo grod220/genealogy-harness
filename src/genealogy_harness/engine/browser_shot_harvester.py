@@ -43,7 +43,7 @@ RUN_ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 
 DEFAULT_POLL_INTERVAL = 1.0
 DEFAULT_LOOKBACK_SECONDS = 300.0
-DEFAULT_MAX_RUNTIME_SECONDS = 8 * 3600.0
+DEFAULT_MAX_RUNTIME_SECONDS = 16 * 3600.0
 HARVEST_SUBDIR = Path(".cache") / "harvested-shots"
 
 
@@ -769,7 +769,7 @@ def _build_parser() -> argparse.ArgumentParser:
         "--max-runtime-seconds",
         type=float,
         default=DEFAULT_MAX_RUNTIME_SECONDS,
-        help="Auto-exit safety ceiling in seconds (default 28800 = 8h; 0 = unlimited).",
+        help="Auto-exit safety ceiling in seconds (default 57600 = 16h; 0 = unlimited).",
     )
     pw.add_argument("--allow-multiple", action="store_true", help="Allow multiple concurrent watch processes.")
 

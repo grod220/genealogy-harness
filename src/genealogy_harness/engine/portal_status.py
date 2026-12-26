@@ -1409,14 +1409,13 @@ def _record_usage_unlocked(
     active = rec.get("active_session") or {}
     active_expired = bool(active) and ((_parse_iso(active.get("expires_utc")) or now) <= now)
     if active:
-        if active_expired:
-            stale = True
-        else:
-            sid_given = bool(session_id)
-            owner_given = bool(owner)
-            sid_ok = (session_id == active.get("session_id", "")) if sid_given else True
-            owner_ok = (owner == active.get("owner", "")) if owner_given else True
-            stale = not ((sid_given or owner_given) and sid_ok and owner_ok)
+        sid_given = bool(session_id)
+        owner_given = bool(owner)
+        sid_ok = (session_id == active.get("session_id", "")) if sid_given else True
+        owner_ok = (owner == active.get("owner", "")) if owner_given else True
+        # Matching owner/session cleanly releases even if the nominal session TTL elapsed
+        # without any successor claiming the portal; mismatched callers stay stale.
+        stale = not ((sid_given or owner_given) and sid_ok and owner_ok)
     else:
         stale = bool(session_id)
     cooldown = _parse_iso(rec.get("cooldown_until_utc"))
@@ -1430,6 +1429,9 @@ def _record_usage_unlocked(
         if active and not stale:
             rec.pop("active_session", None)
             lock_released = True
+        elif active and active_expired:
+            # Prune dead expired locks so they do not linger in portal-status.json.
+            rec.pop("active_session", None)
         save_status(data, path)
         hourly, daily = _usage_totals(usage_log, now)
         out = {

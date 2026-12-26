@@ -229,6 +229,11 @@ class TestBrowserShotHarvester(unittest.TestCase):
         self.assertFalse(old_dir.exists())
         self.assertTrue(new_dir.exists())
 
+    def test_default_max_runtime_covers_long_overnight_runs(self) -> None:
+        self.assertGreaterEqual(bsh.DEFAULT_MAX_RUNTIME_SECONDS, 16 * 3600.0)
+        parsed = bsh._build_parser().parse_args(["watch", "--run-id", "demo-run"])
+        self.assertEqual(parsed.max_runtime_seconds, bsh.DEFAULT_MAX_RUNTIME_SECONDS)
+
 
 if __name__ == "__main__":
     unittest.main()
