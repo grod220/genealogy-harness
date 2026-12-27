@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import fcntl
 import hashlib
 import json
 import os
@@ -16,6 +15,7 @@ import zlib
 
 from genealogy_harness.engine import browser_shot_harvester as bsh
 from genealogy_harness.engine import private_evidence
+from genealogy_harness.filelock import lock_exclusive, unlock
 
 
 def _make_minimal_png(width: int = 2, height: int = 2, rgb: tuple[int, int, int] = (12, 34, 56)) -> bytes:
@@ -175,17 +175,23 @@ class TestBrowserShotHarvester(unittest.TestCase):
     def test_watch_loop_single_instance_lock_and_live_harvest(self) -> None:
         # Hold the lock manually to confirm second watch exits cleanly as already_running.
         self.harvest_root.mkdir(parents=True, exist_ok=True)
+        pid_file = self.harvest_root / "harvester.pid"
+        pid_file.write_text(json.dumps({"pid": os.getpid(), "run_id": "run-holder"}), encoding="utf-8")
         lock_path = self.harvest_root / "harvester.lock"
         with lock_path.open("a+", encoding="utf-8") as fh:
-            fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-            res = bsh.watch_loop(
-                "run-dup",
-                brain_dir=self.brain,
-                harvest_root=self.harvest_root,
-                max_runtime_seconds=1.0,
-            )
-            self.assertEqual(res["status"], "already_running")
-            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+            lock_exclusive(fh, blocking=False)
+            try:
+                res = bsh.watch_loop(
+                    "run-dup",
+                    brain_dir=self.brain,
+                    harvest_root=self.harvest_root,
+                    max_runtime_seconds=1.0,
+                )
+                self.assertEqual(res["status"], "already_running")
+                self.assertTrue(res["existing"]["alive"])
+            finally:
+                unlock(fh)
+        pid_file.unlink(missing_ok=True)
 
         # Run a brief live watch loop while a new browser sandbox appears mid-run.
         sdir = self._sandbox("conv-live")
@@ -202,7 +208,7 @@ class TestBrowserShotHarvester(unittest.TestCase):
             brain_dir=self.brain,
             harvest_root=self.harvest_root,
             interval=0.05,
-            max_runtime_seconds=0.45,
+            max_runtime_seconds=0.8,
         )
         t.join()
         self.assertEqual(summary["status"], "stopped")

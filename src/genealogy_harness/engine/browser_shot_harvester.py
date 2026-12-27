@@ -22,7 +22,7 @@ from __future__ import annotations
 
 import argparse
 from datetime import datetime, timedelta, timezone
-import fcntl
+import errno
 import hashlib
 import json
 import os
@@ -33,6 +33,9 @@ import signal
 import sys
 import time
 from uuid import uuid4
+
+from genealogy_harness.engine.task_claim import pid_is_alive as _pid_is_alive
+from genealogy_harness.filelock import lock_exclusive as _lock_exclusive, unlock as _unlock
 
 AUTO_STEP_RE = re.compile(r"^step_\d+\.png$", re.IGNORECASE)
 CAPTURE_EXTENSIONS = frozenset({".png", ".jpg", ".jpeg", ".webp"})
@@ -577,11 +580,7 @@ def _read_pid_info(pid_file: Path) -> dict | None:
         return None
     if pid <= 0:
         return None
-    try:
-        os.kill(pid, 0)
-        info["alive"] = True
-    except OSError:
-        info["alive"] = False
+    info["alive"] = bool(_pid_is_alive(pid))
     return info
 
 
@@ -604,8 +603,16 @@ def watch_loop(
 
     if not allow_multiple:
         try:
-            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
+            _lock_exclusive(lock_fh, blocking=False)
+        except OSError as exc:
+            if exc.errno not in (
+                errno.EACCES,
+                errno.EAGAIN,
+                errno.EWOULDBLOCK,
+                getattr(errno, "EDEADLK", -1),
+            ) and not isinstance(exc, (BlockingIOError, PermissionError)):
+                lock_fh.close()
+                raise
             lock_fh.close()
             existing = _read_pid_info(pid_file)
             return {
@@ -620,9 +627,11 @@ def watch_loop(
         stop_flag["stop"] = True
 
     old_sigint = signal.getsignal(signal.SIGINT)
-    old_sigterm = signal.getsignal(signal.SIGTERM)
+    has_sigterm = hasattr(signal, "SIGTERM")
+    old_sigterm = signal.getsignal(signal.SIGTERM) if has_sigterm else None
     signal.signal(signal.SIGINT, _handle_signal)
-    signal.signal(signal.SIGTERM, _handle_signal)
+    if has_sigterm:
+        signal.signal(signal.SIGTERM, _handle_signal)
 
     started_wall = time.time()
     min_mtime = None if conv_ids else (started_wall - max(0.0, lookback_seconds))
@@ -695,7 +704,8 @@ def watch_loop(
             time.sleep(max(0.05, interval))
     finally:
         signal.signal(signal.SIGINT, old_sigint)
-        signal.signal(signal.SIGTERM, old_sigterm)
+        if has_sigterm:
+            signal.signal(signal.SIGTERM, old_sigterm)
         if not allow_multiple:
             try:
                 cur = _read_pid_info(pid_file)
@@ -704,7 +714,7 @@ def watch_loop(
             except OSError:
                 pass
             try:
-                fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+                _unlock(lock_fh)
             except OSError:
                 pass
         lock_fh.close()

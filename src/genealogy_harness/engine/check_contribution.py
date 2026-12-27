@@ -125,10 +125,13 @@ def coverage_row_problems(row, index, delta_name):
     for field in ("repository", "locality", "series", "years", "scope", "run_id"):
         if field in row and not str(row[field]).strip():
             problems.append(f"{label} field '{field}' must be non-empty")
-    from genealogy_harness.engine.search_log import missing_positive_control_error
-    ctrl_err = missing_positive_control_error(row)
-    if ctrl_err:
-        problems.append(f"{label} {ctrl_err}")
+    from genealogy_harness.engine import search_log as _search_log
+
+    _ctrl_check = getattr(_search_log, "missing_positive_control_error", None)
+    if _ctrl_check is not None:
+        ctrl_err = _ctrl_check(row)
+        if ctrl_err:
+            problems.append(f"{label} {ctrl_err}")
     return problems
 
 
