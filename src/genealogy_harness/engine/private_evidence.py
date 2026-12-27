@@ -1264,6 +1264,11 @@ def main():
     vimg.add_argument("--json", action="store_true", help="Emit structured JSON report")
     chk = commands.add_parser("check", help="Verify private evidence manifest (uses stat cache unless --full)")
     chk.add_argument("--full", action="store_true", help="Ignore stat cache and re-hash every file from scratch")
+    chk.add_argument(
+        "--ignore-untracked-contributions",
+        action="store_true",
+        help="Skip untracked contribution media runs that have no files in Git HEAD or index",
+    )
     attach = commands.add_parser("attach")
     attach.add_argument("--from", dest="source_root", required=True, type=Path)
     attach.add_argument(
@@ -1368,6 +1373,32 @@ def main():
             (path.relative_to(ROOT).as_posix() for path in evidence_files(ROOT)), source="filesystem"
         )
         extra = [path for key, path in current.items() if key not in expected]
+        if getattr(args, "ignore_untracked_contributions", False) and extra:
+            contrib_prefix = DEFAULT_CONTRIBUTIONS_MEDIA_DIR.strip("/") + "/"
+            tracked_runs: set[str] = set()
+            proc = subprocess.run(
+                ["git", "-C", str(ROOT), "ls-files", "--", "research/contributions", DEFAULT_CONTRIBUTIONS_MEDIA_DIR.strip("/")],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if proc.returncode == 0:
+                for line in proc.stdout.splitlines():
+                    parts = Path(line.strip()).parts
+                    if len(parts) >= 3 and parts[0] == "research" and parts[1] == "contributions":
+                        tracked_runs.add(parts[2])
+                    elif line.strip().startswith(contrib_prefix):
+                        rem = line.strip()[len(contrib_prefix):].split("/", 1)[0]
+                        if rem:
+                            tracked_runs.add(rem)
+            filtered_extra = []
+            for p in extra:
+                if p.startswith(contrib_prefix):
+                    run_name = p[len(contrib_prefix):].split("/", 1)[0]
+                    if run_name and run_name not in tracked_runs:
+                        continue
+                filtered_extra.append(p)
+            extra = filtered_extra
         if extra:
             raise ValueError("Evidence files need inventory: " + ", ".join(sorted(extra)))
         mode = "full" if args.full else "incremental"

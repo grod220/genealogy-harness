@@ -72,6 +72,15 @@ LITERAL_TOKEN_PATTERNS = [
 COVERAGE_AUTOFILLED_FIELDS = frozenset({"id", "checked_date"})
 HARDCODED_COV_ID_RE = re.compile(r"^COV-\d+$", re.I)
 VALID_EVIDENCE_LEVELS = frozenset({"full_read", "sheet_triage", "unread", "unreadable"})
+_OCR_ONLY_SCOPE_RE = re.compile(
+    r"\b(?:ocr[- ]only|djvu\.txt\s+only|text[- ]layer\s+only|snippet\s+triage\s+only|index[- ]only|"
+    r"no\s+page\s+images?\s+(?:read|opened|viewed|inspected)|no\s+pages?\s+(?:read|opened|viewed))\b",
+    re.I,
+)
+_VISUAL_PAGE_READ_RE = re.compile(
+    r"\b(?:visual(?:ly)?\s+(?:read|verified|inspected|checked)|(?:read|verified|inspected)\s+(?:the\s+)?page\s+images?)\b",
+    re.I,
+)
 MARKDOWN_LINK_RE = re.compile(r"\[([^\]\n]*)\]\((<[^>\n]+>[^)\n]*|[^)\n]+)\)")
 
 
@@ -104,11 +113,22 @@ def coverage_row_problems(row, index, delta_name):
             f"{label} invalid evidence_level '{row.get('evidence_level')}' "
             f"(allowed: {', '.join(sorted(VALID_EVIDENCE_LEVELS))})"
         )
+    if ev_lvl == "full_read":
+        scope_blob = f"{row.get('series') or ''} {row.get('scope') or ''} {row.get('notes') or ''}"
+        if _OCR_ONLY_SCOPE_RE.search(scope_blob) and not _VISUAL_PAGE_READ_RE.search(scope_blob):
+            problems.append(
+                f"{label} claims evidence_level='full_read' while scope/series describes OCR/snippet/index-only "
+                "screening without page inspection; downgrade to 'sheet_triage' or 'unread'"
+            )
     if "names_checked" in row and (not isinstance(row["names_checked"], list) or not row["names_checked"]):
         problems.append(f"{label} names_checked must be a non-empty list")
     for field in ("repository", "locality", "series", "years", "scope", "run_id"):
         if field in row and not str(row[field]).strip():
             problems.append(f"{label} field '{field}' must be non-empty")
+    from genealogy_harness.engine.search_log import missing_positive_control_error
+    ctrl_err = missing_positive_control_error(row)
+    if ctrl_err:
+        problems.append(f"{label} {ctrl_err}")
     return problems
 
 
@@ -490,12 +510,21 @@ def inspect_contribution(run_dir, *, validate_patch=False):
                 patch = json.loads(delta_path.read_text(encoding="utf-8"))
             except (OSError, ValueError):
                 continue
-            for src_row in patch.get("add_sources", []) or []:
+            from genealogy_harness.engine import tree_patch as _tp
+            for src_idx, src_row in enumerate(patch.get("add_sources", []) or []):
                 if isinstance(src_row, dict):
                     if "grade" in src_row and "source_grade" not in src_row:
                         issues.append(
                             f"{delta_path.name}: add_sources uses unsupported key 'grade'; "
                             "use 'source_grade' (member_tree, primary_derivative, primary_original, secondary_compiled)"
+                        )
+                    src_type = str(src_row.get("type") or "").strip()
+                    if src_type and src_type not in _tp.CANONICAL_SOURCE_TYPES:
+                        sugg = _tp.suggest_canonical_source_types(src_type)
+                        hint = f" — did you mean: {', '.join(repr(s) for s in sugg)}?" if sugg else ""
+                        issues.append(
+                            f"{delta_path.name}: add_sources[{src_idx}] non-canonical type '{src_type}'{hint} "
+                            f"(allowed: {', '.join(sorted(_tp.CANONICAL_SOURCE_TYPES))})"
                         )
                     raw_path = str(src_row.get("path") or "").strip()
                     if raw_path and not raw_path.startswith(("http://", "https://")):
