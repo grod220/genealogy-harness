@@ -44,6 +44,7 @@ ENGINE_COMMANDS: dict[str, tuple[str, str]] = {
     "portals": ("portal_status.py", "Check portal health, subscriptions, AIMD rate limits, and session slots"),
     "subscriptions": ("sub_budget.py", "Enforce AI subscription headroom caps, zero credit spillover, and provider load balancing"),
     "image-broker": ("image_broker.py", "Bounded per-job image delivery broker and per-frame evidence ledger"),
+    "blind-stage": ("blind_stage.py", "Stage neutral-named, metadata-stripped copies of scans for blind second readings"),
     "wave-close": ("wave_ops.py", "Idempotent single-call wave closeout (acquire, stage, portal usage, lease release)"),
     "blackboard": ("blackboard.py", "Manage local multi-agent leases and negative-band broadcasts"),
     "brief": ("brief_compiler.py", "Compile a bounded, token-budgeted dossier for one ancestor"),
@@ -56,6 +57,7 @@ ENGINE_COMMANDS: dict[str, tuple[str, str]] = {
 _DELEGATABLE_ENGINE_MODULES = frozenset({
     "antenati.py",
     "blackboard.py",
+    "blind_stage.py",
     "brief_compiler.py",
     "check_contribution.py",
     "checkpoint.py",

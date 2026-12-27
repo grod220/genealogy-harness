@@ -27,6 +27,17 @@ VALID_STATUSES = {
     "gap_confirmed",
     "access_blocked",
 }
+VALID_SEARCH_METHODS = {
+    "visual_full_read",
+    "indexed_query",
+    "api_query",
+    "full_text_ocr",
+}
+CONTROL_REQUIRED_METHODS = {
+    "indexed_query",
+    "api_query",
+    "full_text_ocr",
+}
 REQUIRED_FIELDS = {
     "id",
     "repository",
@@ -60,8 +71,33 @@ _VISUAL_FULL_READ_RE = re.compile(
 )
 
 
+def missing_positive_control_error(entry: dict) -> str | None:
+    """Return an error if an indexed/API/OCR negative search lacks a verified positive control."""
+    method = str(entry.get("search_method") or "").strip().lower()
+    if method and method not in VALID_SEARCH_METHODS:
+        return (
+            f"invalid search_method '{entry.get('search_method')}' "
+            f"(allowed: {', '.join(sorted(VALID_SEARCH_METHODS))})"
+        )
+    status = str(entry.get("status") or "").strip().lower()
+    if status != "exhausted_negative":
+        return None
+    if method in CONTROL_REQUIRED_METHODS:
+        ctrl = str(entry.get("positive_control") or "").strip()
+        if not ctrl:
+            return (
+                f"status='exhausted_negative' with search_method='{method}' requires a non-empty "
+                "'positive_control' (a known name/record verified in the same source with the same query method; "
+                "if the control also fails, log status='partial_band' or 'access_blocked')"
+            )
+    return None
+
+
 def negative_evidence_contradiction(entry: dict) -> str | None:
-    """Return an error message if an exhausted_negative/gap_confirmed entry describes OCR/triage screening instead of visual full reading."""
+    """Return an error message if an exhausted_negative/gap_confirmed entry describes OCR/triage screening instead of visual full reading, or lacks a required positive control."""
+    ctrl_err = missing_positive_control_error(entry)
+    if ctrl_err:
+        return ctrl_err
     status = str(entry.get("status") or "").strip().lower()
     if status not in {"exhausted_negative", "gap_confirmed"}:
         return None
@@ -131,6 +167,9 @@ def validate_data(data):
         for field in ("repository", "locality", "series", "years", "scope", "checked_date", "run_id"):
             if not str(entry[field]).strip():
                 raise ValueError(f"{eid}: field '{field}' must be non-empty")
+        ctrl_err = missing_positive_control_error(entry)
+        if ctrl_err:
+            raise ValueError(f"{eid}: {ctrl_err}")
     return len(data["entries"])
 
 
@@ -177,6 +216,13 @@ def format_entry(entry):
         f"  - Scope: {entry['scope']}",
         f"  - Checked: {entry['checked_date']} (`{entry['run_id']}`){sources}",
     ]
+    if entry.get("search_method") or entry.get("positive_control"):
+        meta_bits = []
+        if entry.get("search_method"):
+            meta_bits.append(f"method=`{entry['search_method']}`")
+        if entry.get("positive_control"):
+            meta_bits.append(f"control: {entry['positive_control']}")
+        lines.append(f"  - Verification: {' | '.join(meta_bits)}")
     if entry.get("notes"):
         lines.append(f"  - Notes: {entry['notes']}")
     return "\n".join(lines)
@@ -247,6 +293,12 @@ def _add_locked(args):
         people = [p.strip() for p in people_raw.split(",") if p.strip()]
         if people:
             entry["people"] = people
+    search_method = (getattr(args, "search_method", None) or "").strip()
+    if search_method:
+        entry["search_method"] = search_method
+    positive_control = (getattr(args, "positive_control", None) or "").strip()
+    if positive_control:
+        entry["positive_control"] = positive_control
     level = getattr(args, "evidence_level", None)
     if entry["status"] in ("exhausted_negative", "gap_confirmed"):
         eff_level = level or entry.get("evidence_level")
@@ -336,6 +388,19 @@ def build_parser():
     p_add.add_argument("--names", required=True, help="Comma-separated surnames/people checked")
     p_add.add_argument("--status", required=True, choices=sorted(VALID_STATUSES))
     p_add.add_argument("--evidence-level", choices=("full_read", "unread", "unreadable", "sheet_triage"))
+    p_add.add_argument(
+        "--search-method",
+        choices=sorted(VALID_SEARCH_METHODS),
+        default=None,
+        help="Search modality; indexed_query / api_query / full_text_ocr require --positive-control on exhausted_negative",
+    )
+    p_add.add_argument(
+        "--positive-control",
+        "--control",
+        dest="positive_control",
+        default=None,
+        help="Known name/record verified in the same source with the same query method (required for indexed/API negative results)",
+    )
     p_add.add_argument("--scope", required=True, help="Exact registers, years, pages, or frames inspected")
     p_add.add_argument("--run-id", required=True)
     p_add.add_argument("--sources", default="", help="Comma-separated S### source IDs")

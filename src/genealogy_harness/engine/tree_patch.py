@@ -311,10 +311,14 @@ def schema_reference() -> dict:
         },
         "add_coverage": {
             "required": sorted(COV_REQUIRED_FIELDS),
-            "optional": ["evidence_level (full_read | sheet_triage | unreadable | unread)"],
+            "optional": [
+                "evidence_level (full_read | sheet_triage | unreadable | unread)",
+                "search_method (visual_full_read | indexed_query | api_query | full_text_ocr)",
+                "positive_control (known name/record found in same source via same query; required when status='exhausted_negative' and search_method is indexed_query/api_query/full_text_ocr)",
+            ],
             "defaults": {"id": "auto -> COV-NNN", "checked_date": "today (ISO)"},
             "valid_statuses": sorted(COV_VALID_STATUSES),
-            "notes": "names_checked must be a non-empty list of strings; exhausted_negative/gap_confirmed require evidence_level='full_read'.",
+            "notes": "names_checked must be a non-empty list of strings; exhausted_negative/gap_confirmed require evidence_level='full_read'; indexed/API negative sweeps require positive_control.",
         },
         "add_hypotheses": {
             "defaults": {"id": "auto -> HYP-NNN", "updated_date": "today (ISO)"},

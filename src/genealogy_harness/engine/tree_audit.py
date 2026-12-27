@@ -161,6 +161,154 @@ def audit_source_grades(
         "pre1750_secondary_only": sorted(pre1750_secondary_only, key=lambda x: x["earliest_year"]),
     }
 
+
+def audit_load_bearing_links(
+    tree_path: Path = DEFAULT_TREE,
+    sources_path: Path = DEFAULT_SOURCES,
+    *,
+    include_unresolved: bool = False,
+) -> dict:
+    """Rank weak biological parent links by proximity to root and upstream ancestor blast radius.
+
+    Measures how many ancestors stand behind each weak or uncorroborated parent link
+    (`upstream_ancestors`, including `parent`), plus how many primary-root ancestors would be
+    severed altogether (`exclusive_dependents`, accounting for pedigree-collapse alternate paths).
+    """
+    tree = json.loads(Path(tree_path).read_text(encoding="utf-8"))
+    sources_by_id: dict[str, dict] = {}
+    if Path(sources_path).is_file():
+        sdata = json.loads(Path(sources_path).read_text(encoding="utf-8"))
+        sources_by_id = {s["id"]: s for s in sdata.get("sources", [])}
+    src_grades = {sid: classify_source_grade(src) for sid, src in sources_by_id.items()}
+
+    people_by_id = {p["id"]: p for p in tree.get("people", []) if isinstance(p, dict) and p.get("id")}
+    rels = [r for r in tree.get("relationships", []) if isinstance(r, dict)]
+    roots = [rid for rid in NORTH_STAR_ROOTS if rid in people_by_id]
+    if not roots and tree.get("root") in people_by_id:
+        roots = [str(tree["root"])]
+
+    parent_rels = parent_relationships_by_child(people_by_id, rels)
+    bio_parents = biological_parent_map(parent_rels, include_unresolved=include_unresolved)
+
+    # Shortest upward generation distance from any primary root
+    min_dist: dict[str, int] = {}
+    for rid in roots:
+        for pid, d in walk_generations(rid, bio_parents).items():
+            if pid not in min_dist or d < min_dist[pid]:
+                min_dist[pid] = d
+
+    baseline_reachable = set(min_dist.keys()) - set(roots)
+
+    # Subtree memoization: distinct biological ancestors at or above `pid`
+    behind_cache: dict[str, set[str]] = {}
+
+    def behind(start: str) -> set[str]:
+        if start in behind_cache:
+            return behind_cache[start]
+        seen: set[str] = set()
+        stack = [start]
+        while stack:
+            cur = stack.pop()
+            if cur not in seen:
+                seen.add(cur)
+                stack.extend(bio_parents.get(cur, ()))
+        behind_cache[start] = seen
+        return seen
+
+    def reachable_without_edge(cut_child: str, cut_parent: str) -> set[str]:
+        seen: set[str] = set()
+        q: deque[str] = deque(roots)
+        while q:
+            cur = q.popleft()
+            for par in bio_parents.get(cur, ()):
+                if cur == cut_child and par == cut_parent:
+                    continue
+                if par not in seen:
+                    seen.add(par)
+                    q.append(par)
+        return seen - set(roots)
+
+    rel_index: dict[tuple[str, str], dict] = {}
+    for child, crels in parent_rels.items():
+        for r in crels:
+            if is_adoptive_or_legal_non_bio(r, crels):
+                continue
+            par = r["parent"]
+            if (child, par) not in rel_index:
+                rel_index[(child, par)] = r
+
+    total_reachable_links = 0
+    weak_links: list[dict] = []
+    for child, pars in bio_parents.items():
+        if child not in min_dist:
+            continue
+        gen_step = min_dist[child] + 1
+        for par in pars:
+            total_reachable_links += 1
+            rel = rel_index.get((child, par), {})
+            status = str(rel.get("status") or "").strip().lower()
+            basis = str(rel.get("basis") or "").strip().lower()
+            sids = [str(s) for s in (rel.get("sources") or []) if s]
+            if not sids and rel.get("source"):
+                sids = [str(rel["source"])]
+            grades = [src_grades.get(sid, "secondary_compiled") for sid in sids]
+            n_orig = grades.count("primary_original")
+            n_deriv = grades.count("primary_derivative")
+            all_family_rec = bool(sids) and all(
+                str(sources_by_id.get(sid, {}).get("type") or "").strip().lower() == "family recollection"
+                for sid in sids
+            )
+            upstream_count = len(behind(par))
+
+            weaknesses: list[str] = []
+            if not sids:
+                weaknesses.append("no_sources")
+            if all_family_rec or (basis == "family_memory" and n_orig == 0 and n_deriv == 0):
+                weaknesses.append("family_memory_only")
+            elif basis != "dna" and n_orig == 0 and n_deriv == 0 and sids:
+                weaknesses.append("no_primary_source")
+            elif basis != "dna" and n_orig == 0 and n_deriv == 1 and upstream_count >= 2:
+                weaknesses.append("single_derivative_only")
+            if status in {"likely", "probable", "candidate", "disputed", "provisional_identity"}:
+                weaknesses.append(f"unverified_status:{status}")
+
+            if not weaknesses:
+                continue
+
+            without = reachable_without_edge(child, par)
+            exclusive_dep = len(baseline_reachable - without)
+            weak_links.append({
+                "min_gen": gen_step,
+                "child": child,
+                "child_name": people_by_id.get(child, {}).get("name", child),
+                "parent": par,
+                "parent_name": people_by_id.get(par, {}).get("name", par),
+                "status": status or "unknown",
+                "basis": basis or None,
+                "sources": sids,
+                "grades": grades,
+                "upstream_ancestors": upstream_count,
+                "exclusive_dependents": exclusive_dep,
+                "weaknesses": weaknesses,
+            })
+
+    weak_links.sort(
+        key=lambda w: (
+            w["min_gen"],
+            -w["exclusive_dependents"],
+            -w["upstream_ancestors"],
+            w["child"],
+            w["parent"],
+        )
+    )
+    return {
+        "roots": roots,
+        "total_reachable_bio_links": total_reachable_links,
+        "total_reachable_ancestors": len(baseline_reachable),
+        "load_bearing_weak_count": len(weak_links),
+        "links": weak_links,
+    }
+
 MIN_PARENT_AGE = 13
 MAX_MOTHER_AGE = 55
 MAX_FATHER_AGE = 85
@@ -1183,6 +1331,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--duplicates", action="store_true", help="Show near-duplicate / missed collapse candidates")
     parser.add_argument("--collapses", action="store_true", help="Show detected pedigree collapse nodes")
     parser.add_argument("--source-audit", action="store_true", help="Run BCG-style source_grade audit on confirmed and pre-1750 probable edges")
+    parser.add_argument("--load-bearing", action="store_true", help="Rank weak parent links closest-to-root first by upstream ancestor blast radius")
     parser.add_argument("--epistemic-audit", action="store_true", help="Show anachronistic (<1538) or secondary-only parish_transcription findings")
     parser.add_argument("--sources", default=str(DEFAULT_SOURCES))
     parser.add_argument("--dup-threshold", type=float, default=0.72)
@@ -1194,6 +1343,8 @@ def main(argv: list[str] | None = None) -> int:
     report = audit_tree(Path(args.tree), dup_threshold=args.dup_threshold, sources_path=Path(args.sources))
     if args.source_audit:
         report["source_audit"] = audit_source_grades(Path(args.tree), Path(args.sources))
+    if args.load_bearing:
+        report["load_bearing"] = audit_load_bearing_links(Path(args.tree), Path(args.sources))
     if args.json:
         print(json.dumps(report, indent=2, ensure_ascii=False))
     else:
@@ -1223,6 +1374,18 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"  [WEAK CONFIRMED] {item['edge']} sources={item['sources']} grades={item['grades']}")
             for item in sa["pre1750_secondary_only"][:args.limit]:
                 print(f"  [PRE-1750 SECONDARY] {item['edge']} (yr={item['earliest_year']}) sources={item['sources']}")
+        if args.load_bearing:
+            lb = report["load_bearing"]
+            print(
+                f"Load-Bearing Link Audit ({lb['load_bearing_weak_count']} weak of {lb['total_reachable_bio_links']} reachable biological parent links "
+                f"across {lb['total_reachable_ancestors']} ancestors):"
+            )
+            for item in lb["links"][:args.limit]:
+                print(
+                    f"  [Gen {item['min_gen']} | behind={item['upstream_ancestors']}, exclusive={item['exclusive_dependents']}] "
+                    f"{item['child_name']} ({item['child']}) -> {item['parent_name']} ({item['parent']}) "
+                    f"status={item['status']} weaknesses={','.join(item['weaknesses'])} sources={item['sources']}"
+                )
         if args.epistemic_audit and report["epistemic_integrity_issues"]:
             print(f"\nEPISTEMIC INTEGRITY FINDINGS (showing up to {args.limit} of {report['epistemic_integrity_count']}):")
             for item in report["epistemic_integrity_issues"][: args.limit]:
