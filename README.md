@@ -62,6 +62,7 @@ Then open `~/my-family-archive` in **Antigravity, Claude Code, or Codex**—it r
 - `genealogy portals [preflight|configure|budget|start-session|record-usage]` — portal health, local subscriptions, and pacing
 - `genealogy subscriptions [status|check|recommend|configure|record-limit]` — AI subscription headroom caps (`90%` default), zero-credit-spillover guard, and cross-provider load balancing
 - `genealogy acquire` / `checkpoint` / `antenati` — register verified local archival scans & fetch open Italian Antenati IIIF registers
+- `genealogy open-archives [lookup|check|list|ia-fulltext|ia-address]` — discover free primary archives & IIIF/REST endpoints across 30+ countries and flag WAF/PoW-gated hosts
 - `genealogy export-gedcom [--format 7.0|5.5.1] --no-living` — export GEDCOM 7.0 (default) or 5.5.1 with living-person redaction
 - `genealogy build-site [--redact-living]` & `genealogy serve [--open]` — build and preview your local Family Ledger
 - `genealogy pii-check [target] [--history] [--denylist FILE]` — scan directories, git history, `.whl`, and `.tar.gz` artifacts for PII/secrets

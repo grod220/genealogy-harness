@@ -51,6 +51,7 @@ ENGINE_COMMANDS: dict[str, tuple[str, str]] = {
     "variants": ("query_variants.py", "Generate historical spelling and OCR query variants"),
     "export-gedcom": ("export_gedcom.py", "Export canonical tree to GEDCOM 7.0 or 5.5.1 (optional --no-living)"),
     "antenati": ("antenati.py", "Fetch and register open Italian Antenati civil register scans"),
+    "open-archives": ("open_archives.py", "Discover open primary archives, APIs/IIIF endpoints, and gated hosts across 30+ countries"),
     "friction": ("friction_log.py", "Log structured workflow friction for harness self-improvement"),
 }
 
@@ -389,12 +390,13 @@ If the user begins with a free-form story, family memory, or interview transcrip
 5. **Respectful 3-mode browser access:**
    - *Mode 1 (Built-in browser agent, e.g. Antigravity):* Use your signed-in browser directly, honoring `genealogy portals` pacing & cooldowns.
    - *Mode 2 (Playwright / Chrome DevTools MCP, e.g. Claude Code / Codex):* Attach to the user's signed-in browser session—never replay cookies or bypass CAPTCHAs/WAFs.
-   - *Mode 3 (Open-Archives + Human-in-the-loop):* Sweep free open archives via CLI/HTTP (`genealogy antenati`, etc.) and present exact commercial portal URLs for the user to inspect manually.
+   - *Mode 3 (Open-Archives + Human-in-the-loop):* Sweep free open archives via CLI/HTTP (`genealogy open-archives lookup <place>`, `genealogy open-archives check <url>`, `genealogy antenati`, etc.) and present exact commercial portal URLs for the user to inspect manually.
 6. **AI subscription headroom & load balancing:** Never exhaust an AI subscription window to `0%` or spill into paid credits during autonomous waves. Enforce the `90%` hard cap (`>= 10%` interactive reserve) via `genealogy subscriptions recommend` and dynamically shift open-archive worker load to the highest-headroom provider (e.g., Gemini when Codex is capped/throttled).
 
 ## Daily Commands
 - `genealogy doctor` — inspect archive config, compatibility, and local portal state
 - `genealogy portals preflight` — check portal health, subscriptions, and pacing budgets
+- `genealogy open-archives lookup <place>` — find free open national/regional archives & skip WAF/PoW-gated hosts
 - `genealogy subscriptions recommend` — check AI subscription headroom caps and provider load-balance focus
 - `genealogy audit --strict --compact` — verify tree chronology and DAG integrity
 - `genealogy brief --person <id>` — compile a bounded dossier for one ancestor

@@ -1,0 +1,2109 @@
+"""Read-only registry & CLI helper for open non-browser primary digital archives, browser-only portals, and WAF/PoW-gated hosts.
+
+Enforces the 3-tier respectful access hierarchy without mandatory third-party packages (Python 3.11+ stdlib):
+  1. Local disk / cached exports first (local scans, search coverage ledgers, exported DNA CSVs).
+  2. Official/open non-browser primary archive APIs, IIIF servers, and unauthenticated public repositories
+     across North/South America, Pan-European aggregators, and 29 European countries.
+  3. Authenticated or WAF-protected portals (FamilySearch, Ancestry, Newspapers.com, Archion, GRO,
+     ScotlandsPeople, Fold3, GEDmatch, 23andMe) -> real signed-in browser ONLY (never private-API scraping
+     or cookie-replay), while explicitly flagging Anubis PoW, Cloudflare, and Imperva-gated hosts that
+     non-browser HTTP workers must skip immediately with 0 retries.
+
+Archive owners can register additional custom adapters or gated hosts in `archive.config.json` under
+`"open_archives": {"adapters": [...], "gated_hosts": [...], "browser_only_portals": [...]}`.
+"""
+
+from __future__ import annotations
+
+import argparse
+from dataclasses import asdict, dataclass
+from html.parser import HTMLParser
+import json
+import math
+from pathlib import Path
+import re
+import sys
+import tempfile
+from typing import Any
+from urllib.parse import parse_qs, quote, urlencode, urljoin, urlparse
+
+from genealogy_harness.config import ARCHIVE_CONFIG_FILENAME, resolve_archive_root
+
+
+@dataclass(frozen=True)
+class OpenArchiveAdapter:
+    id: str
+    name: str
+    regions: tuple[str, ...]
+    keywords: tuple[str, ...]
+    host: str
+    endpoint: str
+    access_method: str
+    holdings: str
+    notes: str = ""
+    aliases: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class GatedHostEntry:
+    host: str
+    gate_type: str  # anubis_pow | mod_repudiator_pow | human_verification | cloudflare_challenge | bot_detection
+    regions: tuple[str, ...]
+    reason: str
+    open_alternative: str
+    keywords: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class BrowserOnlyPortalEntry:
+    host: str
+    name: str
+    max_concurrency: int
+    local_first: str
+    guidance: str
+    aliases: tuple[str, ...] = ()
+
+
+# ---------------------------------------------------------------------------
+# Built-in Zero-PII Open Non-Browser Archive Catalog (Americas + 29 European Countries)
+# ---------------------------------------------------------------------------
+
+OPEN_ARCHIVES: tuple[OpenArchiveAdapter, ...] = (
+    # --- Pan-European ---
+    OpenArchiveAdapter(
+        id="matricula-online",
+        name="Matricula Online (European Diocesan Parish Registers)",
+        regions=("europe", "austria", "germany", "westphalia", "lower_saxony", "bavaria", "poland", "slovenia", "luxembourg"),
+        keywords=(
+            "matricula", "catholic", "parish", "kirchenbuch", "matriken", "diocese",
+            "vienna", "wien", "graz", "linz", "salzburg", "passau", "paderborn", "muenster",
+            "osnabrueck", "hildesheim", "vechta", "maribor", "luxembourg",
+        ),
+        host="data.matricula-online.eu",
+        endpoint="https://data.matricula-online.eu/en/",
+        access_method="Open parish register metadata & tile viewer (respect portal_status pacing)",
+        holdings="Digitized baptism, marriage, and burial registers across Austrian, German, Polish, Slovenian, Serbian, Bosnian, Italian, and Luxembourg dioceses",
+    ),
+    OpenArchiveAdapter(
+        id="europeana-open",
+        name="Europeana Cultural Heritage Portal",
+        regions=("europe",),
+        keywords=("europeana", "europe", "cultural heritage", "photograph", "manuscript", "map"),
+        host="www.europeana.eu",
+        endpoint="https://www.europeana.eu/en & https://api.europeana.eu/record/v2/search.json",
+        access_method="Open web catalog, IIIF manifests, and REST search API",
+        holdings="Digitized photographs, newspapers, maps, books, and manuscripts aggregated from 3,000+ European institutions",
+        aliases=("europeana.eu", "api.europeana.eu"),
+    ),
+    OpenArchiveAdapter(
+        id="archives-portal-europe",
+        name="Archives Portal Europe (APE)",
+        regions=("europe",),
+        keywords=("archives portal europe", "finding aid", "ead", "european archives", "inventory"),
+        host="www.archivesportaleurope.net",
+        endpoint="https://www.archivesportaleurope.net/",
+        access_method="Open archival EAD finding-aid search across national & regional European archives",
+        holdings="Cross-border archival descriptions, fonds shelfmarks, and links to digitized primary series across 30+ European countries",
+        aliases=("archivesportaleurope.net",),
+    ),
+    OpenArchiveAdapter(
+        id="arolsen-archives",
+        name="Arolsen Archives (International Center on Nazi Persecution)",
+        regions=("europe", "germany", "poland", "austria", "ukraine", "netherlands", "france"),
+        keywords=("arolsen", "displaced persons", "forced labor", "holocaust", "iro", "postwar migration", "persecution"),
+        host="arolsen-archives.org",
+        endpoint="https://collections.arolsen-archives.org/en/search",
+        access_method="Open online archive search & digitized document viewer",
+        holdings="WWII persecution records, forced-labor cards, concentration camp files, IRO displaced-persons dossiers, and postwar emigration lists",
+        aliases=("www.arolsen-archives.org", "collections.arolsen-archives.org"),
+    ),
+    # --- United States & Americas ---
+    OpenArchiveAdapter(
+        id="internet-archive-open",
+        name="Internet Archive Open Books, Inside-Book FTS & Reverse Address OCR",
+        regions=("us_general", "canada", "caribbean", "puerto_rico", "europe", "uk"),
+        keywords=(
+            "internet archive", "city directory", "county history", "gazetteer", "yearbook",
+            "california", "new york", "pennsylvania", "massachusetts", "virginia", "maryland",
+            "ohio", "illinois", "michigan", "wisconsin", "iowa", "missouri", "texas", "maine",
+            "nova scotia", "ontario", "quebec", "puerto rico",
+        ),
+        host="archive.org",
+        endpoint=(
+            "https://archive.org/services/search/beta/page_production/?service_backend=fts "
+            "(`genealogy open-archives ia-fulltext` / `ia-address`) & https://archive.org/advancedsearch.php"
+        ),
+        access_method="Open FTS inside-page OCR API, metadata JSON API & public JP2/PDF leaf scans (no login/PoW)",
+        holdings="40M+ digitized North American & European city directories, county histories, gazetteers, census/NARA microfilm copies, and newspapers",
+        notes="`advancedsearch.php` searches item metadata only; use `ia-fulltext` or `ia-address` to search inside page OCR.",
+        aliases=("www.archive.org",),
+    ),
+    OpenArchiveAdapter(
+        id="loc-chronicling-america",
+        name="Library of Congress — Chronicling America Open JSON API",
+        regions=("us_general", "puerto_rico"),
+        keywords=("chronicling america", "library of congress", "loc", "historic newspaper", "us newspaper"),
+        host="www.loc.gov",
+        endpoint="https://www.loc.gov/collections/chronicling-america/?fo=json&q=<query> & https://www.loc.gov/item/<id>/?fo=json",
+        access_method="Open official JSON API & public-domain newspaper PDF/JP2 scans (no login/Turnstile)",
+        holdings="Historic US & Puerto Rico digitized newspapers (1756-1963) with full-text OCR & downloadable page scans",
+        aliases=("loc.gov",),
+    ),
+    OpenArchiveAdapter(
+        id="nara-catalog-api",
+        name="U.S. National Archives (NARA) Catalog API",
+        regions=("us_general", "puerto_rico"),
+        keywords=("nara", "national archives", "pension", "naturalization", "passenger", "draft", "federal"),
+        host="catalog.archives.gov",
+        endpoint="https://catalog.archives.gov/api/v2/records/search?q=<query>",
+        access_method="Open official JSON catalog API & digitized federal record scans",
+        holdings="NARA archival descriptions, digitized military/pension/naturalization/immigration files, and microfilm metadata",
+    ),
+    OpenArchiveAdapter(
+        id="hathitrust-bib-api",
+        name="HathiTrust Bibliographic JSON API",
+        regions=("us_general", "europe"),
+        keywords=("hathitrust", "bibliographic", "oclc", "lccn"),
+        host="catalog.hathitrust.org",
+        endpoint="https://catalog.hathitrust.org/api/volumes/brief/<id_type>/<id>.json",
+        access_method="Open official Bibliographic JSON API (ONLY `/api/volumes/` is open; HTML `/Record/` and `babel.hathitrust.org` are HTTP-403 gated)",
+        holdings="Bibliographic metadata, OCLC/LCCN/ISBN volume lookups, and public-domain rights checks for historical books & directories",
+    ),
+    OpenArchiveAdapter(
+        id="msa-maryland-online",
+        name="Archives of Maryland Online (MSA)",
+        regions=("us_general", "maryland"),
+        keywords=("maryland", "anne arundel", "baltimore", "colonial maryland"),
+        host="msa.maryland.gov",
+        endpoint="https://msa.maryland.gov/megafile/msa/speccol/sc2900/sc2908/html/",
+        access_method="Open direct PDFs & HTML volumes (no login/PoW)",
+        holdings="Colonial & state Maryland probate, land, testamentary, assembly, and provincial court volumes",
+    ),
+    OpenArchiveAdapter(
+        id="ohio-memory-open",
+        name="Ohio Memory Digital Collections",
+        regions=("us_general", "ohio"),
+        keywords=("ohio", "columbus", "cincinnati", "cleveland", "ohiomemory"),
+        host="ohiomemory.org",
+        endpoint="https://ohiomemory.org/digital/collection/<coll>/id/<id>",
+        access_method="Open CONTENTdm HTTP/IIIF item metadata & scans",
+        holdings="Digitized Ohio historical newspapers, county directories, and archival photographs",
+        aliases=("www.ohiomemory.org",),
+    ),
+    OpenArchiveAdapter(
+        id="ufdc-dloc-caribbean",
+        name="UFDC / Digital Library of the Caribbean (dLOC)",
+        regions=("caribbean", "puerto_rico", "us_general"),
+        keywords=("ufdc", "dloc", "caribbean", "puerto rico", "cuba", "haiti", "jamaica", "florida"),
+        host="ufdcimages.uflib.ufl.edu",
+        endpoint="https://www.dloc.com/ & https://ufdcimages.uflib.ufl.edu/UF/...",
+        access_method="Open HTTP METS XML, page OCR text, and native JP2 scans",
+        holdings="Digitized 19th- and early-20th-century Puerto Rican, Caribbean, and Florida newspapers, gazettes, and directories",
+        aliases=("dloc.com", "www.dloc.com", "ufdc.ufl.edu", "www.ufdc.ufl.edu"),
+    ),
+    OpenArchiveAdapter(
+        id="brazil-museu-imigracao",
+        name="Museu da Imigracao do Estado de Sao Paulo — Acervo Digital",
+        regions=("brazil", "south_america", "italy", "portugal", "spain", "germany"),
+        keywords=("brazil", "brasil", "sao paulo", "santos", "hospedaria", "imigracao"),
+        host="acervodigital.museudaimigracao.org.br",
+        endpoint="https://acervodigital.museudaimigracao.org.br/",
+        access_method="Open HTTP digital archive catalog & passenger/hostel register scans (`<= 1 req/s`)",
+        holdings="Hospedaria de Imigrantes de Sao Paulo landing books, Santos ship manifests, and immigrant registrations",
+    ),
+    # --- Italy ---
+    OpenArchiveAdapter(
+        id="antenati-iiif-cli",
+        name="Portale Antenati — Italian State Archives Open IIIF",
+        regions=("italy", "campania", "calabria", "sicily", "liguria", "puglia", "piemonte", "lombardia", "toscana", "veneto"),
+        keywords=(
+            "antenati", "italy", "italia", "stato civile", "nati", "matrimoni", "morti", "processetti",
+            "napoli", "reggio calabria", "palermo", "genova", "torino", "milano", "firenze", "venezia", "bari",
+        ),
+        host="antenati.cultura.gov.it",
+        endpoint="`genealogy antenati search|manifest|fetch|acquire` (IIIF + Referer header)",
+        access_method="Open IIIF via `genealogy antenati` CLI",
+        holdings="Digitized Italian civil registration (Napoleonic, Restoration, and post-1866 Stato Civile + Allegati/Processetti)",
+    ),
+    OpenArchiveAdapter(
+        id="salerno-liste-di-leva",
+        name="Archivio di Stato di Salerno — Open Liste di Leva",
+        regions=("italy", "campania"),
+        keywords=("campania", "cilento", "amalfi", "liste di leva"),
+        host="assa.cultura.gov.it",
+        endpoint="https://assa.cultura.gov.it/vistadb/listeleva.php (`genealogy open-archives italy-leva --archive salerno`)",
+        access_method="Open HTTP search table (`<= 1 req/s` polite lock)",
+        holdings="548,000+ provincial military conscription entries naming birth date, comune, father, and mother's maiden surname",
+    ),
+    OpenArchiveAdapter(
+        id="cosenza-postercosenza",
+        name="Archivio di Stato di Cosenza — PosterCosenza Liste di Leva",
+        regions=("italy", "calabria"),
+        keywords=("cosenza", "calabria", "postercosenza", "liste di leva"),
+        host="postercosenza.cultura.gov.it",
+        endpoint="https://postercosenza.cultura.gov.it/ricerca-anagrafica/ (`genealogy open-archives italy-leva --archive cosenza`)",
+        access_method="Open HTTP anagrafica query (`<= 1 req/s` polite lock)",
+        holdings="Calabrian military conscription & civil index entries naming birth town, year, father, and mother",
+    ),
+    OpenArchiveAdapter(
+        id="cognomix-surname-triangulate",
+        name="Cognomix Multi-Surname Commune Triangulation",
+        regions=("italy",),
+        keywords=("cognomix", "italy", "italia", "comune", "triangulate"),
+        host="www.cognomix.it",
+        endpoint="`genealogy open-archives cognomix-triangulate --surnames S1,S2 --region REG --province PROV`",
+        access_method="Open HTTP commune-level surname distribution pages (`<= 1 req/s`; lead-generation only)",
+        holdings="Commune-level surname distributions across all 20 Italian regions and ~8,000 comuni",
+        aliases=("cognomix.it",),
+    ),
+    OpenArchiveAdapter(
+        id="italian-parish-records-open",
+        name="ItalianParishRecords.org Open Parish & Civil Indexes",
+        regions=("italy", "sicily", "calabria", "campania"),
+        keywords=("italianparishrecords", "sicily", "sicilia", "parrocchia"),
+        host="www.italianparishrecords.org",
+        endpoint="https://www.italianparishrecords.org/",
+        access_method="Open static HTML town directory + public index spreadsheets/PDFs",
+        holdings="Volunteer-transcribed parish & civil register indexes for Italian and Sicilian municipalities",
+        aliases=("italianparishrecords.org",),
+    ),
+    OpenArchiveAdapter(
+        id="internet-culturale-italy",
+        name="Internet Culturale & Biblioteca Digitale Italiana (BEIC)",
+        regions=("italy",),
+        keywords=("internetculturale", "beic", "italian library", "manoscritti"),
+        host="www.internetculturale.it",
+        endpoint="https://www.internetculturale.it/ & https://www.beic.it/",
+        access_method="Open Italian union library catalog & digitized books/periodicals",
+        holdings="Historical Italian books, manuscripts, maps, almanacs, and regional periodicals",
+        aliases=("internetculturale.it", "www.beic.it", "beic.it"),
+    ),
+    # --- Germany ---
+    OpenArchiveAdapter(
+        id="landesarchiv-bw-ofs21",
+        name="State Archives of Baden-Wuerttemberg (OFS21)",
+        regions=("germany", "baden", "wuerttemberg"),
+        keywords=("baden", "wuerttemberg", "wurttemberg", "stuttgart", "karlsruhe", "freiburg", "standesbuecher"),
+        host="www2.landesarchiv-bw.de",
+        endpoint="https://www2.landesarchiv-bw.de/ofs21/ & https://www.landesarchiv-bw.de/plink/?f=<id>",
+        access_method="Open HTTP Lucene search & Public Domain JPEG scans (no login/PoW)",
+        holdings="Baden civil church-book duplicates (Standesbuecher 1810-1870), emigration files, village estate inventories, and maps",
+        aliases=("www.landesarchiv-bw.de", "landesarchiv-bw.de"),
+    ),
+    OpenArchiveAdapter(
+        id="bsb-mdz-iiif-ocr",
+        name="Bavarian State Library (BSB / MDZ) Open IIIF & OCR API",
+        regions=("germany", "bavaria", "prussia"),
+        keywords=("bavaria", "bayern", "munich", "muenchen", "prussia", "preussen", "rangliste", "bsb", "mdz"),
+        host="api.digitale-sammlungen.de",
+        endpoint="https://api.digitale-sammlungen.de/iiif/presentation/v2/<bsb_id>/manifest & /ocr/<bsb_id>/<page>",
+        access_method="Open IIIF v2/v3 & ALTO/JSON OCR API (use `api.digitale-sammlungen.de`; NEVER hit Anubis-gated `www.digitale-sammlungen.de`)",
+        holdings="Digitized German historical books, Prussian Ranglisten (1869-1899), city directories, gazetteers, and manuscripts",
+    ),
+    OpenArchiveAdapter(
+        id="k10plus-sru",
+        name="K10plus German Library Union Catalog (SRU XML API)",
+        regions=("germany", "prussia", "bavaria", "saxony_anhalt", "lower_saxony", "westphalia"),
+        keywords=("k10plus", "germany", "adressbuch", "ortssippenbuch", "ortsfamilienbuch"),
+        host="sru.k10plus.de",
+        endpoint="https://sru.k10plus.de/opac-de-627",
+        access_method="Open SRU/XML bibliographic catalog query (no PoW)",
+        holdings="German academic/state library holdings & shelfmarks for historical directories, yearbooks, and local family books",
+    ),
+    OpenArchiveAdapter(
+        id="compgen-digibib-iiif",
+        name="CompGen DigiBib Open REST & IIIF API",
+        regions=("germany", "prussia", "saxony_anhalt", "westphalia"),
+        keywords=("digibib", "compgen", "adressbuch", "adressbuecher", "magdeburg"),
+        host="www.digibib.genealogy.net",
+        endpoint="https://www.digibib.genealogy.net/viewer/api/v1/records/list & /viewer/api/v1/records/<id>/manifest/",
+        access_method="Open REST & IIIF v2/v3 API (query `/viewer/api/v1/` JSON/IIIF directly)",
+        holdings="Digitized German historical city and regional address books (Adressbuecher)",
+        aliases=("digibib.genealogy.net",),
+    ),
+    OpenArchiveAdapter(
+        id="compgen-des-files",
+        name="CompGen DES Indexed Databases & Scan Files",
+        regions=("germany", "prussia", "saxony_anhalt", "westphalia"),
+        keywords=("compgen", "verlustlisten", "casualty list", "adressbuch"),
+        host="des.genealogy.net",
+        endpoint="https://des.genealogy.net/search/allProjects & https://files.genealogy.net/DES/<volume>/<file>.jpg",
+        access_method="Open HTTP search across 1,000+ volunteer-indexed German projects & direct JPEG scans",
+        holdings="WWI Austro-German Verlustlisten (casualty rolls), indexed German city directories, and civil/church transcriptions",
+        aliases=("files.genealogy.net",),
+    ),
+    OpenArchiveAdapter(
+        id="lagis-hessen-api",
+        name="LAGIS Hessen & Arcinsys Hessen Digitalisate",
+        regions=("germany", "hessen"),
+        keywords=("hessen", "kassel", "marburg", "darmstadt", "wiesbaden", "lagis", "arcinsys"),
+        host="www.lagis-hessen.de",
+        endpoint="https://www.lagis-hessen.de/de/api/gsearch/sn/lagis?suchbegriff=<query> & https://digitalisate-he.arcinsys.de/",
+        access_method="Open HTTP JSON search API & public-domain Arcinsys JPEG scans",
+        holdings="Hessische Auswanderer (222k+ emigrants), Historisches Ortslexikon, and Hessian civil registration (Personenstandsregister)",
+        aliases=("lagis-hessen.de", "digitalisate-he.arcinsys.de", "arcinsys.hessen.de"),
+    ),
+    OpenArchiveAdapter(
+        id="arcinsys-niedersachsen",
+        name="Arcinsys Niedersachsen & GWLB Hannover Digital Collections",
+        regions=("germany", "lower_saxony"),
+        keywords=("niedersachsen", "lower saxony", "hannover", "hanover", "braunschweig", "oldenburg", "osnabrueck"),
+        host="www.arcinsys.niedersachsen.de",
+        endpoint="https://www.arcinsys.niedersachsen.de/ & https://digitale-sammlungen.gwlb.de/",
+        access_method="Open HTTP archival finding aids & public-domain JPEG/METS/IIIF digitalisate",
+        holdings="Lower Saxony State Archives (Hannover, Oldenburg, Wolfenbuettel, Osnabrueck, Stade, Aurich) & GWLB historical volumes",
+        aliases=(
+            "arcinsys.niedersachsen.de",
+            "www.arcinsys-digitalisate.niedersachsen.de",
+            "arcinsys-digitalisate.niedersachsen.de",
+            "digitale-sammlungen.gwlb.de",
+        ),
+    ),
+    OpenArchiveAdapter(
+        id="lasa-sachsen-anhalt-opensearch",
+        name="Landesarchiv Sachsen-Anhalt (LASA OpenSearch)",
+        regions=("germany", "saxony_anhalt", "prussia"),
+        keywords=("sachsen-anhalt", "saxony-anhalt", "magdeburg", "merseburg", "dessau", "lasa"),
+        host="recherche.landesarchiv.sachsen-anhalt.de",
+        endpoint="https://recherche.landesarchiv.sachsen-anhalt.de/",
+        access_method="Open HTTP Atom/OpenSearch archival finding-aid catalog",
+        holdings="Saxony-Anhalt state archival catalogs covering civil duplicates, court/estate files, and manorial rolls",
+    ),
+    OpenArchiveAdapter(
+        id="bundesarchiv-invenio",
+        name="German Federal Archives — Invenio",
+        regions=("germany", "prussia"),
+        keywords=("bundesarchiv", "invenio", "federal archives", "reichsmarine", "wehrmacht", "german military"),
+        host="invenio.bundesarchiv.de",
+        endpoint="https://invenio.bundesarchiv.de/",
+        access_method="Open online archival catalog & selected free digitized federal/military dossiers",
+        holdings="German Federal Archives descriptions and digitized government, imperial navy, military, and biographical files",
+    ),
+    OpenArchiveAdapter(
+        id="archive-nrw",
+        name="North Rhine-Westphalia Archives Portal (Archive in NRW)",
+        regions=("germany", "westphalia", "rhineland"),
+        keywords=("north rhine-westphalia", "nordrhein-westfalen", "nrw", "westphalia", "westfalen", "rhineland", "cologne", "koeln", "duesseldorf", "muenster", "detmold"),
+        host="www.archive.nrw.de",
+        endpoint="https://www.archive.nrw.de/",
+        access_method="Open state & municipal archival portal and digitized civil-registration death registers (Sterberegister)",
+        holdings="Digitized NRW civil death registers (1874-1938), church-book duplicates, and state/municipal archive finding aids",
+        aliases=("archive.nrw.de",),
+    ),
+    # --- Austria ---
+    OpenArchiveAdapter(
+        id="anno-austria-newspapers",
+        name="ANNO — Austrian Newspapers Online & ONB Digital",
+        regions=("austria", "europe", "hungary", "czechia", "croatia", "slovenia", "poland"),
+        keywords=("austria", "oesterreich", "vienna", "wien", "hapsburg", "austro-hungarian", "anno", "onb", "graz", "innsbruck", "salzburg", "trieste", "bohemia", "galicia"),
+        host="anno.onb.ac.at",
+        endpoint="https://anno.onb.ac.at/ & https://onb.digital/",
+        access_method="Open full-text newspaper search, page scans, and ONB IIIF digital collections",
+        holdings="Millions of digitized newspaper, official gazette, and directory pages from Austria and the former Austro-Hungarian Empire (1568-1950s)",
+        aliases=("onb.digital", "www.onb.digital"),
+    ),
+    # --- Netherlands & Belgium ---
+    OpenArchiveAdapter(
+        id="openarchieven-nl-be",
+        name="Open Archives (OpenArchieven) — Dutch & Belgian Genealogy Aggregator & API",
+        regions=("netherlands", "belgium"),
+        keywords=("netherlands", "dutch", "belgium", "flemish", "openarchieven", "burgerlijke stand", "dtb"),
+        host="www.openarchieven.nl",
+        endpoint="https://www.openarchieven.nl/ & https://api.openarchieven.nl/1.1/records/search.json",
+        access_method="Open REST/JSON search API (A2A genealogy records) & direct links to provincial/municipal scans",
+        holdings="Aggregated Dutch & Belgian civil registration (Burgerlijke Stand), pre-1811 church registers (DTB), population registers, and notarial acts",
+        aliases=("openarchieven.nl", "api.openarchieven.nl"),
+    ),
+    OpenArchiveAdapter(
+        id="wiewaswie-netherlands",
+        name="WieWasWie & National Archives of the Netherlands",
+        regions=("netherlands",),
+        keywords=("wiewaswie", "netherlands", "dutch", "nationaal archief", "rotterdam", "utrecht", "the hague", "groningen", "friesland", "zeeland"),
+        host="www.wiewaswie.nl",
+        endpoint="https://www.wiewaswie.nl/en/ & https://www.nationaalarchief.nl/en/research",
+        access_method="Open searchable person indexes, VOC/colonial muster rolls, and linked archival scans",
+        holdings="Dutch civil births/marriages/deaths, parish books, population registers, military service, and colonial/emigration indexes",
+        aliases=("wiewaswie.nl", "www.nationaalarchief.nl", "nationaalarchief.nl"),
+    ),
+    OpenArchiveAdapter(
+        id="delpher-amsterdam-nl",
+        name="Delpher Dutch Historical Press & Amsterdam City Archives",
+        regions=("netherlands",),
+        keywords=("delpher", "amsterdam", "dutch newspaper", "kranten", "bevolkingsregister"),
+        host="www.delpher.nl",
+        endpoint="https://www.delpher.nl/ & https://archief.amsterdam/",
+        access_method="Open full-text OCR newspaper/book search & Amsterdam municipal population/notarial scan viewers",
+        holdings="Centuries of Dutch newspapers/books/periodicals (Delpher) plus Amsterdam population registers, baptism/marriage/burial indexes, and notarial deeds",
+        aliases=("delpher.nl", "archief.amsterdam"),
+    ),
+    OpenArchiveAdapter(
+        id="agatha-belgium",
+        name="State Archives of Belgium (AGATHA) & KBR Belgica",
+        regions=("belgium",),
+        keywords=("belgium", "belgie", "belgique", "flanders", "wallonia", "brussels", "antwerp", "ghent", "liege", "bruges", "agatha", "belgica"),
+        host="agatha.arch.be",
+        endpoint="https://agatha.arch.be/en/ & https://www.kbr.be/en/",
+        access_method="Open person index search & KBR Belgica digital library (free State Archives account required to open parish/civil scan images)",
+        holdings="Belgian parish registers, civil registration acts,searchable person indexes, and Royal Library of Belgium historical press/maps",
+        notes="Person search and Belgica library are open; viewing parish/civil image frames on AGATHA requires signing into a free account.",
+        aliases=("www.kbr.be", "kbr.be"),
+    ),
+    # --- Nordic Countries (Denmark, Norway, Sweden, Finland, Iceland) ---
+    OpenArchiveAdapter(
+        id="arkivalieronline-denmark",
+        name="Danish National Archives (Arkivalieronline) & Royal Danish Library",
+        regions=("denmark", "scandinavia"),
+        keywords=("denmark", "danish", "danmark", "copenhagen", "jutland", "schleswig", "rigsarkivet", "arkivalieronline", "kirkeboger", "folketalling"),
+        host="www.rigsarkivet.dk",
+        endpoint="https://www.rigsarkivet.dk/arkivalieronline/ & https://www.kb.dk/en/find-materials/collections",
+        access_method="Open unauthenticated church-book, census, probate & military image viewers",
+        holdings="Digitized Danish parish registers (Kirkeboger), censuses (1787-1940), probate protocols, military levying rolls, and Royal Library newspapers/maps",
+        aliases=("rigsarkivet.dk", "arkivalieronline.dk", "www.arkivalieronline.dk", "www.kb.dk", "kb.dk"),
+    ),
+    OpenArchiveAdapter(
+        id="digitalarkivet-norway",
+        name="National Archives of Norway (Digitalarkivet) & National Library",
+        regions=("norway", "scandinavia"),
+        keywords=("norway", "norwegian", "norge", "oslo", "bergen", "trondheim", "stavanger", "digitalarkivet", "kirkeboker", "bygdebok"),
+        host="www.digitalarkivet.no",
+        endpoint="https://www.digitalarkivet.no/en/ & https://www.nb.no/",
+        access_method="Open searchable transcribed censuses/parish records, IIIF image viewers & REST APIs",
+        holdings="Complete Norwegian censuses, digitized Lutheran parish books, probate registers, emigrant protocols, and National Library local histories (bygdeboker)",
+        notes="Digitalarkivet is globally open; some National Library (`nb.no`) books have Norwegian IP restrictions.",
+        aliases=("digitalarkivet.no", "media.digitalarkivet.no", "www.nb.no", "nb.no"),
+    ),
+    OpenArchiveAdapter(
+        id="riksarkivet-sweden",
+        name="National Archives of Sweden (Digital Research Room) & Historical Press",
+        regions=("sweden", "scandinavia"),
+        keywords=("sweden", "swedish", "sverige", "stockholm", "gothenburg", "goteborg", "malmo", "smaland", "skane", "riksarkivet", "husforhorslangder"),
+        host="sok.riksarkivet.se",
+        endpoint="https://sok.riksarkivet.se/digitala-forskarsalen & https://tidningar.kb.se/ & https://www.alvin-portal.org/",
+        access_method="Open free parish/household-examination viewers, NAD/IIIF APIs, and historical Swedish newspapers",
+        holdings="Free digitized Swedish church books, household examination rolls (Husforhorslangder), censuses, estate inventories (Bouppteckningar), and older Swedish newspapers",
+        aliases=("riksarkivet.se", "www.riksarkivet.se", "tidningar.kb.se", "www.alvin-portal.org", "alvin-portal.org"),
+    ),
+    OpenArchiveAdapter(
+        id="astia-finna-finland",
+        name="National Archives of Finland (Astia), Finna & National Library Digital Press",
+        regions=("finland", "scandinavia"),
+        keywords=("finland", "finnish", "suomi", "helsinki", "turku", "viipuri", "karelia", "ostrobothnia", "astia", "finna", "kansalliskirjasto", "sshy"),
+        host="astia.narc.fi",
+        endpoint="https://astia.narc.fi/ & https://api.finna.fi/v1/search & https://digi.kansalliskirjasto.fi/ & https://www.sukuhistoria.fi/sshy/index_eng.htm",
+        access_method="Open digitized church/communion books, Finna REST API, and full-text Finnish/Swedish historical newspapers",
+        holdings="Finnish Lutheran & Orthodox parish books, communion rolls (Rippikirjat), tax/court records, historical newspapers, and SSHY free parish scans",
+        aliases=("www.finna.fi", "finna.fi", "api.finna.fi", "digi.kansalliskirjasto.fi", "www.sukuhistoria.fi", "sukuhistoria.fi"),
+    ),
+    OpenArchiveAdapter(
+        id="manntal-timarit-iceland",
+        name="Icelandic Census Database (Manntal.is) & Timarit.is Newspapers",
+        regions=("iceland", "scandinavia"),
+        keywords=("iceland", "icelandic", "reykjavik", "manntal", "timarit", "faroe", "greenland"),
+        host="manntal.is",
+        endpoint="https://manntal.is/ & https://timarit.is/",
+        access_method="Open searchable patronymic census database & full-text North Atlantic historical newspapers",
+        holdings="Searchable Icelandic censuses (1703-1920) and digitized newspapers/periodicals from Iceland, Greenland, and the Faroe Islands",
+        aliases=("www.manntal.is", "timarit.is", "www.timarit.is"),
+    ),
+    # --- United Kingdom & Ireland ---
+    OpenArchiveAdapter(
+        id="nationalarchives-uk-discovery",
+        name="UK National Archives (Discovery) & British History Online",
+        regions=("uk", "england", "cymru"),
+        keywords=("england", "united kingdom", "london", "yorkshire", "devon", "somerset", "essex", "suffolk", "norfolk", "kent", "pcc will", "prerogative court"),
+        host="discovery.nationalarchives.gov.uk",
+        endpoint="https://discovery.nationalarchives.gov.uk/ & https://www.british-history.ac.uk/ & https://www.thelondonarchives.org/",
+        access_method="Open UK archival catalog, British History Online primary texts, and selected free downloadable digital microfilms",
+        holdings="PCC wills (PROB 11), military/naval service descriptions, merchant seamen, naturalizations, Victoria County Histories, and London Archives catalog",
+        aliases=("www.british-history.ac.uk", "british-history.ac.uk", "www.thelondonarchives.org", "thelondonarchives.org"),
+    ),
+    OpenArchiveAdapter(
+        id="nls-scotland-digital",
+        name="National Library of Scotland — Digital Gallery & Historic Maps",
+        regions=("uk", "scotland"),
+        keywords=("scotland", "scottish", "edinburgh", "glasgow", "aberdeen", "dundee", "highlands", "lanarkshire", "ayrshire"),
+        host="digital.nls.uk",
+        endpoint="https://digital.nls.uk/ & https://maps.nls.uk/",
+        access_method="Open digitized Scottish post-office directories, gazetteers, chapbooks & high-resolution Ordnance Survey maps",
+        holdings="850+ Scottish Post Office directories (1773-1911), military lists, clan/local histories, and georeferenced British parish/townland maps",
+        notes="For statutory Scottish BMD registers (1855+) and Old Parish Registers, use a signed-in browser on `scotlandspeople.gov.uk`.",
+        aliases=("maps.nls.uk",),
+    ),
+    OpenArchiveAdapter(
+        id="nlw-cymru-digital",
+        name="Llyfrgell Genedlaethol Cymru (Welsh Probate Wills & Newspapers Online)",
+        regions=("uk", "cymru"),
+        keywords=("welsh", "cymru", "cardiff", "swansea", "monmouthshire", "glamorgan", "carmarthenshire", "pembrokeshire", "llgc"),
+        host="www.llgc.org.uk",
+        endpoint="https://www.llgc.org.uk/ & https://papuraunewydd.llgc.org.uk/",
+        access_method="Open free digitized pre-1858 Welsh probate wills, tithe maps & full-text Welsh Newspapers Online (up to 1919)",
+        holdings="Over 190,000 digitized pre-1858 Welsh diocesan wills/inventories, 1.1M+ Welsh newspaper pages, and parish tithe apportionment maps",
+        aliases=("llgc.org.uk", "papuraunewydd.llgc.org.uk", "archifau.llgc.org.uk"),
+    ),
+    OpenArchiveAdapter(
+        id="proni-ulster-records",
+        name="Public Record Office (PRONI — Ulster Online Records)",
+        regions=("uk", "ulster", "ireland"),
+        keywords=("ulster", "belfast", "antrim", "down", "armagh", "derry", "londonderry", "tyrone", "fermanagh", "proni"),
+        host="www.nidirect.gov.uk",
+        endpoint="https://www.nidirect.gov.uk/proni",
+        access_method="Open searchable Ulster probate calendars, valuation revision books, street directories & freeholders' records",
+        holdings="PRONI Will Calendars (1858-1965 with pre-1900 willbook images), Ulster Valuation Revision Books (1864-1933), and Belfast street directories",
+        aliases=("nidirect.gov.uk", "apps.proni.gov.uk"),
+    ),
+    OpenArchiveAdapter(
+        id="nationalarchives-ireland-genealogy",
+        name="National Archives of Ireland — Census & Genealogy Portal",
+        regions=("ireland",),
+        keywords=("ireland", "irish", "cork", "galway", "limerick", "kerry", "mayo", "tipperary", "clare", "wexford", "donegal", "tithe applotment"),
+        host="nationalarchives.ie",
+        endpoint="https://nationalarchives.ie/collections/genealogy-website/ & https://catalogue.nli.ie/ & https://repository.dri.ie/",
+        access_method="Open free 1901/1911 Irish census household returns, Tithe Applotment Books & Soldiers' Wills",
+        holdings="Complete 1901 & 1911 Census of Ireland schedules, surviving 1821-1851 fragments, Tithe Applotment Books, Will Registers, and NLI/DRI catalogs",
+        notes="Note: `civilrecords.irishgenealogy.ie` and `registers.nli.ie` serve Cloudflare challenges to CLI HTTP clients; open those in a real browser.",
+        aliases=("www.nationalarchives.ie", "census.nationalarchives.ie", "genealogy.nationalarchives.ie", "catalogue.nli.ie", "repository.dri.ie"),
+    ),
+    # --- France, Switzerland & Luxembourg ---
+    OpenArchiveAdapter(
+        id="francearchives-anom-mdh",
+        name="FranceArchives, ANOM Overseas Civil Registers & Memoire des Hommes",
+        regions=("france",),
+        keywords=("france", "paris", "alsace", "lorraine", "normandy", "brittany", "bordeaux", "lyon", "marseille", "etat civil", "archives departementales", "anom"),
+        host="francearchives.gouv.fr",
+        endpoint="https://francearchives.gouv.fr/ & https://recherche-anom.culture.gouv.fr/ & https://www.memoiredeshommes.defense.gouv.fr/",
+        access_method="Open national finding-aid portal linking departmental civil/parish archives, overseas civil registers, and military casualty/service files",
+        holdings="National index to France departmental Etat Civil/parish scans, ANOM colonial civil registers, and WWI/military service dossiers",
+        notes="BnF `gallica.bnf.fr` blocks automated HTTP clients with 403; open Gallica press/directories in a visible browser or via `archive.org`.",
+        aliases=("recherche-anom.culture.gouv.fr", "www.memoiredeshommes.defense.gouv.fr", "memoiredeshommes.defense.gouv.fr"),
+    ),
+    OpenArchiveAdapter(
+        id="e-rara-switzerland",
+        name="Swiss Digital Collections (e-rara, e-periodica & Swiss Federal Archives)",
+        regions=("switzerland",),
+        keywords=("switzerland", "swiss", "schweiz", "suisse", "zurich", "zuerich", "bern", "basel", "geneva", "ticino", "vaud", "aargau"),
+        host="www.e-rara.ch",
+        endpoint="https://www.e-rara.ch/ & https://www.e-periodica.ch/ & https://www.bar.admin.ch/en/online-access",
+        access_method="Open IIIF rare books/maps, Swiss regional historical/genealogical journals, and Federal Archives catalog",
+        holdings="Digitized Swiss cantonal histories, directories, armorials, maps, journals, and federal emigration/citizenship finding aids",
+        notes="`e-newspaperarchives.ch` blocks automated CLI requests (HTTP 403); inspect Swiss newspapers in a visible browser.",
+        aliases=("e-rara.ch", "www.e-periodica.ch", "e-periodica.ch", "www.bar.admin.ch", "bar.admin.ch"),
+    ),
+    OpenArchiveAdapter(
+        id="eluxemburgensia-luxembourg",
+        name="National Library of Luxembourg — eluxemburgensia",
+        regions=("luxembourg",),
+        keywords=("luxembourg", "luxemburg", "eluxemburgensia"),
+        host="eluxemburgensia.lu",
+        endpoint="https://eluxemburgensia.lu/",
+        access_method="Open digitized Luxembourg historical newspapers, censuses/directories & periodicals",
+        holdings="Full-text searchable Luxembourg newspapers (1840s-1950s) and historical monographs; pair with `data.matricula-online.eu` for parish registers",
+        aliases=("www.eluxemburgensia.lu",),
+    ),
+    # --- Spain & Portugal ---
+    OpenArchiveAdapter(
+        id="boe-gaceta-de-madrid",
+        name="Agencia Estatal BOE — Gaceta de Madrid (1661-1959)",
+        regions=("spain", "puerto_rico", "caribbean"),
+        keywords=("spain", "espana", "madrid", "gaceta de madrid", "boe", "spanish gazette"),
+        host="www.boe.es",
+        endpoint="https://www.boe.es/buscar/gazeta.php",
+        access_method="Open HTTP full-text search & direct Public Domain PDF downloads",
+        holdings="Official Spanish Gazette (1661-1959) covering royal decrees, military/civil appointments, probate/court notices, and overseas territories",
+        aliases=("boe.es",),
+    ),
+    OpenArchiveAdapter(
+        id="pares-prensa-spain",
+        name="PARES Spanish State Archives, Prensa Historica & Galiciana",
+        regions=("spain",),
+        keywords=("spain", "espana", "spanish", "galicia", "asturias", "andalusia", "catalonia", "basque", "canary islands", "sevilla", "barcelona", "pares", "galiciana"),
+        host="pares.cultura.gob.es",
+        endpoint="https://pares.cultura.gob.es/ & https://prensahistorica.mcu.es/ & https://biblioteca.galiciana.gal/ & https://bdh.bne.es/",
+        access_method="Open Spanish State Archives digitized dossiers, Ministry of Culture historical newspapers, and Galician regional press",
+        holdings="Archivo General de Indias passenger/emigration licenses, military/notarial/chancellery records, regional Spanish newspapers, and Hispanic Digital Library",
+        notes="Note: `hemerotecadigital.bne.es` blocks automated CLI requests with HTTP 403; use `prensahistorica.mcu.es` or `boe.es` for CLI sweeps.",
+        aliases=("prensahistorica.mcu.es", "bvpb.mcu.es", "bdh.bne.es", "biblioteca.galiciana.gal"),
+    ),
+    OpenArchiveAdapter(
+        id="digitarq-tombo-portugal",
+        name="Portuguese National Archives (Digitarq) & Tombo.pt Parish Index",
+        regions=("portugal",),
+        keywords=("portugal", "portuguese", "lisbon", "lisboa", "porto", "azores", "acores", "madeira", "coimbra", "braga", "digitarq", "tombo"),
+        host="digitarq.arquivos.pt",
+        endpoint="https://digitarq.arquivos.pt/ & https://tombo.pt/en & https://bndigital.bnportugal.gov.pt/",
+        access_method="Open digitized Portuguese district/national parish registers, passport books & structured municipality index",
+        holdings="Portuguese Catholic baptism, marriage, and burial books (1530s-1911) across mainland districts, Azores, and Madeira, plus passport & notarial series",
+        aliases=("tombo.pt", "www.tombo.pt", "bndigital.bnportugal.gov.pt"),
+    ),
+    # --- Poland, Czechia, Slovakia & Hungary ---
+    OpenArchiveAdapter(
+        id="sbc-polona-fbc-poland",
+        name="Polish Digital Libraries (SBC Katowice GraphQL, Polona & FBC Federation)",
+        regions=("poland", "prussia", "silesia", "pomerania", "galicia"),
+        keywords=("poland", "polish", "polska", "warsaw", "krakow", "poznan", "gdansk", "danzig", "szczecin", "stettin", "wroclaw", "breslau", "silesia", "pomerania", "polona", "fbc"),
+        host="www.sbc.org.pl",
+        endpoint="https://www.sbc.org.pl/graphql & https://polona.pl/ & https://fbc.pionier.net.pl/ & https://pbc.gda.pl/ & https://www.wbc.poznan.pl/",
+        access_method="Open GraphQL/REST catalogs, IIIF manifests & direct PDF/DjVu/JPEG downloads",
+        holdings="Polish & former Prussian/Galician city directories, Prussian Ranglisten (1875-1914), newspapers, maps, and regional publications",
+        notes="Polish State Archives `szukajwarchiwach.gov.pl` uses Imperva human verification; navigate Szukaj vital/parish scans via a real browser.",
+        aliases=("sbc.org.pl", "polona.pl", "www.polona.pl", "fbc.pionier.net.pl", "pbc.gda.pl", "www.wbc.poznan.pl", "wbc.poznan.pl"),
+    ),
+    OpenArchiveAdapter(
+        id="czech-regional-parish-archives",
+        name="Czech Regional Digital Archives (Porta Fontium, Trebon, Prague, Acta Publica & Opava)",
+        regions=("czechia", "bohemia", "moravia", "silesia", "bavaria"),
+        keywords=("czech", "czechia", "bohemia", "moravia", "prague", "praha", "brno", "plzen", "pilsen", "trebon", "opava", "olomouc", "matriky", "portafontium", "actapublica"),
+        host="www.portafontium.eu",
+        endpoint=(
+            "https://www.portafontium.eu/ & https://digi.ceskearchivy.cz/ & https://ebadatelna.soapraha.cz/ "
+            "& https://www.mza.cz/actapublica/ & https://digi.archives.cz/ & https://www.digitalniknihovna.cz/"
+        ),
+        access_method="Open unauthenticated Czech state regional parish-book (Matriky), serf-census & land-register scan viewers",
+        holdings="Complete digitized Catholic, Protestant, and Jewish vital registers, 1651+ serf/population rolls, and land cadastres across Bohemia, Moravia & Czech Silesia",
+        aliases=(
+            "portafontium.eu",
+            "digi.ceskearchivy.cz",
+            "ebadatelna.soapraha.cz",
+            "www.mza.cz",
+            "mza.cz",
+            "digi.archives.cz",
+            "www.digitalniknihovna.cz",
+            "digitalniknihovna.cz",
+        ),
+    ),
+    OpenArchiveAdapter(
+        id="slovakiana-slovakia",
+        name="Slovakiana & Slovak National Digital Library (DIKDA)",
+        regions=("slovakia",),
+        keywords=("slovakia", "slovak", "bratislava", "presov", "kosice", "nitra", "slovakiana", "dikda"),
+        host="www.slovakiana.sk",
+        endpoint="https://www.slovakiana.sk/ & https://dikda.snk.sk/",
+        access_method="Open Slovak cultural heritage documents, maps, photographs & out-of-copyright historical publications",
+        holdings="Digitized Slovak historical documents, maps, regional monographs, and periodicals",
+        aliases=("slovakiana.sk", "dikda.snk.sk"),
+    ),
+    OpenArchiveAdapter(
+        id="hungaricana-mnl-hungary",
+        name="Hungaricana & National Archives of Hungary Databases Online",
+        regions=("hungary", "transylvania", "slovakia", "croatia"),
+        keywords=("hungary", "hungarian", "magyar", "budapest", "hungaricana", "conscriptiones", "urbarium"),
+        host="hungaricana.hu",
+        endpoint="https://hungaricana.hu/en/ & https://adatbazisokonline.mnl.gov.hu/ & https://mek.oszk.hu/",
+        access_method="Open searchable Hungarian archival databases, 1715/1728 tax censuses, city directories, maps & charters",
+        holdings="Kingdom of Hungary tax censuses, urbarial rolls, Budapest/regional address directories, cadastral maps, and historical books",
+        aliases=("www.hungaricana.hu", "adatbazisokonline.mnl.gov.hu", "mek.oszk.hu"),
+    ),
+    # --- Baltics, Balkans & Eastern Europe ---
+    OpenArchiveAdapter(
+        id="saaga-digar-estonia",
+        name="National Archives of Estonia (Saaga) & DIGAR Digital Archive",
+        regions=("estonia", "baltics"),
+        keywords=("estonia", "estonian", "tallinn", "tartu", "livonia", "saaga", "digar", "hingeloendid"),
+        host="www.ra.ee",
+        endpoint="https://www.ra.ee/dgs/explorer.php & https://www.digar.ee/arhiiv/en",
+        access_method="Open digitized church books, family lists (Personaalia), soul revisions & Estonian newspapers",
+        holdings="Estonian Lutheran & Orthodox parish books, 1782-1858 soul revisions (Hingeloendid), conscription lists, and DIGAR historical press",
+        aliases=("ra.ee", "www.digar.ee", "digar.ee"),
+    ),
+    OpenArchiveAdapter(
+        id="raduraksti-latvia",
+        name="Latvian National Archives (Raduraksti) & National Digital Library",
+        regions=("latvia", "baltics"),
+        keywords=("latvia", "latvian", "riga", "courland", "latgale", "livonia", "raduraksti"),
+        host="raduraksti.arhivi.lv",
+        endpoint="https://raduraksti.arhivi.lv/ & https://digitalabiblioteka.lv/",
+        access_method="Open Latvian National Digital Library & Raduraksti catalog (free registration required to open Raduraksti parish/census scan images)",
+        holdings="Latvian Lutheran, Catholic, Orthodox & Rabbinate vital books, 1897 All-Russia Census sheets for Latvia, soul revisions, and Latvian press",
+        notes="Free account login is required on `raduraksti.arhivi.lv` to view full scan frames.",
+        aliases=("digitalabiblioteka.lv", "www.digitalabiblioteka.lv"),
+    ),
+    OpenArchiveAdapter(
+        id="epaveldas-lithuania",
+        name="Lithuanian Cultural Heritage (ePaveldas) & Electronic Archive (EAIS)",
+        regions=("lithuania", "baltics"),
+        keywords=("lithuania", "lithuanian", "vilnius", "kaunas", "klaipeda", "memel", "epaveldas", "metrikai"),
+        host="www.epaveldas.lt",
+        endpoint="https://www.epaveldas.lt/ & https://lvia.archyvai.lrv.lt/en/",
+        access_method="Open digitized Lithuanian Roman Catholic/other church metric books, historical press & archival catalogs",
+        holdings="Digitized 17th-20th century Lithuanian parish baptism/marriage/burial registers (Metrikai), manuscripts, and state archive finding aids",
+        aliases=("epaveldas.lt", "lvia.archyvai.lrv.lt"),
+    ),
+    OpenArchiveAdapter(
+        id="nsk-croatia-dlib-slovenia",
+        name="Croatian National Library Digital Collections & Digital Library of Slovenia",
+        regions=("croatia", "slovenia", "adriatic"),
+        keywords=("croatia", "croatian", "zagreb", "dalmatia", "istria", "rijeka", "split", "dubrovnik", "slovenia", "slovenian", "ljubljana", "carniola", "dlib"),
+        host="digitalna.nsk.hr",
+        endpoint="https://digitalna.nsk.hr/ & https://starehrvatskenovine.nsk.hr/ & https://www.dlib.si/",
+        access_method="Open digitized Croatian & Slovenian historical newspapers, books, maps, and directories",
+        holdings="Historical Croatian and Slovenian periodicals, regional directories, maps, and monographs (pair with `data.matricula-online.eu` for Slovenian parish books)",
+        aliases=("starehrvatskenovine.nsk.hr", "www.dlib.si", "dlib.si"),
+    ),
+    OpenArchiveAdapter(
+        id="genealogica-romania",
+        name="National Archives of Romania Genealogy Portal & Bucharest Digital Library",
+        regions=("romania", "transylvania"),
+        keywords=("romania", "romanian", "bucharest", "bucuresti", "transylvania", "cluj", "iasi", "banat", "bukovina", "genealogica"),
+        host="genealogica.ro",
+        endpoint="https://genealogica.ro/ & https://digitool.bibmet.ro/",
+        access_method="Open digitized Romanian parish & civil-status registers from participating county branches",
+        holdings="Digitized Mitrice/Stare Civila parish and civil vital registers across participating Romanian county archives plus Bucharest Digital Library",
+        aliases=("www.genealogica.ro", "digitool.bibmet.ro"),
+    ),
+    OpenArchiveAdapter(
+        id="searcharchives-ukraine",
+        name="Ukrainian State Archives Inter-Archival Portal & Libraria Periodicals",
+        regions=("ukraine", "galicia"),
+        keywords=("ukraine", "ukrainian", "kyiv", "kiev", "lviv", "lwow", "lemberg", "odessa", "odesa", "kharkiv", "volhynia", "podolia", "metric book"),
+        host="searcharchives.net.ua",
+        endpoint="https://searcharchives.net.ua/ & https://libraria.ua/",
+        access_method="Open centralized search across digitized Ukrainian state archive fondos, metric books, confession lists & revision tales",
+        holdings="Orthodox, Greek-Catholic, Roman-Catholic, and Jewish metric books, revision lists, and Ukrainian historical newspapers",
+        aliases=("www.searcharchives.net.ua", "libraria.ua", "www.libraria.ua"),
+    ),
+    OpenArchiveAdapter(
+        id="gak-greece-archives",
+        name="General State Archives of Greece (Archiomnimon) & SearchCulture.gr",
+        regions=("greece",),
+        keywords=("greece", "greek", "athens", "peloponnese", "crete", "thessaloniki", "corfu", "ionian", "aegean", "archiomnimon", "mitroa arrenon"),
+        host="www.archives.gak.gr",
+        endpoint="http://www.archives.gak.gr/ & https://www.searchculture.gr/",
+        access_method="Open Greek State Archives catalog/scans (electoral rolls, male registers, dowry/notarial books) & SearchCulture aggregator",
+        holdings="Digitized 19th/20th-century Greek electoral lists, male registers (Mitroa Arrenon), notarial protocols, and Greek cultural-heritage collections",
+        aliases=("archives.gak.gr", "arxeiomnimon.gak.gr", "www.searchculture.gr", "searchculture.gr"),
+    ),
+)
+
+
+# ---------------------------------------------------------------------------
+# Browser-Only Authenticated / Metered Portals
+# ---------------------------------------------------------------------------
+
+BROWSER_ONLY_PORTALS: tuple[BrowserOnlyPortalEntry, ...] = (
+    BrowserOnlyPortalEntry(
+        host="familysearch.org",
+        name="FamilySearch",
+        max_concurrency=1,
+        local_first="Check local search coverage, mapped film landmarks, and open national archives first.",
+        guidance="Use 1 signed-in browser tab (2 concurrent tabs invalidate OAuth); NEVER script private endpoints or replay cookies.",
+        aliases=("www.familysearch.org", "ident.familysearch.org"),
+    ),
+    BrowserOnlyPortalEntry(
+        host="ancestry.com",
+        name="Ancestry",
+        max_concurrency=1,
+        local_first="Check local evidence files and open primary archive APIs (`genealogy open-archives lookup`) first.",
+        guidance="Use 1 signed-in browser session; NEVER reverse-engineer private XHR/GraphQL APIs or replay cookies.",
+        aliases=("www.ancestry.com", "search.ancestry.com", "www.ancestrylibrary.com", "ancestry.co.uk", "www.ancestry.co.uk"),
+    ),
+    BrowserOnlyPortalEntry(
+        host="newspapers.com",
+        name="Newspapers.com",
+        max_concurrency=1,
+        local_first="Try open newspaper APIs first (`www.loc.gov`, `archive.org`, `anno.onb.ac.at`, `delpher.nl`, `tidningar.kb.se`, `papuraunewydd.llgc.org.uk`).",
+        guidance="Turnstile-protected commercial portal: use 1 signed-in browser session; NEVER replay cookies or bypass challenges.",
+        aliases=("www.newspapers.com", "go.newspapers.com"),
+    ),
+    BrowserOnlyPortalEntry(
+        host="you.23andme.com",
+        name="23andMe",
+        max_concurrency=1,
+        local_first="Query local exported DNA match CSVs first.",
+        guidance="Strict MFA & anti-scraping: NEVER script private APIs or replay cookies; use real signed-in browser only.",
+        aliases=("23andme.com", "www.23andme.com", "auth.23andme.com"),
+    ),
+    BrowserOnlyPortalEntry(
+        host="www.archion.de",
+        name="Archion",
+        max_concurrency=1,
+        local_first="Check open German state archives (`www2.landesarchiv-bw.de`, `www.lagis-hessen.de`, `data.matricula-online.eu`, `api.digitale-sammlungen.de`) first.",
+        guidance="Paid Protestant church-book viewer: use 1 signed-in browser session honoring `genealogy portals` caps; NEVER script tile endpoints.",
+        aliases=("archion.de",),
+    ),
+    BrowserOnlyPortalEntry(
+        host="www.fold3.com",
+        name="Fold3",
+        max_concurrency=1,
+        local_first="Check NARA Catalog API (`catalog.archives.gov`), `archive.org`, and `www.loc.gov` first.",
+        guidance="Commercial military portal: use 1 signed-in browser session; NEVER scrape private tile endpoints.",
+        aliases=("fold3.com", "img.fold3.com"),
+    ),
+    BrowserOnlyPortalEntry(
+        host="www.gedmatch.com",
+        name="GEDmatch",
+        max_concurrency=1,
+        local_first="Check local DNA exports first and acquire a metered session via `genealogy portals start-session gedmatch.com`.",
+        guidance="Strict rate-limit enforcement: <=1 browser tab, human-paced delays, zero One-to-One loops, zero curl/cookie-replay.",
+        aliases=("gedmatch.com", "app.gedmatch.com", "beta.gedmatch.com", "genesis.gedmatch.com"),
+    ),
+    BrowserOnlyPortalEntry(
+        host="www.gro.gov.uk",
+        name="General Register Office (UK — England & Cymru)",
+        max_concurrency=1,
+        local_first="Check free `discovery.nationalarchives.gov.uk` and open parish/probate collections first.",
+        guidance="Free account login required for mother's-maiden-name/age BMD index search; certificate PDFs/images require paid order.",
+        aliases=("gro.gov.uk",),
+    ),
+    BrowserOnlyPortalEntry(
+        host="www.scotlandspeople.gov.uk",
+        name="ScotlandsPeople",
+        max_concurrency=1,
+        local_first="Check free open Scottish directories and maps on `digital.nls.uk` and `maps.nls.uk` first.",
+        guidance="Account sign-in required for statutory BMD/OPR/census index search; viewing most original register images requires paid credits.",
+        aliases=("scotlandspeople.gov.uk",),
+    ),
+)
+
+
+# ---------------------------------------------------------------------------
+# Known Bot / PoW / Cloudflare / Imperva-Gated Hosts (CLI Workers MUST Skip)
+# ---------------------------------------------------------------------------
+
+GATED_HOSTS: tuple[GatedHostEntry, ...] = (
+    GatedHostEntry(
+        host="www.digitale-sammlungen.de",
+        gate_type="anubis_pow",
+        regions=("germany", "bavaria", "prussia"),
+        reason="BSB/MDZ web UI serves Anubis Proof-of-Work challenge.",
+        open_alternative="Query open `api.digitale-sammlungen.de/iiif` & `/ocr` endpoints directly.",
+    ),
+    GatedHostEntry(
+        host="digipress.digitale-sammlungen.de",
+        gate_type="anubis_pow",
+        regions=("germany", "bavaria", "prussia"),
+        reason="BSB DigiPress web UI serves Anubis Proof-of-Work challenge.",
+        open_alternative="Use `api.digitale-sammlungen.de` or `www.sbc.org.pl/graphql`.",
+    ),
+    GatedHostEntry(
+        host="digital.slub-dresden.de",
+        gate_type="anubis_pow",
+        regions=("germany", "saxony_anhalt", "prussia"),
+        reason="SLUB Dresden digital collections serve Anubis PoW gate to non-browser clients.",
+        open_alternative="Pivot to `api.digitale-sammlungen.de`, `sru.k10plus.de`, `www.sbc.org.pl/graphql`, or `archive.org`.",
+        keywords=("slub", "dresden", "saxony"),
+    ),
+    GatedHostEntry(
+        host="deutsche-digitale-bibliothek.de",
+        gate_type="anubis_pow",
+        regions=("germany",),
+        reason="Deutsche Digitale Bibliothek (DDB) web UI serves Anubis PoW gate.",
+        open_alternative="Query underlying open state archive APIs directly (`www2.landesarchiv-bw.de`, `www.lagis-hessen.de`, `sru.k10plus.de`, `www.europeana.eu`).",
+    ),
+    GatedHostEntry(
+        host="dfg-viewer.de",
+        gate_type="anubis_pow",
+        regions=("germany",),
+        reason="DFG-Viewer serves Anubis PoW gate.",
+        open_alternative="Fetch the underlying archive's open IIIF/METS/JPEG endpoint directly.",
+    ),
+    GatedHostEntry(
+        host="www.archivportal-d.de",
+        gate_type="anubis_pow",
+        regions=("germany",),
+        reason="Archivportal-D serves Anubis PoW gate.",
+        open_alternative="Use `www.archivesportaleurope.net` or state archive catalogs (`www2.landesarchiv-bw.de`, `www.arcinsys.niedersachsen.de`, `www.archive.nrw.de`).",
+        keywords=("archivportal", "archivportal-d"),
+    ),
+    GatedHostEntry(
+        host="wiki.genealogy.net",
+        gate_type="anubis_pow",
+        regions=("germany", "prussia"),
+        reason="CompGen GenWiki serves Anubis PoW challenge.",
+        open_alternative="Use open `des.genealogy.net`, `www.digibib.genealogy.net/viewer/api/v1/`, or state archive APIs.",
+    ),
+    GatedHostEntry(
+        host="gov.genealogy.net",
+        gate_type="anubis_pow",
+        regions=("germany", "prussia"),
+        reason="CompGen GOV gazetteer serves Anubis PoW challenge.",
+        open_alternative="Use `www.lagis-hessen.de` Ortslexikon API, `sru.k10plus.de`, or `www2.landesarchiv-bw.de`.",
+    ),
+    GatedHostEntry(
+        host="adressbuecher.genealogy.net",
+        gate_type="anubis_pow",
+        regions=("germany", "prussia"),
+        reason="CompGen Adressbuecher HTML portal serves Anubis PoW challenge.",
+        open_alternative="Query open `www.digibib.genealogy.net/viewer/api/v1/`, `des.genealogy.net`, or `archive.org`.",
+        keywords=("adressbuch", "adressbuecher"),
+    ),
+    GatedHostEntry(
+        host="gedbas.genealogy.net",
+        gate_type="anubis_pow",
+        regions=("germany",),
+        reason="CompGen GEDBAS database serves Anubis PoW challenge.",
+        open_alternative="Skip user-compiled trees; verify directly in primary parish/civil archives.",
+        keywords=("gedbas",),
+    ),
+    GatedHostEntry(
+        host="www.online-ofb.de",
+        gate_type="anubis_pow",
+        regions=("germany",),
+        reason="CompGen Online-OFB serves Anubis PoW challenge.",
+        open_alternative="Skip without bypassing; inspect primary registers via Matricula, state archives, or signed-in Archion.",
+        keywords=("online-ofb", "ortssippenbuch", "ortsfamilienbuch"),
+    ),
+    GatedHostEntry(
+        host="ofb.genealogy.net",
+        gate_type="anubis_pow",
+        regions=("germany",),
+        reason="CompGen OFB portal serves Anubis PoW challenge.",
+        open_alternative="Skip without bypassing; inspect primary registers via Matricula, state archives, or signed-in Archion.",
+    ),
+    GatedHostEntry(
+        host="www.bavarikon.de",
+        gate_type="anubis_pow",
+        regions=("germany", "bavaria"),
+        reason="Bavarikon serves Anubis PoW challenge to non-browser clients.",
+        open_alternative="Query `api.digitale-sammlungen.de` directly.",
+        keywords=("bavarikon",),
+    ),
+    GatedHostEntry(
+        host="www.dilibri.de",
+        gate_type="anubis_pow",
+        regions=("germany", "rhineland"),
+        reason="dilibri Rheinland-Pfalz serves Anubis PoW challenge.",
+        open_alternative="Use `sru.k10plus.de`, `www2.landesarchiv-bw.de`, or `archive.org`.",
+        keywords=("dilibri", "koblenz"),
+    ),
+    GatedHostEntry(
+        host="zs.thulb.uni-jena.de",
+        gate_type="mod_repudiator_pow",
+        regions=("germany",),
+        reason="ThULB Jena digital collections serve mod_repudiator PoW challenge.",
+        open_alternative="Use `sru.k10plus.de`, `api.digitale-sammlungen.de`, or `archive.org`.",
+        keywords=("thulb", "jena", "thuringia"),
+    ),
+    GatedHostEntry(
+        host="zeitpunkt.nrw",
+        gate_type="bot_detection",
+        regions=("germany", "westphalia", "rhineland"),
+        reason="Zeitpunkt NRW newspaper portal presents browser verification to non-browser clients.",
+        open_alternative="Open in a visible browser or locate title holdings via `sru.k10plus.de` / `www.europeana.eu`.",
+        keywords=("zeitpunkt", "nrw"),
+    ),
+    GatedHostEntry(
+        host="registers.nli.ie",
+        gate_type="cloudflare_challenge",
+        regions=("ireland",),
+        reason="National Library of Ireland parish registers return HTTP 403 Cloudflare challenge to non-browser HTTP clients.",
+        open_alternative="Open in a real visible browser or use signed-in Ancestry/FamilySearch Irish Catholic Parish Register mirrors.",
+        keywords=("ireland", "irish", "nli"),
+    ),
+    GatedHostEntry(
+        host="civilrecords.irishgenealogy.ie",
+        gate_type="cloudflare_challenge",
+        regions=("ireland",),
+        reason="IrishGenealogy.ie civil records return HTTP 403 Cloudflare challenge to non-browser HTTP clients.",
+        open_alternative="Open `irishgenealogy.ie` in a real visible browser or check signed-in FamilySearch/Ancestry civil indexes.",
+        keywords=("ireland", "irish", "irishgenealogy"),
+    ),
+    GatedHostEntry(
+        host="gallica.bnf.fr",
+        gate_type="bot_detection",
+        regions=("france",),
+        reason="BnF Gallica returns HTTP 403 automated client block to non-browser HTTP sweeps.",
+        open_alternative="Open Gallica in a visible browser, or check `francearchives.gouv.fr`, `www.europeana.eu`, and `archive.org`.",
+        keywords=("gallica", "bnf", "france"),
+    ),
+    GatedHostEntry(
+        host="hemerotecadigital.bne.es",
+        gate_type="bot_detection",
+        regions=("spain", "puerto_rico"),
+        reason="BNE Hemeroteca Digital returns HTTP 403 automated client block.",
+        open_alternative="Use open `www.boe.es` (Gaceta de Madrid), `prensahistorica.mcu.es`, or `archive.org`.",
+        keywords=("hemeroteca", "hemerotecadigital", "bne"),
+    ),
+    GatedHostEntry(
+        host="e-newspaperarchives.ch",
+        gate_type="bot_detection",
+        regions=("switzerland",),
+        reason="Swiss `e-newspaperarchives.ch` returns HTTP 403 bot block to non-browser HTTP clients.",
+        open_alternative="Open in a visible browser or check `www.e-periodica.ch` and `www.e-rara.ch`.",
+        keywords=("switzerland", "swiss", "e-newspaperarchives"),
+    ),
+    GatedHostEntry(
+        host="szukajwarchiwach.gov.pl",
+        gate_type="human_verification",
+        regions=("poland", "prussia", "pomerania", "silesia", "galicia"),
+        reason="Polish State Archives (Szukaj w Archiwach) serves Imperva/Incapsula JS & checkbox verification to CLI requests.",
+        open_alternative="Never bypass Imperva; navigate in a real browser honoring `genealogy portals` pacing, or check `www.sbc.org.pl` / `fbc.pionier.net.pl` for directories.",
+        keywords=("poland", "polish", "pomerania", "silesia", "szukaj"),
+    ),
+    GatedHostEntry(
+        host="www.cadutigrandeguerra.it",
+        gate_type="bot_detection",
+        regions=("italy",),
+        reason="Italian WWI Albo d'Oro returns HTTP 999 automated client block.",
+        open_alternative="Inspect in a visible browser or verify death/military acts in `antenati.cultura.gov.it` / Liste di Leva.",
+        keywords=("caduti", "grande guerra", "albo d'oro"),
+    ),
+    GatedHostEntry(
+        host="catalog.hathitrust.org",
+        gate_type="bot_detection",
+        regions=("us_general", "europe"),
+        reason="HathiTrust HTML `/Record/` pages return HTTP 403 automated scrape block.",
+        open_alternative="Query ONLY `https://catalog.hathitrust.org/api/volumes/brief/...` JSON API or `archive.org`.",
+        keywords=("hathitrust",),
+    ),
+    GatedHostEntry(
+        host="babel.hathitrust.org",
+        gate_type="bot_detection",
+        regions=("us_general", "europe"),
+        reason="HathiTrust Babel web/search endpoints return HTTP 403 Forbidden to automated clients.",
+        open_alternative="Use HathiTrust `/api/volumes/` Bibliographic JSON API or `archive.org` inside-book FTS.",
+        keywords=("hathitrust", "babel"),
+    ),
+    GatedHostEntry(
+        host="cdnc.ucr.edu",
+        gate_type="cloudflare_challenge",
+        regions=("us_general",),
+        reason="California Digital Newspaper Collection serves Cloudflare Turnstile challenge.",
+        open_alternative="Never bypass Turnstile; use `www.loc.gov` Chronicling America JSON API, `archive.org`, or signed-in browser.",
+        keywords=("cdnc", "california newspaper"),
+    ),
+    GatedHostEntry(
+        host="nyshistoricnewspapers.org",
+        gate_type="bot_detection",
+        regions=("us_general",),
+        reason="NYS Historic Newspapers returns HTTP 403 Forbidden to non-browser HTTP clients.",
+        open_alternative="Use `www.loc.gov` Chronicling America JSON API, `archive.org`, or a visible browser.",
+        keywords=("nyshistoricnewspapers",),
+    ),
+    GatedHostEntry(
+        host="texashistory.unt.edu",
+        gate_type="human_verification",
+        regions=("us_general",),
+        reason="Portal to Texas History serves human-verification challenge on item views.",
+        open_alternative="Inspect in a visible browser or check `www.loc.gov` Chronicling America and `archive.org`.",
+    ),
+    GatedHostEntry(
+        host="www.legacy.com",
+        gate_type="cloudflare_challenge",
+        regions=("us_general",),
+        reason="Legacy.com returns Cloudflare HTTP 403 challenge to non-browser clients.",
+        open_alternative="Use open newspaper APIs or signed-in browser obituary indexes.",
+        keywords=("legacy", "obituary"),
+    ),
+    GatedHostEntry(
+        host="www.geni.com",
+        gate_type="human_verification",
+        regions=("us_general", "europe"),
+        reason="Geni serves human-verification challenges and hosts user-compiled secondary trees.",
+        open_alternative="Skip without bypassing; verify claims in primary archival registers.",
+    ),
+    GatedHostEntry(
+        host="cemla.com",
+        gate_type="human_verification",
+        regions=("south_america",),
+        reason="CEMLA Argentine arrival database requires interactive CAPTCHA verification.",
+        open_alternative="Never automate around CAPTCHA; check open civil/census collections or inspect manually in browser.",
+        keywords=("argentina", "buenos aires", "cemla"),
+    ),
+)
+
+_GATED_HOST_ALIASES: dict[str, str] = {
+    "digitale-sammlungen.de": "www.digitale-sammlungen.de",
+    "slub-dresden.de": "digital.slub-dresden.de",
+    "www.slub-dresden.de": "digital.slub-dresden.de",
+    "www.deutsche-digitale-bibliothek.de": "deutsche-digitale-bibliothek.de",
+    "www.dfg-viewer.de": "dfg-viewer.de",
+    "archivportal-d.de": "www.archivportal-d.de",
+    "online-ofb.de": "www.online-ofb.de",
+    "www.ofb.genealogy.net": "ofb.genealogy.net",
+    "irishgenealogy.ie": "civilrecords.irishgenealogy.ie",
+    "www.irishgenealogy.ie": "civilrecords.irishgenealogy.ie",
+    "www.e-newspaperarchives.ch": "e-newspaperarchives.ch",
+    "www.szukajwarchiwach.gov.pl": "szukajwarchiwach.gov.pl",
+    "www.nyshistoricnewspapers.org": "nyshistoricnewspapers.org",
+    "legacy.com": "www.legacy.com",
+    "geni.com": "www.geni.com",
+    "www.cemla.com": "cemla.com",
+}
+
+
+def _load_custom_registry(
+    archive_root: Path | None = None,
+) -> tuple[tuple[OpenArchiveAdapter, ...], tuple[BrowserOnlyPortalEntry, ...], tuple[GatedHostEntry, ...]]:
+    """Merge built-in registry with optional `open_archives` extensions from `<archive>/archive.config.json`."""
+    try:
+        root = Path(archive_root).expanduser().resolve() if archive_root else resolve_archive_root()
+    except Exception:
+        root = None
+
+    cfg_Section: dict[str, Any] = {}
+    if root is not None:
+        cfg_file = root / ARCHIVE_CONFIG_FILENAME
+        if cfg_file.is_file():
+            try:
+                raw = json.loads(cfg_file.read_text(encoding="utf-8"))
+                if isinstance(raw, dict) and isinstance(raw.get("open_archives"), dict):
+                    cfg_Section = raw["open_archives"]
+            except (OSError, json.JSONDecodeError):
+                cfg_Section = {}
+
+    extra_open: list[OpenArchiveAdapter] = []
+    for item in cfg_Section.get("adapters") or []:
+        if isinstance(item, dict) and item.get("id") and item.get("host"):
+            extra_open.append(
+                OpenArchiveAdapter(
+                    id=str(item["id"]),
+                    name=str(item.get("name") or item["id"]),
+                    regions=tuple(str(r) for r in (item.get("regions") or ())),
+                    keywords=tuple(str(k) for k in (item.get("keywords") or ())),
+                    host=str(item["host"]),
+                    endpoint=str(item.get("endpoint") or item["host"]),
+                    access_method=str(item.get("access_method") or "Custom archive adapter"),
+                    holdings=str(item.get("holdings") or ""),
+                    notes=str(item.get("notes") or ""),
+                    aliases=tuple(str(a) for a in (item.get("aliases") or ())),
+                )
+            )
+
+    extra_browser: list[BrowserOnlyPortalEntry] = []
+    for item in cfg_Section.get("browser_only_portals") or []:
+        if isinstance(item, dict) and item.get("host"):
+            extra_browser.append(
+                BrowserOnlyPortalEntry(
+                    host=str(item["host"]),
+                    name=str(item.get("name") or item["host"]),
+                    max_concurrency=int(item.get("max_concurrency") or 1),
+                    local_first=str(item.get("local_first") or ""),
+                    guidance=str(item.get("guidance") or "Use signed-in browser only."),
+                    aliases=tuple(str(a) for a in (item.get("aliases") or ())),
+                )
+            )
+
+    extra_gated: list[GatedHostEntry] = []
+    for item in cfg_Section.get("gated_hosts") or []:
+        if isinstance(item, dict) and item.get("host"):
+            extra_gated.append(
+                GatedHostEntry(
+                    host=str(item["host"]),
+                    gate_type=str(item.get("gate_type") or "bot_detection"),
+                    regions=tuple(str(r) for r in (item.get("regions") or ())),
+                    reason=str(item.get("reason") or "Configured gated host"),
+                    open_alternative=str(item.get("open_alternative") or "Skip without bypassing."),
+                    keywords=tuple(str(k) for k in (item.get("keywords") or ())),
+                )
+            )
+
+    return (
+        (*extra_open, *OPEN_ARCHIVES),
+        (*extra_browser, *BROWSER_ONLY_PORTALS),
+        (*extra_gated, *GATED_HOSTS),
+    )
+
+
+def _extract_host_and_path(url_or_host: str) -> tuple[str, str]:
+    raw = (url_or_host or "").strip()
+    if not raw:
+        return "", ""
+    if "://" in raw:
+        parsed = urlparse(raw)
+        return (parsed.hostname or "").lower(), (parsed.path or "").lower()
+    if "/" in raw:
+        host_part, path_part = raw.split("/", 1)
+        return host_part.split(":", 1)[0].lower(), "/" + path_part.lower()
+    return raw.split(":", 1)[0].lower(), ""
+
+
+def check_host(url_or_host: str, *, archive_root: Path | None = None) -> dict[str, Any]:
+    """Report the access tier ('open', 'gated', 'browser_only', 'unknown') and route scope without network calls."""
+    result = _check_access_tier(url_or_host, archive_root=archive_root)
+    target = (url_or_host or "").strip()
+    if not target:
+        return result
+    url = urlparse(target if "://" in target else "//" + target)
+    path = url.path.lower().rstrip("/")
+    host = result["host"]
+    scope = None
+    if host == "archive.org" or host.endswith(".archive.org"):
+        if path in {"/advancedsearch.php", "/search"} or path.startswith("/metadata/"):
+            scope = "catalog"
+        elif path.startswith("/services/search/beta/page_production"):
+            scope = "ocr"
+        elif re.fullmatch(r"/details/[^/]+", path):
+            scope = "catalog"
+    elif host in {"loc.gov", "www.loc.gov"}:
+        if path.startswith("/item/") or (
+            path.startswith("/resource/") and "list" in parse_qs(url.query).get("st", [])
+        ):
+            scope = "catalog"
+    elif host in {"dloc.com", "www.dloc.com"}:
+        if path.startswith("/title-sets/") and path.endswith("/browse"):
+            scope = "catalog"
+        elif path.endswith("/search") and "pagetext" in parse_qs(url.query):
+            scope = "ocr"
+    if result.get("adapter_id") == "hathitrust-bib-api":
+        scope = "catalog"
+    if scope:
+        result.update(
+            target=target,
+            route_scope=scope,
+            scan_access="unverified",
+            coverage_guidance=(
+                "Log this exact locator and its catalog or OCR scope. Count only original pages "
+                "actually opened and legible. Stop this route if the scan is private, blocked, or fails to load."
+            ),
+        )
+    return result
+
+
+def _check_access_tier(url_or_host: str, *, archive_root: Path | None = None) -> dict[str, Any]:
+    host, path = _extract_host_and_path(url_or_host)
+    if not host:
+        return {"host": "", "status": "unknown", "entry": None}
+
+    open_list, browser_list, gated_list = _load_custom_registry(archive_root)
+
+    # Path-aware open API exception: HathiTrust Bibliographic API (/api/volumes/) is OPEN
+    # even though HTML catalog.hathitrust.org/Record/ and babel.hathitrust.org are HTTP-403 gated.
+    if host == "catalog.hathitrust.org" and path.startswith("/api/volumes/"):
+        for a in open_list:
+            if a.id == "hathitrust-bib-api":
+                return {
+                    "host": host,
+                    "status": "open",
+                    "adapter_id": a.id,
+                    "endpoint": a.endpoint,
+                    "holdings": a.holdings,
+                    "entry": asdict(a),
+                }
+
+    for p in browser_list:
+        phost = p.host.lower()
+        paliases = tuple(al.lower() for al in p.aliases)
+        if (
+            host == phost
+            or host in paliases
+            or host.endswith("." + phost)
+            or any(host.endswith("." + al) for al in paliases)
+        ):
+            return {
+                "host": host,
+                "status": "browser_only",
+                "portal": p.name,
+                "max_concurrency": p.max_concurrency,
+                "local_first": p.local_first,
+                "guidance": p.guidance,
+                "entry": asdict(p),
+            }
+
+    canon_gated = _GATED_HOST_ALIASES.get(host, host)
+    for g in gated_list:
+        ghost = g.host.lower()
+        if canon_gated == ghost or host.endswith("." + ghost):
+            if host == "api.digitale-sammlungen.de":
+                break
+            return {
+                "host": host,
+                "status": "gated",
+                "gate_type": g.gate_type,
+                "reason": g.reason,
+                "open_alternative": g.open_alternative,
+                "entry": asdict(g),
+            }
+
+    for a in open_list:
+        if a.id == "hathitrust-bib-api":
+            continue
+        ahost = a.host.lower()
+        aaliases = tuple(al.lower() for al in a.aliases)
+        if (
+            host == ahost
+            or host in aaliases
+            or (not ahost.startswith("local:") and host.endswith("." + ahost))
+            or any(host.endswith("." + al) for al in aaliases)
+        ):
+            return {
+                "host": host,
+                "status": "open",
+                "adapter_id": a.id,
+                "endpoint": a.endpoint,
+                "holdings": a.holdings,
+                "entry": asdict(a),
+            }
+
+    return {"host": host, "status": "unknown", "entry": None}
+
+
+def _term_matches(term: str, low_text: str) -> bool:
+    """Match a keyword/region on ASCII alphanumeric word boundaries."""
+    if not term:
+        return False
+    return re.search(rf"(?<![a-z0-9]){re.escape(term.lower())}(?![a-z0-9])", low_text) is not None
+
+
+def lookup_archives(query: str, *, archive_root: Path | None = None) -> dict[str, Any]:
+    """Match locality, country, region, or record-type text against open archive adapters & gated hosts."""
+    low = (query or "").lower()
+    open_list, _, gated_list = _load_custom_registry(archive_root)
+
+    scored_adapters: list[tuple[int, int, OpenArchiveAdapter]] = []
+    matched_regions: list[str] = []
+
+    for idx, adapter in enumerate(open_list):
+        region_hits = sum(
+            1
+            for r in adapter.regions
+            if _term_matches(r.replace("_", " "), low) or _term_matches(r, low)
+        )
+        kw_hits = sum(1 for kw in adapter.keywords if _term_matches(kw, low))
+        host_hit = 2 if (adapter.host.lower() in low or any(al.lower() in low for al in adapter.aliases)) else 0
+        total_hits = region_hits + kw_hits + host_hit
+        if total_hits > 0:
+            scored_adapters.append((-total_hits, idx, adapter))
+            for reg in adapter.regions:
+                if reg != "europe" and reg not in matched_regions:
+                    matched_regions.append(reg)
+            if not matched_regions:
+                for reg in adapter.regions:
+                    if reg not in matched_regions:
+                        matched_regions.append(reg)
+
+    scored_adapters.sort(key=lambda item: (item[0], item[1]))
+    matched_adapters = [adapter for _, _, adapter in scored_adapters]
+
+    region_set = set(matched_regions)
+    matched_gated: list[GatedHostEntry] = []
+    for g in gated_list:
+        region_direct = any(
+            _term_matches(r.replace("_", " "), low) or _term_matches(r, low)
+            for r in g.regions
+        )
+        kw_direct = any(_term_matches(kw, low) for kw in g.keywords)
+        if g.host.lower() in low or any(r in region_set for r in g.regions if r != "europe") or region_direct or kw_direct:
+            matched_gated.append(g)
+            for reg in g.regions:
+                if reg not in matched_regions and (region_direct or kw_direct):
+                    matched_regions.append(reg)
+
+    return {
+        "query": query,
+        "matched_regions": matched_regions,
+        "open_archives": [asdict(a) for a in matched_adapters],
+        "gated_hosts": [asdict(g) for g in matched_gated],
+    }
+
+
+_IMAGE_MAGIC_PREFIXES: tuple[bytes, ...] = (
+    b"\xff\xd8\xff",                    # JPEG
+    b"\x89PNG\r\n\x1a\n",               # PNG
+    b"GIF87a",                          # GIF87a
+    b"GIF89a",                          # GIF89a
+    b"II*\x00",                         # TIFF LE
+    b"MM\x00*",                         # TIFF BE
+    b"\x00\x00\x00\x0cjP  \r\n\x87\n",  # JPEG 2000 (JP2)
+    b"\xff\x4f\xff\x51",                # JPEG 2000 codestream
+    b"%PDF-",                           # PDF
+)
+
+_HTTP200_CHALLENGE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("anubis", re.compile(r"anubis|making\s+sure\s+you['\u2019]?re\s+not\s+a\s+bot|proof[- ]of[- ]work", re.I)),
+    ("cloudflare", re.compile(r"cloudflare|cf-challenge|turnstile|performing\s+security\s+verification|just\s+a\s+moment", re.I)),
+    ("imperva_hcaptcha", re.compile(r"imperva|incapsula|hcaptcha|recaptcha|verify\s+you\s+are\s+human", re.I)),
+)
+
+
+def detect_http200_challenge(
+    *,
+    content_type: str = "",
+    payload: bytes = b"",
+    expected_kind: str = "image",
+) -> dict[str, Any]:
+    """Detect HTTP 200 HTML bot-challenge payloads disguised as IIIF images or JSON responses.
+
+    Never attempts to solve or bypass any challenge; returns a structured stop signal so
+    callers abort immediately without queueing further requests or saving HTML under `.jpg`.
+    """
+    head = bytes(payload[:4096]) if payload else b""
+    ct = (content_type or "").lower()
+
+    if expected_kind == "image":
+        if any(head.startswith(magic) for magic in _IMAGE_MAGIC_PREFIXES):
+            return {"is_challenge": False, "challenge_type": None, "reason": "valid binary image header"}
+        if head[:4] == b"RIFF" and head[8:12] == b"WEBP":
+            return {"is_challenge": False, "challenge_type": None, "reason": "valid webp image header"}
+
+    text_head = head.decode("utf-8", errors="ignore")
+    looks_html = ("text/html" in ct) or bool(re.search(r"<!doctype\s+html|<html\b|<head\b", text_head, re.I))
+    if looks_html:
+        for kind, pat in _HTTP200_CHALLENGE_PATTERNS:
+            if pat.search(text_head):
+                return {
+                    "is_challenge": True,
+                    "challenge_type": kind,
+                    "reason": f"HTTP 200 HTML {kind} bot challenge returned instead of {expected_kind}; stop immediately",
+                }
+        if expected_kind in {"image", "json"}:
+            return {
+                "is_challenge": True,
+                "challenge_type": "html_error_page",
+                "reason": f"HTTP 200 HTML page returned instead of {expected_kind} (content_type={content_type or 'unknown'})",
+            }
+    return {"is_challenge": False, "challenge_type": None, "reason": "ok"}
+
+
+class _StdlibHtmlExtractor(HTMLParser):
+    """Zero-dependency stdlib HTML link & visible-text extractor."""
+
+    def __init__(self, base_url: str = "") -> None:
+        super().__init__(convert_charrefs=True)
+        self.base_url = base_url
+        self.links: list[dict[str, str]] = []
+        self.title_parts: list[str] = []
+        self.text_parts: list[str] = []
+        self._skip_depth = 0
+        self._in_title = False
+        self._current_link: dict[str, str] | None = None
+        self._link_text: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        t = tag.lower()
+        if t in {"script", "style", "noscript"}:
+            self._skip_depth += 1
+            return
+        if t == "title":
+            self._in_title = True
+        elif t == "a":
+            attr_map = {k.lower(): (v or "") for k, v in attrs if k}
+            href = attr_map.get("href", "").strip()
+            if href:
+                resolved = urljoin(self.base_url, href) if self.base_url else href
+                self._current_link = {
+                    "href": href,
+                    "url": resolved,
+                    "title": " ".join(attr_map.get("title", "").split()),
+                    "text": "",
+                }
+                self._link_text = []
+
+    def handle_endtag(self, tag: str) -> None:
+        t = tag.lower()
+        if t in {"script", "style", "noscript"}:
+            self._skip_depth = max(0, self._skip_depth - 1)
+            return
+        if t == "title":
+            self._in_title = False
+        elif t == "a" and self._current_link is not None:
+            self._current_link["text"] = " ".join("".join(self._link_text).split())
+            self.links.append(self._current_link)
+            self._current_link = None
+            self._link_text = []
+
+    def handle_data(self, data: str) -> None:
+        if self._skip_depth > 0:
+            return
+        if self._in_title:
+            self.title_parts.append(data)
+        if self._current_link is not None:
+            self._link_text.append(data)
+        self.text_parts.append(data)
+
+
+def parse_html_document(html_text: str, *, base_url: str = "") -> dict[str, Any]:
+    """Parse HTML title, links, and visible text using Python stdlib `html.parser`."""
+    parser = _StdlibHtmlExtractor(base_url=base_url)
+    parser.feed(html_text or "")
+    parser.close()
+    if parser._current_link is not None:
+        parser._current_link["text"] = " ".join("".join(parser._link_text).split())
+        parser.links.append(parser._current_link)
+        parser._current_link = None
+    return {
+        "parser": "html.parser",
+        "title": " ".join("".join(parser.title_parts).split()),
+        "links": parser.links,
+        "text": " ".join("".join(parser.text_parts).split()),
+    }
+
+
+def extract_html_links(
+    html_text: str,
+    *,
+    base_url: str = "",
+    filter_pattern: str | None = None,
+) -> list[dict[str, str]]:
+    """Extract deduplicated links from HTML using stdlib `html.parser`."""
+    doc = parse_html_document(html_text, base_url=base_url)
+    rx = re.compile(filter_pattern, re.I) if filter_pattern else None
+    seen: set[tuple[str, str]] = set()
+    out: list[dict[str, str]] = []
+    for item in doc["links"]:
+        if rx and not any(rx.search(field) for field in (item["url"], item["href"], item["text"], item["title"])):
+            continue
+        key = (item["url"], item["text"])
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(item)
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Polite Rate-Limited Open-Archive Live Query Helpers (<= 1 req/s file-locked)
+# ---------------------------------------------------------------------------
+
+_POLITE_UA = "GenealogyHarnessOpenAdapter/1.0 (polite genealogical research; <=1 req/s)"
+
+
+def _ratelimit_state_path() -> Path:
+    try:
+        root = resolve_archive_root()
+        cache_dir = root / ".cache"
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        return cache_dir / "open_archives_ratelimit.json"
+    except Exception:
+        return Path(tempfile.gettempdir()) / "genealogy_harness_open_archives_ratelimit.json"
+
+
+def _polite_fetch_text(url: str, *, min_interval_sec: float = 1.05, timeout: int = 25) -> str:
+    """Fetch an open HTTP endpoint at <= 1 req/s across concurrent processes. Never retries 403/429 challenges."""
+    import time
+    import urllib.error
+    import urllib.request
+    from genealogy_harness.filelock import exclusive_lock
+
+    state_file = _ratelimit_state_path()
+    lock_file = state_file.with_suffix(".lock")
+    with exclusive_lock(lock_file):
+        last_ts = 0.0
+        if state_file.is_file():
+            try:
+                last_ts = float(json.loads(state_file.read_text(encoding="utf-8")).get("last_ts", 0.0))
+            except (OSError, ValueError):
+                last_ts = 0.0
+        wait = min_interval_sec - (time.time() - last_ts)
+        if wait > 0:
+            time.sleep(min(wait, 5.0))
+        req = urllib.request.Request(
+            url,
+            headers={"User-Agent": _POLITE_UA, "Accept": "application/json, text/html;q=0.9,*/*;q=0.8"},
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                raw = resp.read()
+                content_type = resp.headers.get("Content-Type", "")
+                chal = detect_http200_challenge(content_type=content_type, payload=raw, expected_kind="any")
+                if chal["is_challenge"]:
+                    state_file.write_text(json.dumps({"last_ts": time.time()}), encoding="utf-8")
+                    raise RuntimeError(f"{chal['reason']} ({url})")
+                charset = resp.headers.get_content_charset() or "utf-8"
+                text = raw.decode(charset, errors="replace")
+        except urllib.error.HTTPError as exc:
+            state_file.write_text(json.dumps({"last_ts": time.time()}), encoding="utf-8")
+            raise RuntimeError(f"HTTP {exc.code} from {url} (stopped immediately with 0 retries)") from exc
+        state_file.write_text(json.dumps({"last_ts": time.time()}), encoding="utf-8")
+        return text
+
+
+def query_ia_fulltext(query: str, *, limit: int = 10, fetch_fn=None) -> dict[str, Any]:
+    """Search inside digitized book/directory OCR text on Internet Archive (`service_backend=fts`)."""
+    q = (query or "").strip()
+    if not q:
+        raise ValueError("query_ia_fulltext requires a non-empty query string")
+    fetcher = fetch_fn or _polite_fetch_text
+    params = {
+        "user_query": q,
+        "service_backend": "fts",
+        "hits_per_page": max(1, min(int(limit), 50)),
+        "page": 1,
+    }
+    api_url = f"https://archive.org/services/search/beta/page_production/?{urlencode(params)}"
+    payload = json.loads(fetcher(api_url))
+    body = payload.get("response", {}).get("body", {})
+    hits_container = body.get("hits", {})
+    raw_hits = hits_container.get("hits", []) if isinstance(hits_container, dict) else []
+    total = hits_container.get("total", len(raw_hits)) if isinstance(hits_container, dict) else len(raw_hits)
+    hits: list[dict[str, Any]] = []
+    for item in raw_hits[: max(1, int(limit))]:
+        fields = item.get("fields", {}) if isinstance(item, dict) else {}
+        ident = str(fields.get("identifier") or "").strip()
+        highlight = item.get("highlight", {}) if isinstance(item, dict) else {}
+        snippets: list[str] = []
+        if isinstance(highlight, dict):
+            for vals in highlight.values():
+                if isinstance(vals, list):
+                    for v in vals:
+                        cleaned = re.sub(r"<[^>]+>", "", str(v)).strip()
+                        if cleaned:
+                            snippets.append(cleaned)
+        hits.append({
+            "identifier": ident,
+            "title": fields.get("title", ""),
+            "year": fields.get("year") or fields.get("date", ""),
+            "creator": fields.get("creator", ""),
+            "url": f"https://archive.org/details/{ident}" if ident else "",
+            "snippets": snippets[:3],
+        })
+    return {
+        "adapter": "internet-archive-open",
+        "route_scope": "ocr",
+        "query": q,
+        "api_url": api_url,
+        "total": total,
+        "hits": hits,
+        "note": "OCR hits/misses are discovery leads only; open native JP2/PDF page scans to verify.",
+    }
+
+
+def build_reverse_address_query(street_number: str, street_name: str, city: str = "") -> str:
+    """Build an inside-book OCR boolean query for a street address across cardinal-direction variants."""
+    num = re.sub(r"[^\w\-]", "", (street_number or "").strip())
+    street = re.sub(r"\s+", " ", (street_name or "").replace('"', "").strip())
+    if not num or not street:
+        raise ValueError("Both street_number and street_name are required for reverse address search.")
+    variants = [f'"{num} {street}"']
+    if not re.match(r"^(?:[NSEW]\.?|North|South|East|West)\b", street, re.I):
+        for d in ("N", "S", "E", "W", "North", "South", "East", "West"):
+            variants.append(f'"{num} {d} {street}"')
+    addr_clause = "(" + " OR ".join(variants) + ")"
+    city_clean = re.sub(r"\s+", " ", (city or "").replace('"', "").strip())
+    return f'{addr_clause} AND "{city_clean}"' if city_clean else addr_clause
+
+
+def query_ia_address(
+    street_number: str,
+    street_name: str,
+    city: str = "",
+    *,
+    limit: int = 10,
+    fetch_fn=None,
+) -> dict[str, Any]:
+    """Search Internet Archive inside-book OCR by street address to locate households with garbled surname spellings."""
+    q = build_reverse_address_query(street_number, street_name, city)
+    res = query_ia_fulltext(q, limit=limit, fetch_fn=fetch_fn)
+    res["address_inputs"] = {"number": street_number, "street": street_name, "city": city}
+    return res
+
+
+def _cognomix_slug(text: str) -> str:
+    s = (text or "").strip().upper()
+    s = re.sub(r"['\u2019`]", "_", s)
+    s = re.sub(r"\s+", "_", s)
+    return re.sub(r"[^A-Z0-9_\-]", "", s)
+
+
+def parse_cognomix_province_html(html_text: str) -> dict[str, float]:
+    """Extract {comune_name: weight} from a Cognomix province surname distribution page."""
+    counts: dict[str, float] = {}
+    for m in re.finditer(
+        r"<tr[^>]*>\s*<td[^>]*>(.*?)</td>\s*<td[^>]*>\s*([0-9]+(?:[.,][0-9]+)?)\s*</td>",
+        html_text or "",
+        re.I | re.S,
+    ):
+        comune = re.sub(r"<[^>]+>", "", m.group(1)).strip()
+        val_str = m.group(2).replace(",", ".")
+        if comune and len(comune) <= 60:
+            try:
+                counts[comune] = max(counts.get(comune, 0.0), float(val_str))
+            except ValueError:
+                pass
+    for m in re.finditer(
+        r'mappe-dei-cognomi-italiani/[^"\'<>]+/[^"\'<>]+/[^"\'<>]+/([A-Za-z0-9_\-%]+)[^<>]*>([^<]+)<([^<\n]{0,40})',
+        html_text or "",
+        re.I,
+    ):
+        label = m.group(2).strip() or m.group(1).replace("_", " ").title()
+        tail = m.group(3)
+        num_m = re.search(r"([0-9]+(?:[.,][0-9]+)?)", tail)
+        weight = float(num_m.group(1).replace(",", ".")) if num_m else 1.0
+        if label and label.lower() not in {"italia", "mappa", "cognomi"}:
+            counts[label] = max(counts.get(label, 0.0), weight)
+    return counts
+
+
+def triangulate_cognomix_surnames(
+    surnames: list[str],
+    region: str,
+    province: str,
+    *,
+    limit: int = 15,
+    fetch_fn=None,
+) -> dict[str, Any]:
+    """Intersect commune distributions of 2+ linked surnames within an Italian province."""
+    cleaned = [s.strip() for s in surnames if s and s.strip()]
+    if len(cleaned) < 2:
+        raise ValueError("Provide at least 2 surnames (e.g. spouses or chain-migration neighbors) to triangulate.")
+    reg_slug = _cognomix_slug(region)
+    prov_slug = _cognomix_slug(province)
+    if not reg_slug or not prov_slug:
+        raise ValueError("Both --region and --province are required for Cognomix commune triangulation.")
+
+    fetcher = fetch_fn or _polite_fetch_text
+    per_surname: dict[str, dict[str, float]] = {}
+    urls: dict[str, str] = {}
+    for s in cleaned:
+        slug = _cognomix_slug(s)
+        url = f"https://www.cognomix.it/mappe-dei-cognomi-italiani/{quote(slug)}/{quote(reg_slug)}/{quote(prov_slug)}"
+        urls[s] = url
+        per_surname[s] = parse_cognomix_province_html(fetcher(url))
+
+    all_comuni: dict[str, str] = {}
+    norm_maps: dict[str, dict[str, float]] = {}
+    for s, cmap in per_surname.items():
+        nm: dict[str, float] = {}
+        for cname, w in cmap.items():
+            key = cname.strip().lower()
+            all_comuni.setdefault(key, cname.strip())
+            nm[key] = w
+        norm_maps[s] = nm
+
+    ranked: list[dict[str, Any]] = []
+    for key, display_name in all_comuni.items():
+        present = {s: norm_maps[s][key] for s in cleaned if key in norm_maps[s]}
+        if not present:
+            continue
+        combined = round(sum(math.log1p(v) for v in present.values()) * (len(present) ** 2), 3)
+        ranked.append({
+            "comune": display_name,
+            "matched_surnames_count": len(present),
+            "total_surnames_queried": len(cleaned),
+            "surname_weights": present,
+            "score": combined,
+        })
+
+    ranked.sort(key=lambda r: (-r["matched_surnames_count"], -r["score"], r["comune"]))
+    overlapping = [r for r in ranked if r["matched_surnames_count"] >= 2]
+    return {
+        "adapter": "cognomix-surname-triangulate",
+        "lead_only": True,
+        "surnames": cleaned,
+        "region": reg_slug,
+        "province": prov_slug,
+        "urls": urls,
+        "overlapping_comuni_count": len(overlapping),
+        "candidates": (overlapping or ranked)[: max(1, int(limit))],
+        "note": "Onomastic triangulation narrows candidate villages only; verify in Antenati civil registers, parish books, or Liste di Leva.",
+    }
+
+
+class _HTMLTableParser(HTMLParser):
+    """Lightweight stdlib HTML table extractor for open state-archive result tables."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.tables: list[list[list[str]]] = []
+        self._in_table = False
+        self._in_row = False
+        self._in_cell = False
+        self._cur_table: list[list[str]] = []
+        self._cur_row: list[str] = []
+        self._cur_cell: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs) -> None:
+        t = tag.lower()
+        if t == "table":
+            self._in_table = True
+            self._cur_table = []
+        elif t == "tr" and self._in_table:
+            self._in_row = True
+            self._cur_row = []
+        elif t in ("td", "th") and self._in_row:
+            self._in_cell = True
+            self._cur_cell = []
+
+    def handle_data(self, data: str) -> None:
+        if self._in_cell:
+            self._cur_cell.append(data)
+
+    def handle_endtag(self, tag: str) -> None:
+        t = tag.lower()
+        if t in ("td", "th") and self._in_cell:
+            self._in_cell = False
+            self._cur_row.append(re.sub(r"\s+", " ", "".join(self._cur_cell)).strip())
+        elif t == "tr" and self._in_row:
+            self._in_row = False
+            if any(self._cur_row):
+                self._cur_table.append(self._cur_row)
+        elif t == "table" and self._in_table:
+            self._in_table = False
+            if self._cur_table:
+                self.tables.append(self._cur_table)
+
+
+def query_italy_leva(
+    archive: str,
+    surname: str,
+    *,
+    given: str = "",
+    comune: str = "",
+    limit: int = 25,
+    fetch_fn=None,
+) -> dict[str, Any]:
+    """Query open Salerno (`assa.cultura.gov.it`) or Cosenza (`postercosenza.cultura.gov.it`) Liste di Leva."""
+    arch = (archive or "").strip().lower()
+    sname = (surname or "").strip()
+    if not sname:
+        raise ValueError("surname is required for italy-leva search")
+    fetcher = fetch_fn or _polite_fetch_text
+    if arch == "salerno":
+        params = {"cognome": sname}
+        if given.strip():
+            params["nome"] = given.strip()
+        if comune.strip():
+            params["comune"] = comune.strip()
+        url = f"https://assa.cultura.gov.it/vistadb/listeleva.php?{urlencode(params)}"
+        adapter_id = "salerno-liste-di-leva"
+    elif arch == "cosenza":
+        params = {"cognome": sname}
+        if given.strip():
+            params["nome"] = given.strip()
+        if comune.strip():
+            params["luogo_nascita"] = comune.strip()
+        url = f"https://postercosenza.cultura.gov.it/ricerca-anagrafica/?{urlencode(params)}"
+        adapter_id = "cosenza-postercosenza"
+    else:
+        raise ValueError(f"Unsupported italy-leva archive '{archive}' (expected 'salerno' or 'cosenza')")
+
+    html_text = fetcher(url)
+    tp = _HTMLTableParser()
+    tp.feed(html_text)
+    rows: list[dict[str, str] | list[str]] = []
+    for tbl in tp.tables:
+        if len(tbl) < 2:
+            continue
+        headers = [h.strip().lower() for h in tbl[0]]
+        use_dict = any(headers) and len(set(headers)) == len(headers)
+        for r in tbl[1:]:
+            if use_dict and len(r) == len(headers):
+                rows.append(dict(zip(tbl[0], r)))
+            else:
+                rows.append(r)
+            if len(rows) >= max(1, int(limit)):
+                break
+        if len(rows) >= max(1, int(limit)):
+            break
+    return {
+        "adapter": adapter_id,
+        "archive": arch,
+        "surname": sname,
+        "given": given,
+        "comune": comune,
+        "url": url,
+        "rows_returned": len(rows),
+        "rows": rows,
+    }
+
+
+def format_brief_hints(
+    text: str,
+    max_archives: int = 3,
+    max_gated: int = 5,
+    *,
+    archive_root: Path | None = None,
+) -> list[str]:
+    """Return 0-2 compact markdown bullet lines for `brief_compiler.py` (~35-70 tokens max)."""
+    res = lookup_archives(text, archive_root=archive_root)
+    lines: list[str] = []
+    if res["open_archives"]:
+        bits = [f"{a['name']} (`{a['host']}`)" for a in res["open_archives"][:max_archives]]
+        lines.append(f"- **Open Non-Browser Archives:** {'; '.join(bits)}")
+    if res["gated_hosts"]:
+        low = (text or "").lower()
+        sorted_gated = sorted(
+            res["gated_hosts"],
+            key=lambda g: (
+                0 if (g["host"] in low or any(_term_matches(kw, low) for kw in g.get("keywords", ()))) else 1,
+                0 if g["gate_type"] in ("anubis_pow", "mod_repudiator_pow") else 1,
+                g["host"],
+            ),
+        )
+        g_bits = [f"`{g['host']}` ({g['gate_type']})" for g in sorted_gated[:max_gated]]
+        lines.append(f"- **Gated Hosts (SKIP / NEVER BYPASS):** {', '.join(g_bits)}")
+    return lines
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    lu = sub.add_parser("lookup", help="Look up open non-browser archives and gated hosts for a country/locality/region")
+    lu.add_argument("query", nargs="+", help="Country, region, city, or record-type keywords")
+    lu.add_argument("--compact", action="store_true")
+    lu.add_argument("--json", action="store_true")
+
+    ck = sub.add_parser("check", help="Check whether a URL or host is an open adapter, browser-only portal, or gated host")
+    ck.add_argument("target", help="URL or hostname to check")
+    ck.add_argument("--json", action="store_true")
+    ck.add_argument(
+        "--require-open",
+        action="store_true",
+        help="Allow only registered open non-browser adapters (exit 0=open, 2=gated, 3=browser_only, 4=unknown).",
+    )
+
+    ls = sub.add_parser("list", help="List registered open archive adapters, browser-only portals, and gated hosts")
+    ls.add_argument("--gated-only", action="store_true")
+    ls.add_argument("--region", default="", help="Optional country/region filter (e.g. 'sweden', 'czechia', 'ireland')")
+    ls.add_argument("--json", action="store_true")
+
+    pl = sub.add_parser("parse-links", help="Extract links from a saved HTML page via stdlib html.parser")
+    pl.add_argument("html_file", help="Path to local HTML file (or '-' for stdin)")
+    pl.add_argument("--base-url", default="", help="Optional base URL to resolve relative hrefs")
+    pl.add_argument("--filter", dest="filter_pattern", default=None, help="Optional regex filter across URL/text/title")
+    pl.add_argument("--limit", type=int, default=100)
+    pl.add_argument("--json", action="store_true")
+
+    iaf = sub.add_parser("ia-fulltext", help="Search inside digitized book/directory OCR text on Internet Archive")
+    iaf.add_argument("query", nargs="+", help="Full-text query string")
+    iaf.add_argument("--limit", type=int, default=10)
+    iaf.add_argument("--json", action="store_true")
+
+    iaa = sub.add_parser("ia-address", help="Reverse street-address inside-book OCR search on Internet Archive")
+    iaa.add_argument("--number", required=True, help="Street building number")
+    iaa.add_argument("--street", required=True, help="Street name without number")
+    iaa.add_argument("--city", default="", help="Optional city/town filter")
+    iaa.add_argument("--limit", type=int, default=10)
+    iaa.add_argument("--json", action="store_true")
+
+    cog = sub.add_parser("cognomix-triangulate", help="Intersect 2+ surnames across communes in an Italian province via Cognomix")
+    cog.add_argument("--surnames", required=True, help="Comma-separated surnames (2+ required)")
+    cog.add_argument("--region", required=True, help="Italian region (e.g. 'CAMPANIA', 'CALABRIA', 'SICILIA')")
+    cog.add_argument("--province", required=True, help="Italian province name (e.g. 'NAPOLI', 'COSENZA')")
+    cog.add_argument("--limit", type=int, default=15)
+    cog.add_argument("--json", action="store_true")
+
+    ilv = sub.add_parser("italy-leva", help="Query open Southern Italian provincial Liste di Leva (Salerno or Cosenza)")
+    ilv.add_argument("--archive", required=True, choices=("salerno", "cosenza"))
+    ilv.add_argument("--surname", required=True)
+    ilv.add_argument("--given", default="")
+    ilv.add_argument("--comune", default="")
+    ilv.add_argument("--limit", type=int, default=25)
+    ilv.add_argument("--json", action="store_true")
+
+    args = parser.parse_args(argv)
+    if args.command == "ia-fulltext":
+        res = query_ia_fulltext(" ".join(args.query), limit=args.limit)
+        if args.json:
+            print(json.dumps(res, indent=2, ensure_ascii=False))
+            return 0
+        print(f"Internet Archive FTS ({res['total']} total hits for {res['query']!r}; showing {len(res['hits'])}):")
+        for h in res["hits"]:
+            print(f"  - [{h['year'] or '?'}] {h['title']} ({h['url']})")
+            for snip in h["snippets"]:
+                print(f'      "{snip}"')
+        return 0
+
+    if args.command == "ia-address":
+        res = query_ia_address(args.number, args.street, args.city, limit=args.limit)
+        if args.json:
+            print(json.dumps(res, indent=2, ensure_ascii=False))
+            return 0
+        print(f"Internet Archive Reverse-Address FTS ({res['total']} total hits for {res['query']!r}):")
+        for h in res["hits"]:
+            print(f"  - [{h['year'] or '?'}] {h['title']} ({h['url']})")
+            for snip in h["snippets"]:
+                print(f'      "{snip}"')
+        return 0
+
+    if args.command == "cognomix-triangulate":
+        s_list = [x.strip() for x in args.surnames.split(",") if x.strip()]
+        res = triangulate_cognomix_surnames(s_list, args.region, args.province, limit=args.limit)
+        if args.json:
+            print(json.dumps(res, indent=2, ensure_ascii=False))
+            return 0
+        print(
+            f"Cognomix Triangulation ({', '.join(res['surnames'])} in {res['province']}, {res['region']}): "
+            f"{res['overlapping_comuni_count']} overlapping comune(s)"
+        )
+        for c in res["candidates"]:
+            print(f"  - {c['comune']} (matched {c['matched_surnames_count']}/{c['total_surnames_queried']}, score={c['score']}): {c['surname_weights']}")
+        return 0
+
+    if args.command == "italy-leva":
+        res = query_italy_leva(args.archive, args.surname, given=args.given, comune=args.comune, limit=args.limit)
+        if args.json:
+            print(json.dumps(res, indent=2, ensure_ascii=False))
+            return 0
+        print(f"Italy Liste di Leva [{res['archive']}] ({res['rows_returned']} row(s) from {res['url']}):")
+        for row in res["rows"]:
+            print(f"  - {row}")
+        return 0
+
+    if args.command == "parse-links":
+        raw_html = sys.stdin.read() if args.html_file == "-" else Path(args.html_file).read_text(encoding="utf-8", errors="replace")
+        doc = parse_html_document(raw_html, base_url=args.base_url)
+        links = extract_html_links(raw_html, base_url=args.base_url, filter_pattern=args.filter_pattern)
+        shown = links[: max(0, args.limit)]
+        if args.json:
+            print(json.dumps({"parser": doc["parser"], "title": doc["title"], "total_links": len(links), "links": shown}, indent=2, ensure_ascii=False))
+            return 0
+        print(f"Parsed HTML via {doc['parser']} (title={doc['title']!r}): {len(links)} link(s) matched (showing {len(shown)})")
+        for item in shown:
+            label = item["text"] or item["title"] or "(no text)"
+            print(f"  - {label}: {item['url']}")
+        return 0
+
+    if args.command == "lookup":
+        q = " ".join(args.query)
+        res = lookup_archives(q)
+        if args.json:
+            print(json.dumps(res, indent=2, ensure_ascii=False))
+            return 0
+        if args.compact:
+            hints = format_brief_hints(q)
+            print("\n".join(hints) if hints else f"No open-archive or gated-host matches for: {q}")
+            return 0
+        print(f"Open Archive Registry lookup: {q!r} (regions: {', '.join(res['matched_regions']) or 'none'})")
+        if res["open_archives"]:
+            print("Open Non-Browser Archives:")
+            for a in res["open_archives"]:
+                print(f"  - [{a['id']}] {a['name']} — {a['endpoint']} | {a['holdings']}")
+        else:
+            print("Open Non-Browser Archives: none matched")
+        if res["gated_hosts"]:
+            print("Known Gated Hosts (SKIP / DO NOT BYPASS):")
+            for g in res["gated_hosts"]:
+                print(f"  - {g['host']} [{g['gate_type']}]: {g['reason']} -> {g['open_alternative']}")
+        return 0
+
+    if args.command == "check":
+        res = check_host(args.target)
+        access_code = {"open": 0, "gated": 2, "browser_only": 3}.get(res["status"], 4)
+        if args.json:
+            print(json.dumps(res, indent=2, ensure_ascii=False))
+            return access_code if args.require_open else 0
+        st = res["status"].upper()
+        if res.get("route_scope"):
+            print(f"[{res['route_scope'].upper()}] {res['target']} | {res['coverage_guidance']}")
+        if res["status"] == "gated":
+            print(f"[{st}] {res['host']} ({res['gate_type']}): {res['reason']} | Alt: {res['open_alternative']}")
+            return 2
+        if res["status"] == "browser_only":
+            print(f"[{st}] {res['host']} ({res['portal']}, max <={res['max_concurrency']}): {res['local_first']} | {res['guidance']}")
+            return 3
+        if res["status"] == "open":
+            print(f"[{st}] {res['host']} ({res['adapter_id']}): {res['endpoint']}")
+            return 0
+        print(f"[UNKNOWN] {res['host'] or args.target}: not in open/gated/browser_only registry")
+        return access_code if args.require_open else 0
+
+    open_list, browser_list, gated_list = _load_custom_registry()
+    reg_filter = args.region.strip().lower()
+    if reg_filter:
+        open_list = tuple(a for a in open_list if any(reg_filter in r.lower() for r in a.regions) or any(reg_filter in k.lower() for k in a.keywords))
+        gated_list = tuple(g for g in gated_list if any(reg_filter in r.lower() for r in g.regions) or any(reg_filter in k.lower() for k in g.keywords))
+
+    payload = {
+        "open_archives": [] if args.gated_only else [asdict(a) for a in open_list],
+        "browser_only_portals": [] if (args.gated_only or reg_filter) else [asdict(p) for p in browser_list],
+        "gated_hosts": [asdict(g) for g in gated_list],
+    }
+    if args.json:
+        print(json.dumps(payload, indent=2, ensure_ascii=False))
+        return 0
+    if not args.gated_only:
+        print(f"Open Non-Browser Primary Archives ({len(open_list)}):")
+        for a in open_list:
+            print(f"  - {a.id}: {a.name} ({a.host}) — {a.holdings}")
+        if not reg_filter:
+            print(f"Browser-Only Portals ({len(browser_list)}):")
+            for p in browser_list:
+                print(f"  - {p.host} ({p.name}, max <={p.max_concurrency}): {p.local_first}")
+    print(f"Known Gated Hosts to Skip ({len(gated_list)}):")
+    for g in gated_list:
+        print(f"  - {g.host} [{g.gate_type}] -> {g.open_alternative}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

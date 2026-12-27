@@ -76,11 +76,36 @@ except ImportError:
     detect_active_identity_hypothesis = None  # type: ignore[assignment]
     format_brief_lifepath_card = None  # type: ignore[assignment]
 
-try:
-    from open_archives import format_brief_hints as format_open_archive_hints
-except ImportError:
-    def format_open_archive_hints(_blob: str, **_kwargs) -> list[str]:  # type: ignore[misc]
-        return []
+from genealogy_harness.engine.open_archives import format_brief_hints as _engine_open_archive_hints
+
+
+def _load_local_open_archive_hints():
+    local_oa = _LOCAL_TOOLS / "open_archives.py"
+    if not local_oa.is_file():
+        return None
+    try:
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location("_archive_local_open_archives", local_oa)
+        if spec and spec.loader:
+            mod = importlib.util.module_from_spec(spec)
+            sys.modules[spec.name] = mod
+            spec.loader.exec_module(mod)
+            return getattr(mod, "format_brief_hints", None)
+    except Exception:
+        return None
+    return None
+
+
+_local_open_archive_hints = _load_local_open_archive_hints()
+
+
+def format_open_archive_hints(blob: str, **kwargs) -> list[str]:
+    if _local_open_archive_hints is not None:
+        local_lines = _local_open_archive_hints(blob, **kwargs)
+        if local_lines:
+            return local_lines
+    return _engine_open_archive_hints(blob, **kwargs)
 
 try:
     from portrait_gaps import DEFAULT_PORTRAITS, format_person_portrait_brief_line

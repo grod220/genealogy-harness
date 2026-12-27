@@ -90,6 +90,12 @@ args = ["-y", "@playwright/mcp@latest", "--user-data-dir", ".ledger/local/browse
 
 ## Mode 3: Open-Archives + Human-in-the-Loop (No Browser Automation Required)
 1. Set `genealogy portals configure --browser-mode open`.
-2. Your agent works entirely via open public archives and IIIF/REST APIs (e.g., `genealogy antenati search` / `manifest` / `acquire`, Library of Congress, Internet Archive, national/state open portals).
-3. For gated commercial portals, the agent compiles exact search queries, film numbers, and direct catalog links for you to open in your own browser.
-4. Save downloaded scans locally via `genealogy acquire acquire <run-id> <filename> --file <path> --reference "..." --publisher "..." --url "..." --no-checkpoint` (stored gitignored under `documents/contributions/`), and let the agent transcribe, blind-verify, and patch your tree.
+2. Discover free primary digital archives, IIIF/REST endpoints, and known bot/PoW-gated hosts to skip across North/South America, pan-European portals, and 29 European countries:
+   ```bash
+   genealogy open-archives lookup "Gothenburg Sweden"
+   genealogy open-archives check https://sok.riksarkivet.se/digitala-forskarsalen --require-open
+   genealogy open-archives ia-fulltext "Tacoma city directory"
+   ```
+3. Your agent works entirely via open public archives and IIIF/REST APIs (e.g., `genealogy antenati search` / `manifest` / `acquire`, `genealogy open-archives ia-fulltext` / `ia-address`, Library of Congress, Internet Archive, and national/regional open repositories).
+4. For gated commercial or login-required portals, the agent compiles exact search queries, film numbers, and direct catalog links for you to open in your own browser.
+5. Save downloaded scans locally via `genealogy acquire acquire <run-id> <filename> --file <path> --reference "..." --publisher "..." --url "..." --no-checkpoint` (stored gitignored under `documents/contributions/`), and let the agent transcribe, blind-verify, and patch your tree.
