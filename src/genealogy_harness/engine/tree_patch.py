@@ -1198,8 +1198,21 @@ def _apply_patch(
                 for field in ("people", "person_ids"):
                     if field in row:
                         row[field] = list(dict.fromkeys(merged_id_map.get(x, x) for x in row[field]))
+        inferred_target_pid = None
+        if proposal_path is not None:
+            m_slug = re.search(r"-cl(?:i)?-\d+-([A-Za-z0-9_-]+)$", proposal_path.parent.name)
+            if m_slug:
+                cand_slug = m_slug.group(1)
+                if cand_slug in people_by_id:
+                    inferred_target_pid = cand_slug
+                elif len(cand_slug) >= 16:
+                    slug_matches = [k for k in people_by_id if k.startswith(cand_slug)]
+                    if len(slug_matches) == 1:
+                        inferred_target_pid = slug_matches[0]
         for raw_c in patch.get("add_coverage", []):
             c = dict(raw_c)
+            if inferred_target_pid and not c.get("people") and not c.get("person_ids"):
+                c["people"] = [inferred_target_pid]
             if not c.get("id") or c["id"] == "auto":
                 c["id"] = next_cov_id(staged_cov["entries"])
             ev_lvl = str(c.get("evidence_level") or "").strip().lower()

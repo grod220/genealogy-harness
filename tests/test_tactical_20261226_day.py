@@ -135,6 +135,40 @@ class TestTactical20261226Harness(unittest.TestCase):
             added = next(p for p in saved["people"] if p["id"] == "sampleParent")
             self.assertEqual(added.get("branch"), "branchAlpha")
 
+            # Also verify single-person CLI contribution dir auto-binds omitted people:[pid] on add_coverage
+            cli_dir = root / "research/contributions/wave1-cl-1-sampleParent"
+            cli_dir.mkdir(parents=True)
+            cov_patch = {
+                "add_coverage": [
+                    {
+                        "id": "auto",
+                        "repository": "Public Archive",
+                        "locality": "Sampletown",
+                        "series": "Town Book 1",
+                        "years": "1720-1740",
+                        "names_checked": ["Sample Parent"],
+                        "scope": "Checked pp. 1-40 visually.",
+                        "status": "partial_band",
+                        "evidence_level": "full_read",
+                        "run_id": "wave1-cl-1-sampleParent",
+                    }
+                ]
+            }
+            cov_file = cli_dir / "proposed-delta.json"
+            cov_file.write_text(json.dumps(cov_patch), encoding="utf-8")
+            tp._apply_patch(
+                cov_patch,
+                root,
+                False,
+                True,
+                True,
+                False,
+                True,
+                proposal_path=cov_file,
+            )
+            saved_cov = json.loads((root / "project/search-coverage.json").read_text(encoding="utf-8"))
+            self.assertEqual(saved_cov["entries"][0].get("people"), ["sampleParent"])
+
 
 if __name__ == "__main__":
     unittest.main()
