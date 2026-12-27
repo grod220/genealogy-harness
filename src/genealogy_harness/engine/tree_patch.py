@@ -871,11 +871,31 @@ def _apply_patch(
         return ev_copy
 
     # 2. People additions
+    rel_rows_for_branch = patch.get("add_relationships", []) or []
     for raw_p in patch.get("add_people", []):
         p = dict(raw_p)
         pid = p.get("id")
         if not pid or pid in people_by_id:
             raise ValueError(f"Invalid or duplicate person ID in add_people: {pid}")
+        if not p.get("branch") and rel_rows_for_branch:
+            neighbor_branches: set[str] = set()
+            for r_row in rel_rows_for_branch:
+                if not isinstance(r_row, dict):
+                    continue
+                linked_ids = [
+                    r_row.get("child"),
+                    r_row.get("parent"),
+                    r_row.get("person1"),
+                    r_row.get("person2"),
+                ]
+                if pid in linked_ids:
+                    for other_id in linked_ids:
+                        if other_id and other_id != pid and other_id in people_by_id:
+                            nb = str(people_by_id[other_id].get("branch") or "").strip()
+                            if nb:
+                                neighbor_branches.add(nb)
+            if len(neighbor_branches) == 1:
+                p["branch"] = next(iter(neighbor_branches))
         p.setdefault("aliases", [])
         p.setdefault("events", [])
         p.setdefault("sources", [])

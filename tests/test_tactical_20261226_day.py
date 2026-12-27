@@ -85,6 +85,56 @@ class TestTactical20261226Harness(unittest.TestCase):
                 f"Expected non-canonical source type issue, got: {issues}",
             )
 
+    def test_add_people_inherits_unambiguous_branch_from_relative(self) -> None:
+        from genealogy_harness.engine import tree_patch as tp
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "family").mkdir()
+            (root / "project").mkdir()
+            tree = {
+                "root": "sampleChild",
+                "people": [{"id": "sampleChild", "name": "Sample Child", "branch": "branchAlpha", "events": [], "sources": ["S001"]}],
+                "relationships": [],
+            }
+            sources = {"sources": [{"id": "S001", "title": "Parish Book", "type": "parish register", "source_grade": "primary_original", "url": "https://example.org/1"}]}
+            (root / "family/tree.json").write_text(json.dumps(tree), encoding="utf-8")
+            (root / "family/sources.json").write_text(json.dumps(sources), encoding="utf-8")
+            (root / "project/search-coverage.json").write_text(json.dumps({"entries": []}), encoding="utf-8")
+            (root / "project/disambiguations.json").write_text(json.dumps({"entries": []}), encoding="utf-8")
+            (root / "project/hypotheses.json").write_text(json.dumps({"hypotheses": []}), encoding="utf-8")
+            (root / "project/frontier-ceilings.json").write_text(json.dumps({"ceilings": []}), encoding="utf-8")
+            (root / "project/research-leads.md").write_text("# Research Leads\n", encoding="utf-8")
+
+            patch = {
+                "add_people": [{"id": "sampleParent", "name": "Sample Parent", "sources": ["S001"]}],
+                "add_relationships": [
+                    {
+                        "type": "parent",
+                        "parent": "sampleParent",
+                        "child": "sampleChild",
+                        "status": "candidate",
+                        "sources": ["S001"],
+                        "note": "Named as candidate parent in parish note.",
+                    }
+                ],
+            }
+            pfile = root / "proposed-delta.json"
+            pfile.write_text(json.dumps(patch), encoding="utf-8")
+            tp._apply_patch(
+                patch,
+                root,
+                False,
+                True,
+                True,
+                False,
+                True,
+                proposal_path=pfile,
+            )
+            saved = json.loads((root / "family/tree.json").read_text(encoding="utf-8"))
+            added = next(p for p in saved["people"] if p["id"] == "sampleParent")
+            self.assertEqual(added.get("branch"), "branchAlpha")
+
 
 if __name__ == "__main__":
     unittest.main()
