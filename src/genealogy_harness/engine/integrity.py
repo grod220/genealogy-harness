@@ -82,7 +82,8 @@ def consequential(delta, report=""):
         return True
     if any(row.get("remove_aliases") for row in delta.get("update_people", [])):
         return True
-    if delta.get("merge_people") or delta.get("requires_review"):
+    # Closing a search suppresses future work, even without a parent edit.
+    if delta.get("add_ceilings") or delta.get("merge_people") or delta.get("requires_review"):
         return True
     if re.search(r"(?im)^Second reading required\b|\bdisputed (reading|transcription)\b", report):
         return True
@@ -237,6 +238,8 @@ def require_review(delta, directory):
         raise ValueError("Second reading requires a distinct reviewer")
     author_provider = detect_author_provider(delta, directory)
     reviewer_provider = detect_provider(reviewer)
+    if delta.get("add_ceilings") and (not author_provider or not reviewer_provider):
+        raise ValueError("Ceiling review requires identifiable author and reviewer providers")
     if author_provider and reviewer_provider and author_provider == reviewer_provider:
         raise ValueError(
             f"Second reading must come from a different model provider (author and reviewer are both "

@@ -451,7 +451,7 @@ def inspect_contribution(run_dir, *, validate_patch=False):
             second_reading_pending = True
     if needs_second_reading:
         warnings.append(
-            "Report appears to propose consequential parentage/merge/relationship changes without a completed second source reading"
+            "Consequential parentage, identity or search closure changes require an independent second reading"
         )
 
     evidence_files = sorted(

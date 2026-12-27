@@ -5,11 +5,36 @@ from __future__ import annotations
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
+import subprocess
 
 from genealogy_harness.engine import private_evidence
 
 
 class TestEvidenceExclusions(unittest.TestCase):
+    def test_parallel_acquisition_uses_configured_media_directory(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            manifest = root / "inventory.json"
+            manifest.write_text('{"files": []}', encoding="utf-8")
+            scan = root / "documents/fieldwork/new/scan.jpg"
+            scan.parent.mkdir(parents=True)
+            scan.write_bytes(b"sample")
+            with patch.object(private_evidence, "ROOT", root), \
+                    patch.object(private_evidence, "MANIFEST", manifest), \
+                    patch.object(private_evidence, "_contributions_media_dir", return_value="documents/fieldwork"), \
+                    patch("sys.argv", ["private_evidence", "check", "--ignore-untracked-contributions"]), \
+                    patch("subprocess.run") as git:
+                git.return_value = subprocess.CompletedProcess([], 0, "")
+                private_evidence.main()
+                self.assertIn("documents/fieldwork", git.call_args.args[0])
+                git.return_value = subprocess.CompletedProcess([], 0, "research/contributions/new/report.md")
+                with self.assertRaisesRegex(ValueError, "need inventory"):
+                    private_evidence.main()
+                git.return_value = subprocess.CompletedProcess([], 1, "")
+                with self.assertRaisesRegex(ValueError, "Git index"):
+                    private_evidence.main()
+
     def test_excludes_swift_and_broker_caches_anywhere_under_evidence(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

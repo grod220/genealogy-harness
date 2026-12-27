@@ -27,6 +27,28 @@ class IntegrityTests(unittest.TestCase):
             "Evidence locator: register, page 1\nLiteral reading: two names for the same child\n"
             f"Integration disposition: {disposition}\n", encoding="utf-8")
 
+    def test_closing_search_requires_an_independent_revision_bound_reading(self):
+        self.delta = {"author": "codex", "add_ceilings": [
+            {"person_id": "alpha", "state": "offline_wall", "evidence_level": "full_read",
+             "reason": "The only copy is in storage."}]}
+        path = self.root / "proposed-delta.json"
+        path.write_text(json.dumps(self.delta))
+        self.assertTrue(integrity.consequential(self.delta))
+        self.assertFalse(integrity.consequential({"add_ceilings": []}))
+        with self.assertRaisesRegex(ValueError, "Missing independent"):
+            integrity.verify_bundle(self.delta, path, [])
+        for reviewer in ("codex-reader", "other"):
+            self.review(self.root, reviewer)
+            with self.assertRaisesRegex(ValueError, "provider"):
+                integrity.verify_bundle(self.delta, path, [])
+        self.review(self.root, "claude-reader")
+        receipt = integrity.verify_bundle(self.delta, path, [self.root])
+        self.assertEqual(receipt[self.root.resolve()]["reviewer"], "claude-reader")
+        self.delta["add_ceilings"][0]["reason"] = "A different conclusion"
+        path.write_text(json.dumps(self.delta))
+        with self.assertRaisesRegex(ValueError, "another proposal revision"):
+            integrity.verify_bundle(self.delta, path, [])
+
     def test_review_is_revision_bound_and_independent(self):
         for name, outcome in (("producer", "verified"), ("other", "qualified"), ("other", "rejected")):
             self.review(self.root, name, outcome)

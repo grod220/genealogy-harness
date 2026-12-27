@@ -1374,23 +1374,25 @@ def main():
         )
         extra = [path for key, path in current.items() if key not in expected]
         if getattr(args, "ignore_untracked_contributions", False) and extra:
-            contrib_prefix = DEFAULT_CONTRIBUTIONS_MEDIA_DIR.strip("/") + "/"
+            media_dir = Path(_contributions_media_dir(ROOT)).as_posix()
+            contrib_prefix = media_dir + "/"
             tracked_runs: set[str] = set()
             proc = subprocess.run(
-                ["git", "-C", str(ROOT), "ls-files", "--", "research/contributions", DEFAULT_CONTRIBUTIONS_MEDIA_DIR.strip("/")],
+                ["git", "-C", str(ROOT), "ls-files", "--", "research/contributions", media_dir],
                 capture_output=True,
                 text=True,
                 check=False,
             )
-            if proc.returncode == 0:
-                for line in proc.stdout.splitlines():
-                    parts = Path(line.strip()).parts
-                    if len(parts) >= 3 and parts[0] == "research" and parts[1] == "contributions":
-                        tracked_runs.add(parts[2])
-                    elif line.strip().startswith(contrib_prefix):
-                        rem = line.strip()[len(contrib_prefix):].split("/", 1)[0]
-                        if rem:
-                            tracked_runs.add(rem)
+            if proc.returncode != 0:
+                raise ValueError("Cannot identify untracked contributions without a working Git index")
+            for line in proc.stdout.splitlines():
+                parts = Path(line.strip()).parts
+                if len(parts) >= 3 and parts[0] == "research" and parts[1] == "contributions":
+                    tracked_runs.add(parts[2])
+                elif line.strip().startswith(contrib_prefix):
+                    rem = line.strip()[len(contrib_prefix):].split("/", 1)[0]
+                    if rem:
+                        tracked_runs.add(rem)
             filtered_extra = []
             for p in extra:
                 if p.startswith(contrib_prefix):
