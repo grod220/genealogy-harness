@@ -579,7 +579,25 @@ def inspect_contribution(run_dir, *, validate_patch=False):
                     existing_cov = json.loads(cov_path.read_text(encoding="utf-8")).get("entries", [])
                 except (OSError, ValueError):
                     existing_cov = []
+            doc_parent_counts: dict[str, set[str]] = {}
+            tree_path = ROOT / "family/tree.json"
+            if tree_path.is_file():
+                try:
+                    _doc_st = {"verified", "documented", "strongly_supported"}
+                    for _rel in json.loads(tree_path.read_text(encoding="utf-8")).get("relationships", []):
+                        if (
+                            isinstance(_rel, dict)
+                            and _rel.get("type", "parent") == "parent"
+                            and str(_rel.get("status") or "").lower() in _doc_st
+                            and _rel.get("child")
+                            and _rel.get("parent")
+                        ):
+                            doc_parent_counts.setdefault(str(_rel["child"]), set()).add(str(_rel["parent"]))
+                except (OSError, ValueError):
+                    doc_parent_counts = {}
             for pid in sorted(added_neg_pids - added_ceil_pids - existing_ceils):
+                if len(doc_parent_counts.get(pid, set())) >= 2:
+                    continue
                 prior_neg = [
                     c for c in existing_cov
                     if str(c.get("status") or "").lower() in neg_statuses
@@ -765,6 +783,55 @@ def inspect_contribution(run_dir, *, validate_patch=False):
     }
 
 
+_CORPUS_TOKEN_RE = re.compile(r"[A-Za-z0-9._-]+")
+_SIMPLE_RUN_ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+
+
+def _build_corpus_matcher(root):
+    """Lazily read canonical files once and provide O(1)-fast exact substring membership."""
+    state = {"loaded": False, "corpus": "", "tokens": set(), "token_blob": ""}
+
+    def _ensure_loaded():
+        if state["loaded"]:
+            return
+        canon_files = (
+            list((root / "project/branches").glob("*.md"))
+            + [
+                root / "project/research-leads.md",
+                root / "project/research-leads-archive.md",
+                root / "family/sources.json",
+                root / "project/tasks.json",
+                root / "project/tasks-archive.json",
+                root / "project/search-coverage.json",
+                root / "project/frontier-ceilings.json",
+                root / "project/disambiguations.json",
+                root / "project/hypotheses.json",
+                root / "project/ACTIVE-TARGETS.md",
+                root / "project/ACTIVE-TARGETS-ARCHIVE.md",
+                root / "project/access-and-requests-backlog.md",
+                root / "site/catalog.json",
+                root / "site/person-context.json",
+                root / "site/portraits.json",
+            ]
+        )
+        corpus = "\n".join(p.read_text(errors="ignore") for p in canon_files if p.is_file())
+        tokens = set(_CORPUS_TOKEN_RE.findall(corpus))
+        state["corpus"] = corpus
+        state["tokens"] = tokens
+        state["token_blob"] = "\n".join(tokens)
+        state["loaded"] = True
+
+    def contains(run_id):
+        _ensure_loaded()
+        if run_id in state["tokens"]:
+            return True
+        if run_id and _SIMPLE_RUN_ID_RE.match(run_id):
+            return run_id in state["token_blob"]
+        return run_id in state["corpus"]
+
+    return contains
+
+
 def find_unintegrated_runs(root=ROOT, *, include_merged_phantoms=False):
     """Separate actionable proposals from legacy, malformed and changed receipts.
 
@@ -774,31 +841,17 @@ def find_unintegrated_runs(root=ROOT, *, include_merged_phantoms=False):
     contrib_root = root / "research/contributions"
     if not contrib_root.is_dir():
         return []
-    canon_files = (
-        list((root / "project/branches").glob("*.md"))
-        + [
-            root / "project/research-leads.md",
-            root / "project/research-leads-archive.md",
-            root / "family/sources.json",
-            root / "project/tasks.json",
-            root / "project/tasks-archive.json",
-            root / "project/search-coverage.json",
-            root / "project/frontier-ceilings.json",
-            root / "project/disambiguations.json",
-            root / "project/hypotheses.json",
-            root / "project/ACTIVE-TARGETS.md",
-            root / "project/ACTIVE-TARGETS-ARCHIVE.md",
-            root / "project/access-and-requests-backlog.md",
-            root / "site/catalog.json",
-            root / "site/person-context.json",
-            root / "site/portraits.json",
-        ]
-    )
-    corpus = "\n".join(p.read_text(errors="ignore") for p in canon_files if p.is_file())
+    in_corpus = _build_corpus_matcher(root)
 
     # Lazily prepare HEAD content-hash fingerprints for phantom delta-staging detection.
     head_ctx = None
-    if not include_merged_phantoms:
+    head_ctx_loaded = False
+
+    def _get_head_ctx():
+        nonlocal head_ctx, head_ctx_loaded
+        if head_ctx_loaded:
+            return head_ctx
+        head_ctx_loaded = True
         try:
             tools_dir = str(Path(__file__).resolve().parent)
             if tools_dir not in sys.path:
@@ -810,29 +863,45 @@ def find_unintegrated_runs(root=ROOT, *, include_merged_phantoms=False):
             head_ctx = (_bb, pids, sids, sh, stu, ch)
         except Exception:
             head_ctx = None
+        return head_ctx
+
+    from genealogy_harness.config import contributions_media_dir as _contributions_media_dir
+    media_root = root / _contributions_media_dir(root)
+
+    with os.scandir(contrib_root) as it:
+        entries = sorted((e for e in it if e.is_dir()), key=lambda e: e.name)
 
     unintegrated = []
-    for run_dir in sorted(d for d in contrib_root.iterdir() if d.is_dir()):
-        run_id = run_dir.name
-        files = [run_dir / name for name in TREE_DELTA_NAMES if (run_dir / name).is_file()]
-        if (run_dir / ".superseded.json").is_file():
+    for entry in entries:
+        run_id = entry.name
+        dir_str = entry.path
+        if os.path.isfile(os.path.join(dir_str, ".superseded.json")):
             continue
-        if not files and (run_id in corpus or (run_dir / ".integrated.json").exists()):
-            continue
+        delta_paths = [
+            os.path.join(dir_str, name)
+            for name in TREE_DELTA_NAMES
+            if os.path.isfile(os.path.join(dir_str, name))
+        ]
+        if not delta_paths:
+            if os.path.exists(os.path.join(dir_str, ".integrated.json")) or in_corpus(run_id):
+                continue
+        run_dir = Path(dir_str)
+        files = [Path(p) for p in delta_paths]
         hold = receipt_status(run_dir, files[0] if files else None)
         if len(files) > 1:
             hold = "multiple proposal files"
         elif hold == "matched":
             continue
-        elif files and run_id in corpus and not hold:
+        elif files and not hold and in_corpus(run_id):
             hold = "referenced without a matching receipt"
         if files and hold != "multiple proposal files":
             try:
                 content = json.loads(files[0].read_text(encoding="utf-8"))
                 integrity.validate_shape(content)
+                report_path = run_dir / "report.md"
                 report_text = (
-                    (run_dir / "report.md").read_text(encoding="utf-8", errors="replace")
-                    if (run_dir / "report.md").is_file()
+                    report_path.read_text(encoding="utf-8", errors="replace")
+                    if report_path.is_file()
                     else ""
                 )
                 if not hold and integrity.consequential(content, report_text):
@@ -842,8 +911,7 @@ def find_unintegrated_runs(root=ROOT, *, include_merged_phantoms=False):
         if hold and include_merged_phantoms:
             unintegrated.append({"run_id": run_id, "hold": hold})
             continue
-        from genealogy_harness.config import contributions_media_dir as _contributions_media_dir
-        prov = root / _contributions_media_dir(root) / run_id / "provenance.json"
+        prov = media_root / run_id / "provenance.json"
         evidence_count = 0
         if prov.is_file():
             try:
@@ -851,34 +919,32 @@ def find_unintegrated_runs(root=ROOT, *, include_merged_phantoms=False):
                 evidence_count = len(pdata["files"] if isinstance(pdata, dict) else pdata)
             except (ValueError, KeyError):
                 pass
-        has_report = (run_dir / "report.md").is_file()
+        has_report = os.path.isfile(os.path.join(dir_str, "report.md"))
         already_merged_phantom = False
-        if not hold and head_ctx is not None and not has_report and evidence_count == 0:
-            _bb, pids, sids, sh, stu, ch = head_ctx
-            for fn in TREE_DELTA_NAMES:
-                df = run_dir / fn
-                if df.is_file():
-                    try:
-                        ddata = json.loads(df.read_text(encoding="utf-8"))
-                        if _bb.is_delta_already_merged_in_head(
-                            ddata,
-                            existing_pids=pids,
-                            existing_sids=sids,
-                            head_src_hashes=sh,
-                            head_src_tu_hashes=stu,
-                            head_cov_hashes=ch,
-                        ):
-                            already_merged_phantom = True
-                    except (OSError, ValueError):
-                        pass
-                    break
+        if not hold and not include_merged_phantoms and not has_report and evidence_count == 0 and files:
+            ctx = _get_head_ctx()
+            if ctx is not None:
+                _bb, pids, sids, sh, stu, ch = ctx
+                try:
+                    ddata = json.loads(files[0].read_text(encoding="utf-8"))
+                    if _bb.is_delta_already_merged_in_head(
+                        ddata,
+                        existing_pids=pids,
+                        existing_sids=sids,
+                        head_src_hashes=sh,
+                        head_src_tu_hashes=stu,
+                        head_cov_hashes=ch,
+                    ):
+                        already_merged_phantom = True
+                except (OSError, ValueError):
+                    pass
         if already_merged_phantom and not include_merged_phantoms:
             continue
         unintegrated.append({
             "run_id": run_id,
             "has_report": has_report,
             "hold": hold,
-            "has_second_reading": (run_dir / "second-reading.md").is_file(),
+            "has_second_reading": os.path.isfile(os.path.join(dir_str, "second-reading.md")),
             "evidence_count": evidence_count,
         })
     return unintegrated
