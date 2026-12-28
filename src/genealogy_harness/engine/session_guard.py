@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 from datetime import datetime, timedelta, timezone
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -17,6 +18,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import threading
 import urllib.error
 import urllib.request
 from typing import Any
@@ -120,7 +122,9 @@ def parse_pmset_batt(raw: str) -> dict[str, Any]:
         on_ac = False
     m_pct = _BATT_PCT_RE.search(text)
     pct = int(m_pct.group(1)) if m_pct else None
-    charging = "charging" in lower and "discharging" not in lower
+    charging = (
+        "; charging;" in lower or lower.endswith("; charging")
+    ) and "not charging" not in lower and "discharging" not in lower
     warning: str | None = None
     if on_ac is False:
         pct_s = f" ({pct}%)" if pct is not None else ""
@@ -166,9 +170,10 @@ def log_downtime(
         raise ValueError(
             f"Invalid downtime cause {cause!r} (allowed: {', '.join(sorted(VALID_DOWNTIME_CAUSES))})"
         )
-    mins = round(float(minutes), 2)
-    if mins < 0:
-        raise ValueError("minutes must be >= 0")
+    mins_raw = float(minutes)
+    if not math.isfinite(mins_raw) or mins_raw < 0:
+        raise ValueError("minutes must be a finite number >= 0")
+    mins = round(mins_raw, 2)
     sdir = Path(state_dir) if state_dir is not None else default_state_dir()
     sdir.mkdir(parents=True, exist_ok=True)
     lock_path = sdir / ".downtime.lock"
@@ -210,11 +215,18 @@ def downtime_summary(
                 row = json.loads(line)
             except ValueError:
                 continue
+            if not isinstance(row, dict):
+                continue
             ts = _parse_iso(row.get("ts_utc"))
             if ts is not None and ts < cutoff:
                 continue
             cause = str(row.get("cause") or "other").strip().lower()
-            mins = float(row.get("minutes") or 0.0)
+            try:
+                mins = float(row.get("minutes") or 0.0)
+            except (TypeError, ValueError):
+                continue
+            if not math.isfinite(mins) or mins < 0:
+                continue
             bucket = by_cause.setdefault(cause, {"events": 0, "minutes": 0.0})
             bucket["events"] += 1
             bucket["minutes"] = round(bucket["minutes"] + mins, 2)
@@ -234,12 +246,61 @@ def downtime_summary(
     }
 
 
+def _process_identity(pid: int) -> tuple[str, str] | None:
+    """Return `(lstart, basename_comm)` for `pid` on POSIX, or None if unreadable/not running."""
+    if pid <= 0 or not _pid_is_alive(pid):
+        return None
+    ps_bin = "/bin/ps" if Path("/bin/ps").is_file() else shutil.which("ps")
+    if not ps_bin:
+        return None
+    try:
+        proc = subprocess.run(
+            [ps_bin, "-o", "lstart=,comm=", "-p", str(pid)],
+            capture_output=True,
+            text=True,
+            timeout=2,
+            check=False,
+        )
+        line = (proc.stdout or "").strip()
+        if proc.returncode != 0 or not line:
+            return None
+        # `lstart` is 5 space-separated fields on macOS/BSD (`Mon Dec 28 19:00:00 2026`), followed by comm
+        parts = line.split(None, 5)
+        if len(parts) < 6:
+            return None
+        lstart = " ".join(parts[:5])
+        comm = Path(parts[5].strip()).name.lower()
+        return lstart, comm
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def _matches_recorded_caffeinate(raw: dict[str, Any]) -> bool:
+    """Verify the PID in `awake.json` is still the exact `caffeinate` process we spawned."""
+    pid = int(raw.get("caffeinate_pid") or 0)
+    if pid <= 0 or not _pid_is_alive(pid):
+        return False
+    rec_lstart = str(raw.get("caffeinate_lstart") or "").strip()
+    rec_comm = str(raw.get("caffeinate_comm") or "caffeinate").strip().lower()
+    ident = _process_identity(pid)
+    if ident is None:
+        # Fallback only if `ps` is unavailable AND no recorded lstart exists (e.g., mocked tests)
+        return not rec_lstart
+    live_lstart, live_comm = ident
+    if live_comm != rec_comm:
+        return False
+    if rec_lstart and live_lstart != rec_lstart:
+        return False
+    return True
+
+
 def awake_status(
     *,
     state_dir: Path | None = None,
     now: datetime | None = None,
+    prune: bool = True,
 ) -> dict[str, Any]:
-    """Return current sleep-guard status, pruning any dead/stale state file."""
+    """Return current sleep-guard status; pass `prune=False` for strictly non-mutating reads."""
     sdir = Path(state_dir) if state_dir is not None else default_state_dir()
     state_file = sdir / "awake.json"
     now_dt = now or datetime.now(timezone.utc)
@@ -255,14 +316,22 @@ def awake_status(
         }
     pid = int(raw.get("caffeinate_pid") or 0)
     expires_dt = _parse_iso(raw.get("expires_utc"))
-    alive = pid > 0 and _pid_is_alive(pid)
+    alive = _matches_recorded_caffeinate(raw)
     expired = expires_dt is not None and expires_dt <= now_dt
     if not alive or expired:
-        state_file.unlink(missing_ok=True)
+        cleaned = False
+        if prune:
+            lock_path = sdir / ".awake.lock"
+            sdir.mkdir(parents=True, exist_ok=True)
+            with _exclusive_lock(lock_path):
+                cur = _read_json(state_file)
+                if cur and cur.get("caffeinate_pid") == raw.get("caffeinate_pid") and cur.get("started_utc") == raw.get("started_utc"):
+                    state_file.unlink(missing_ok=True)
+                    cleaned = True
         return {
             "active": False,
             "supported": supported,
-            "cleaned_stale": True,
+            "cleaned_stale": cleaned,
             "power": pwr,
             "state_file": str(state_file),
         }
@@ -294,7 +363,7 @@ def start_awake(
     now: datetime | None = None,
 ) -> dict[str, Any]:
     """Ensure a single macOS `caffeinate -dims` assertion is active for up to `max_hours`."""
-    if max_hours <= 0:
+    if not math.isfinite(float(max_hours)) or max_hours <= 0:
         raise ValueError("max_hours must be > 0")
     sdir = Path(state_dir) if state_dir is not None else default_state_dir()
     sdir.mkdir(parents=True, exist_ok=True)
@@ -303,7 +372,7 @@ def start_awake(
     now_dt = now or datetime.now(timezone.utc)
     pwr = power_status()
 
-    if require_ac and pwr.get("on_ac") is False:
+    if require_ac and pwr.get("on_ac") is not True:
         return {
             "active": False,
             "supported": _caffeinate_path() is not None,
@@ -322,20 +391,36 @@ def start_awake(
             "state_file": str(state_file),
         }
 
+    fg_proc: subprocess.Popen[Any] | None = None
+    fg_record: dict[str, Any] | None = None
     with _exclusive_lock(lock_path):
-        existing = awake_status(state_dir=sdir, now=now_dt)
-        if existing.get("active"):
+        existing = awake_status(state_dir=sdir, now=now_dt, prune=False)
+        req_minutes = round(float(max_hours) * 60.0, 1)
+        existing_rem = existing.get("remaining_minutes")
+        if existing.get("active") and (existing_rem is None or float(existing_rem) >= req_minutes - 5.0):
             existing["already_running"] = True
             return existing
+        if existing.get("active"):
+            # Replace an expiring guard whose remaining window is shorter than requested.
+            old_raw = _read_json(state_file)
+            old_pid = int(old_raw.get("caffeinate_pid") or 0)
+            if old_pid > 0 and _matches_recorded_caffeinate(old_raw):
+                try:
+                    os.kill(old_pid, signal.SIGTERM)
+                except OSError:
+                    pass
 
         max_seconds = max(60, int(round(float(max_hours) * 3600.0)))
         expires_dt = now_dt + timedelta(seconds=max_seconds)
         cmd = [caff, "-dims", "-t", str(max_seconds)]
 
         if foreground:
-            proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL)
-            record = {
-                "caffeinate_pid": proc.pid,
+            fg_proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL)
+            ident = _process_identity(fg_proc.pid)
+            fg_record = {
+                "caffeinate_pid": fg_proc.pid,
+                "caffeinate_lstart": ident[0] if ident else "",
+                "caffeinate_comm": ident[1] if ident else "caffeinate",
                 "parent_pid": os.getpid(),
                 "run_id": run_id,
                 "started_utc": now_dt.isoformat(timespec="seconds"),
@@ -343,63 +428,80 @@ def start_awake(
                 "max_hours": round(float(max_hours), 2),
                 "mode": "foreground",
             }
+            _atomic_write_json(state_file, fg_record)
+        else:
+            proc = subprocess.Popen(
+                cmd,
+                start_new_session=True,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            ident = _process_identity(proc.pid)
+            record = {
+                "caffeinate_pid": proc.pid,
+                "caffeinate_lstart": ident[0] if ident else "",
+                "caffeinate_comm": ident[1] if ident else "caffeinate",
+                "parent_pid": os.getpid(),
+                "run_id": run_id,
+                "started_utc": now_dt.isoformat(timespec="seconds"),
+                "expires_utc": expires_dt.isoformat(timespec="seconds"),
+                "max_hours": round(float(max_hours), 2),
+                "mode": "background",
+            }
             _atomic_write_json(state_file, record)
-
-            def _handle_sig(_signum: int, _frame: Any) -> None:
-                try:
-                    proc.terminate()
-                except OSError:
-                    pass
-
-            prev_term = signal.signal(signal.SIGTERM, _handle_sig)
-            prev_int = signal.signal(signal.SIGINT, _handle_sig)
-            try:
-                proc.wait()
-            finally:
-                signal.signal(signal.SIGTERM, prev_term)
-                signal.signal(signal.SIGINT, prev_int)
-                state_file.unlink(missing_ok=True)
             return {
-                "active": False,
+                "active": True,
                 "supported": True,
-                "stopped": True,
+                "already_running": False,
                 "caffeinate_pid": proc.pid,
                 "run_id": run_id,
+                "started_utc": record["started_utc"],
+                "expires_utc": record["expires_utc"],
+                "power": pwr,
                 "state_file": str(state_file),
             }
 
-        proc = subprocess.Popen(
-            cmd,
-            start_new_session=True,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
-        record = {
-            "caffeinate_pid": proc.pid,
-            "parent_pid": os.getpid(),
-            "run_id": run_id,
-            "started_utc": now_dt.isoformat(timespec="seconds"),
-            "expires_utc": expires_dt.isoformat(timespec="seconds"),
-            "max_hours": round(float(max_hours), 2),
-            "mode": "background",
-        }
-        _atomic_write_json(state_file, record)
-        return {
-            "active": True,
-            "supported": True,
-            "already_running": False,
-            "caffeinate_pid": proc.pid,
-            "run_id": run_id,
-            "started_utc": record["started_utc"],
-            "expires_utc": record["expires_utc"],
-            "power": pwr,
-            "state_file": str(state_file),
-        }
+    # Foreground wait happens OUTSIDE `.awake.lock` so `stop` and `status` never deadlock!
+    assert fg_proc is not None and fg_record is not None
+
+    def _handle_sig(_signum: int, _frame: Any) -> None:
+        try:
+            fg_proc.terminate()
+        except OSError:
+            pass
+
+    is_main = threading.current_thread() is threading.main_thread()
+    prev_term = signal.signal(signal.SIGTERM, _handle_sig) if is_main else None
+    prev_int = signal.signal(signal.SIGINT, _handle_sig) if is_main else None
+    try:
+        fg_proc.wait()
+    finally:
+        if is_main and prev_term is not None:
+            signal.signal(signal.SIGTERM, prev_term)
+        if is_main and prev_int is not None:
+            signal.signal(signal.SIGINT, prev_int)
+        with _exclusive_lock(lock_path):
+            cur = _read_json(state_file)
+            if (
+                cur
+                and cur.get("caffeinate_pid") == fg_record["caffeinate_pid"]
+                and cur.get("started_utc") == fg_record["started_utc"]
+            ):
+                state_file.unlink(missing_ok=True)
+    return {
+        "active": False,
+        "supported": True,
+        "stopped": True,
+        "caffeinate_pid": fg_proc.pid,
+        "run_id": run_id,
+        "power": pwr,
+        "state_file": str(state_file),
+    }
 
 
 def stop_awake(*, state_dir: Path | None = None) -> dict[str, Any]:
-    """Terminate any active sleep-guard `caffeinate` process and clear its state file."""
+    """Terminate any verified active sleep-guard `caffeinate` process and clear its state file."""
     sdir = Path(state_dir) if state_dir is not None else default_state_dir()
     sdir.mkdir(parents=True, exist_ok=True)
     lock_path = sdir / ".awake.lock"
@@ -408,17 +510,22 @@ def stop_awake(*, state_dir: Path | None = None) -> dict[str, Any]:
         raw = _read_json(state_file)
         pid = int(raw.get("caffeinate_pid") or 0)
         terminated = False
+        pid_mismatch = False
         if pid > 0 and _pid_is_alive(pid):
-            try:
-                os.kill(pid, signal.SIGTERM)
-                terminated = True
-            except OSError:
-                terminated = False
+            if _matches_recorded_caffeinate(raw):
+                try:
+                    os.kill(pid, signal.SIGTERM)
+                    terminated = True
+                except OSError:
+                    terminated = False
+            else:
+                pid_mismatch = True
         state_file.unlink(missing_ok=True)
         return {
             "active": False,
             "stopped": bool(raw),
             "terminated_pid": pid if terminated else None,
+            "skipped_pid_mismatch": pid_mismatch,
             "state_file": str(state_file),
         }
 
@@ -486,17 +593,23 @@ def _send_imessage(recipient: str, text: str) -> tuple[bool, str]:
         return False, str(exc)[:160]
 
 
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> Any:
+        return None
+
+
 def _send_ntfy(url: str, title: str, body: str) -> tuple[bool, str]:
-    if not (url.startswith("https://") or url.startswith("http://")):
-        return False, "invalid_ntfy_url"
+    if not url.startswith("https://"):
+        return False, "ntfy_requires_https"
     req = urllib.request.Request(
         url,
         data=body.encode("utf-8"),
         headers={"Title": title, "Priority": "high"},
         method="POST",
     )
+    opener = urllib.request.build_opener(_NoRedirectHandler())
     try:
-        with urllib.request.urlopen(req, timeout=5) as resp:
+        with opener.open(req, timeout=5) as resp:
             code = getattr(resp, "status", 200)
             return (200 <= int(code) < 300), f"http_{code}"
     except (OSError, urllib.error.URLError, ValueError) as exc:
@@ -537,12 +650,10 @@ def notify_auth_expired(
 
     display = (label or origin).strip()
     title = f"Portal login needed: {display}"
+    # Privacy rule: outbound alerts include ONLY portal label and canonical login URL (never free-form notes).
     parts = [f"{display} ({origin}) session expired."]
     if login_url:
         parts.append(f"Sign in: {login_url}")
-    clean_note = " ".join((note or "").split()).strip()
-    if clean_note:
-        parts.append(clean_note[:140])
     body = " ".join(parts)
 
     with _exclusive_lock(lock_path):

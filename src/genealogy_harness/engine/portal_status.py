@@ -289,6 +289,9 @@ DEFAULT_KEEPALIVE_IDLE_MINUTES: dict[str, float] = {
 }
 
 
+VALID_BROWSER_OWNERS: frozenset[str] = frozenset(BROWSER_FAMILY_ALIASES.values())
+
+
 def canonical_browser_family(owner_or_service: str | None) -> str:
     """Map an owner/service handle (e.g. 'agy-w1', 'codex-gander') to its browser profile family."""
     raw = (owner_or_service or "").strip().lower()
@@ -306,8 +309,11 @@ def _archive_root_for_status_path(path: Path) -> Path:
 
 
 def _local_portals_for_status_path(path: Path) -> dict[str, Any]:
-    """Load `.ledger/local/portals.json` scoped strictly to `path`'s archive root."""
-    archive_root = _archive_root_for_status_path(path)
+    """Load local portals.json (honoring GENEALOGY_LOCAL_STATE_DIR on the default archive while staying hermetic in temp tests)."""
+    resolved = shared_path(path)
+    if resolved == DEFAULT_PATH:
+        return _load_local_portals(ROOT)
+    archive_root = _archive_root_for_status_path(resolved)
     local_file = archive_root / ".ledger/local/portals.json"
     if not local_file.is_file():
         return {"schema_version": 1, "subscriptions": {}, "preferences": {}}
@@ -418,10 +424,19 @@ def evaluate_keepalive(
             skipped.append({"origin": origin, "reason": "cooldown_active"})
             continue
 
-        last_candidates = [_parse_iso(rec.get("checked_utc"))]
+        last_candidates = [_parse_iso(rec.get("last_browser_ok_utc"))]
         usage_log = rec.get("usage_log") if isinstance(rec.get("usage_log"), list) else []
-        if usage_log:
-            last_candidates.append(_parse_iso(usage_log[-1].get("ts_utc")))
+        for entry in reversed(usage_log):
+            if (
+                isinstance(entry, dict)
+                and entry.get("status") == "ok"
+                and not entry.get("ignored_transition")
+                and str(entry.get("client") or "browser") == "browser"
+            ):
+                last_candidates.append(_parse_iso(entry.get("ts_utc")))
+                break
+        if not any(last_candidates):
+            last_candidates.append(_parse_iso(rec.get("checked_utc")))
         last_dt = max((dt for dt in last_candidates if dt is not None), default=None)
         if last_dt is None:
             skipped.append({"origin": origin, "reason": "never_checked"})
@@ -447,8 +462,9 @@ def evaluate_keepalive(
                 "threshold_minutes": thresh,
                 "browser_owner": owner_fam,
                 "action": (
-                    f"Reload {url} once in the {owner_tag} browser (0 searches), then run "
-                    f"`python3 tools/portal_status.py record-usage {origin} --queries 0 --owner <run> --status ok --note keepalive`"
+                    f"Reserve a metered slot (`start-session {origin} --owner <run> --queries 1`), "
+                    f"reload {url} once in the {owner_tag} browser (0 searches), then run "
+                    f"`record-usage {origin} --queries 0 --owner <run> --session-id <sid> --status ok --note keepalive`"
                 ),
             }
         )
@@ -516,8 +532,12 @@ def auth_preflight(
         }
         ttl_hours = float(rec.get("ttl_hours", 6.0) or 6.0)
         eff_stale_ok = ttl_hours if stale_ok_hours is None else float(stale_ok_hours)
-        if eff_status in {"turnstile", "cooldown", "down", "rate_limited"}:
-            entry["cooldown_until_utc"] = eval_row.get("cooldown_until_utc") or rec.get("cooldown_until_utc")
+        cd_raw = eval_row.get("cooldown_until_utc") or rec.get("cooldown_until_utc")
+        cd_dt = _parse_iso(cd_raw)
+        if eff_status in {"turnstile", "cooldown", "down", "rate_limited"} or (
+            eff_status == "blocked" and cd_dt is not None and cd_dt > now_dt
+        ):
+            entry["cooldown_until_utc"] = cd_raw
             entry["action"] = "Wait for the portal cooldown or availability to change"
             deferred.append(entry)
         elif eff_status == "turnstile_recheck":
@@ -1285,13 +1305,15 @@ def evaluate_budget(
     }
 
     reasons: list[str] = []
-    if client == "browser" and expected_browser_owner and not force_owner:
+    if client == "browser" and expected_browser_owner and not force_owner and (owner or "").strip():
         req_family = canonical_browser_family(owner)
-        if req_family and req_family != expected_browser_owner:
+        if req_family != expected_browser_owner:
+            req_label = req_family or "unrecognized"
             reasons.append(
                 f"browser_owner_mismatch: '{origin}' browser session is owned by '{expected_browser_owner}' "
-                f"(requested by '{req_family}' via owner='{owner}'); refusing cross-browser login to prevent "
-                "session invalidation (use cli_open or pass --force-owner to intentionally transfer)"
+                f"(requested by '{req_label}' via owner='{owner}'); refusing cross-browser or unrecognized "
+                "owner login to prevent session invalidation (use cli_open, prefix owner with the owning "
+                "service, or pass --force-owner to intentionally transfer)"
             )
     cooldown_dt = _parse_iso(rec.get("cooldown_until_utc"))
     raw_status = rec.get("status", "unknown")
@@ -1328,6 +1350,12 @@ def evaluate_budget(
     # released the slot yields 1 turn instead of monopolizing back-to-back sessions.
     req_service = _service_of_owner(owner)
     wait_queue = _prune_wait_queue(rec.get("wait_queue"), now)
+    if client == "browser" and expected_browser_owner:
+        wait_queue = [
+            w
+            for w in wait_queue
+            if canonical_browser_family(w.get("owner") or w.get("service")) == expected_browser_owner
+        ]
     if not active_held and req_service and wait_queue:
         last_svc = str(rec.get("last_owner_service") or _service_of_owner(rec.get("last_owner"))).strip()
         last_rel = _parse_iso(rec.get("last_released_utc"))
@@ -1567,7 +1595,7 @@ def record_usage(
 ) -> dict:
     """Log query count, release active_session lock, and apply mandatory session or 429 cooldown."""
     with _portal_status_lock(path):
-        return _record_usage_unlocked(
+        out_rec, pending_notify = _record_usage_unlocked(
             origin_or_url,
             queries,
             owner=owner,
@@ -1579,6 +1607,19 @@ def record_usage(
             client=client,
             session_id=session_id,
         )
+    if pending_notify is not None:
+        notif_origin, notif_note, notif_now = pending_notify
+        notif_res = _maybe_notify_auth_expired(notif_origin, note=notif_note, path=path, now=notif_now)
+        if notif_res is not None:
+            out_rec["notification"] = notif_res
+            if notif_res.get("sent"):
+                with _portal_status_lock(path):
+                    data = load_status(path)
+                    rec = data.get("portals", {}).get(notif_origin)
+                    if isinstance(rec, dict) and rec.get("status") == "auth_expired":
+                        rec["auth_alert_sent_utc"] = notif_now.isoformat(timespec="seconds")
+                        save_status(data, path)
+    return out_rec
 
 
 def _record_usage_unlocked(
@@ -1592,7 +1633,7 @@ def _record_usage_unlocked(
     site_wide: bool = False,
     client: str = "browser",
     session_id: str = "",
-) -> dict:
+) -> tuple[dict, tuple[str, str, datetime] | None]:
     if status not in VALID_STATUSES:
         raise ValueError(f"Invalid portal status '{status}' (allowed: {', '.join(sorted(VALID_STATUSES))})")
     if client not in VALID_CLIENTS:
@@ -1616,6 +1657,7 @@ def _record_usage_unlocked(
     }
     data = load_status(path)
     prev_exists = origin in data.get("portals", {})
+    previous_status = (data.get("portals", {}).get(origin) or {}).get("status")
     rec = data.setdefault("portals", {}).setdefault(
         origin,
         {
@@ -1666,7 +1708,7 @@ def _record_usage_unlocked(
         }
         if stale and active and not active_expired:
             out["active_session_owner"] = active.get("owner", "")
-        return out
+        return out, None
     # 1) Never let a CLI/terminal HTTP 403 poison real browser_portal access
     is_cli_403 = status == "blocked" and not site_wide and (
         client == "cli" or bool(_CLI_403_NOTE_RE.search(note or ""))
@@ -1703,7 +1745,7 @@ def _record_usage_unlocked(
             "usage_last_24h": last_24h,
             "cooldown_until_utc": rec.get("cooldown_until_utc"),
             "note": rec.get("cli_note", ""),
-        }
+        }, None
 
     # 2) Never let an isolated/private signed-out browser overwrite a live signed-in Hub browser's 'ok' status
     if client == "private_browser" and status == "auth_expired" and rec.get("status") == "ok":
@@ -1732,7 +1774,7 @@ def _record_usage_unlocked(
             "usage_last_24h": last_24h,
             "cooldown_until_utc": rec.get("cooldown_until_utc"),
             "note": rec.get("private_browser_note", ""),
-        }
+        }, None
 
     if queries > 0 or status != "ok":
         usage_log.append(
@@ -1741,13 +1783,16 @@ def _record_usage_unlocked(
                 "queries": queries,
                 "owner": owner,
                 "status": status,
+                "client": client,
                 "note": note,
             }
         )
     rec["usage_log"] = usage_log
-    previous_status = rec.get("status")
     rec["status"] = status
     rec["checked_utc"] = now.isoformat(timespec="seconds")
+    if status == "ok" and client == "browser":
+        rec["last_browser_ok_utc"] = now.isoformat(timespec="seconds")
+        rec.pop("auth_alert_sent_utc", None)
     if note or status == "turnstile":
         rec["note"] = note or "Security challenge reported during the portal session."
     elif previous_status == "turnstile" and status == "ok":
@@ -1827,11 +1872,15 @@ def _record_usage_unlocked(
             out_rec["consecutive_turnstile_hits"] = int(rec.get("consecutive_turnstile_hits", 1) or 1)
             if origin in CANONICAL_RECHECK_URLS:
                 out_rec["canonical_recheck_url"] = CANONICAL_RECHECK_URLS[origin]
-    if rec["status"] == "auth_expired" and client == "browser" and not stale and previous_status != "auth_expired":
-        notif_res = _maybe_notify_auth_expired(origin, note=rec.get("note", ""), path=path, now=now)
-        if notif_res is not None:
-            out_rec["notification"] = notif_res
-    return out_rec
+    pending_notify: tuple[str, str, datetime] | None = None
+    if (
+        rec["status"] == "auth_expired"
+        and client == "browser"
+        and not stale
+        and (previous_status != "auth_expired" or not rec.get("auth_alert_sent_utc"))
+    ):
+        pending_notify = (origin, rec.get("note", ""), now)
+    return out_rec, pending_notify
 
 
 def clear_cooldown(
@@ -1850,6 +1899,8 @@ def clear_cooldown(
         rec["status"] = "ok"
         rec["ttl_hours"] = ttl_hours
         rec["checked_utc"] = now.isoformat(timespec="seconds")
+        rec["last_browser_ok_utc"] = now.isoformat(timespec="seconds")
+        rec.pop("auth_alert_sent_utc", None)
         rec["consecutive_turnstile_hits"] = 0
         rec["consecutive_down_hits"] = 0
         rec["consecutive_429_hits"] = 0
@@ -1997,9 +2048,16 @@ def set_portal(
             rec.pop("cooldown_until_utc", None)
         data["portals"][canon] = rec
         save_status(data, path)
-        if status == "auth_expired" and prev.get("status") != "auth_expired":
-            _maybe_notify_auth_expired(canon, note=rec.get("note", ""), path=path, now=now_dt)
-        return rec
+    if status == "auth_expired" and (prev.get("status") != "auth_expired" or not prev.get("auth_alert_sent_utc")):
+        notif_res = _maybe_notify_auth_expired(canon, note=rec.get("note", ""), path=path, now=now_dt)
+        if notif_res and notif_res.get("sent"):
+            with _portal_status_lock(path):
+                data2 = load_status(path)
+                r2 = data2.get("portals", {}).get(canon)
+                if isinstance(r2, dict) and r2.get("status") == "auth_expired":
+                    r2["auth_alert_sent_utc"] = now_dt.isoformat(timespec="seconds")
+                    save_status(data2, path)
+    return rec
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -2188,7 +2246,11 @@ def main(argv: list[str] | None = None) -> int:
                 if "=" not in spec:
                     raise ValueError(f"Invalid --portal-owner {spec!r}; expected ORIGIN=FAMILY")
                 raw_o, raw_f = spec.split("=", 1)
-                fam = canonical_browser_family(raw_f) or raw_f.strip().lower()
+                fam = canonical_browser_family(raw_f)
+                if not fam or fam not in VALID_BROWSER_OWNERS:
+                    raise ValueError(
+                        f"Invalid browser owner family {raw_f!r} (allowed: {', '.join(sorted(VALID_BROWSER_OWNERS))})"
+                    )
                 owners[normalize_origin(raw_o)] = fam
             prefs["portal_browser_owners"] = owners
         if args.keepalive_minutes:
@@ -2236,7 +2298,14 @@ def main(argv: list[str] | None = None) -> int:
             subs[canon] = entry
         portals_file.write_text(json.dumps(local_data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
         if args.json:
-            print(json.dumps({"path": str(portals_file), "config": local_data}, indent=2, ensure_ascii=False))
+            redacted = json.loads(json.dumps(local_data))
+            rn = (redacted.get("preferences") or {}).get("notifications")
+            if isinstance(rn, dict):
+                if rn.get("imessage_to"):
+                    rn["imessage_to"] = "[redacted]"
+                if rn.get("ntfy_url"):
+                    rn["ntfy_url"] = "[redacted]"
+            print(json.dumps({"path": str(portals_file), "config": redacted}, indent=2, ensure_ascii=False))
         else:
             print(f"Updated local portal config: {portals_file}")
             print(f"  browser_mode  : {prefs.get('browser_mode', 'auto')}")

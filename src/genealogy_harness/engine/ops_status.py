@@ -14,14 +14,19 @@ from datetime import date, datetime, timedelta, timezone
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import math
 import os
 from pathlib import Path
 import re
+import signal
+import subprocess
 import sys
 import threading
 import time
 from typing import Any
 from urllib.parse import parse_qs, urlparse
+import urllib.error
+import urllib.request
 from uuid import uuid4
 
 from genealogy_harness.config import (
@@ -35,7 +40,9 @@ from genealogy_harness.filelock import exclusive_lock as _exclusive_lock
 
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8787
+LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 HEARTBEAT_REL = Path(".cache") / "run-status.json"
+SERVER_STATE_REL = Path(".cache") / "ops-status" / "server.json"
 STALE_HEARTBEAT_MINUTES = 20.0
 VALID_PHASES = frozenset({
     "preflight",
@@ -52,8 +59,13 @@ _STOP_REASON_RE = re.compile(r"stop:\s*(.+?)\)(?:\*\*|:|\s*$)", re.I)
 _WAVES_RE = re.compile(r"(\d+)\s+waves?\b", re.I)
 
 
-def _safe_run_id(run_id: str) -> str:
-    return _SAFE_RUN_ID_RE.sub("-", (run_id or "").strip()).strip("-")
+def _safe_run_id(run_id: str | None) -> str:
+    """Normalize run IDs identically to `tools/run_summary.py._safe_run_id`."""
+    raw = (run_id or "").strip()
+    if not raw:
+        return ""
+    cleaned = _SAFE_RUN_ID_RE.sub("_", raw).strip(".")
+    return cleaned or ""
 
 
 def _parse_iso(raw: str | None) -> datetime | None:
@@ -120,12 +132,14 @@ def write_heartbeat(
     wave: int | None = None,
     started_utc: str | None = None,
     planned_end_utc: str | None = None,
-    waiting_on_user: str | None = None,
+    waiting_on_user: str | list[str] | None = None,
     clear_waiting: bool = False,
     next_step: str | None = None,
     note: str | None = None,
     updated_by: str = "",
     terminal_outcome: str | None = None,
+    preserve_run_id: bool = False,
+    only_if_active: bool = False,
     now: datetime | None = None,
 ) -> dict[str, Any]:
     """Atomically write/merge `.cache/run-status.json` for coordinator phase & liveness tracking."""
@@ -143,7 +157,14 @@ def write_heartbeat(
     with _exclusive_lock(lock_file):
         prev, _ = _read_json_safe(hb_file)
         prev = prev or {}
-        eff_run = (run_id or "").strip() or str(prev.get("run_id") or "").strip()
+        if only_if_active and str(prev.get("phase") or "").strip().lower() in {"completed", "idle"}:
+            return prev
+
+        prev_run = str(prev.get("run_id") or "").strip()
+        if preserve_run_id and prev_run:
+            eff_run = prev_run
+        else:
+            eff_run = (run_id or "").strip() or prev_run
         if not eff_run:
             cur_file = root / ".cache/current-run"
             if cur_file.is_file():
@@ -153,7 +174,7 @@ def write_heartbeat(
                     eff_run = ""
 
         # Reset run-scoped fields when starting a brand-new run_id
-        same_run = bool(eff_run and eff_run == str(prev.get("run_id") or "").strip())
+        same_run = bool(eff_run and eff_run == prev_run)
         state: dict[str, Any] = dict(prev) if same_run else {}
         state["schema_version"] = 1
         state["run_id"] = eff_run
@@ -173,7 +194,11 @@ def write_heartbeat(
         if clear_waiting:
             state["waiting_on_user"] = None
         elif waiting_on_user is not None:
-            state["waiting_on_user"] = waiting_on_user.strip() or None
+            if isinstance(waiting_on_user, (list, tuple)):
+                joined = " · ".join(str(x).strip() for x in waiting_on_user if str(x).strip())
+                state["waiting_on_user"] = joined or None
+            else:
+                state["waiting_on_user"] = str(waiting_on_user).strip() or None
         if next_step is not None:
             state["next_step"] = next_step.strip() or None
         if note is not None:
@@ -241,7 +266,62 @@ def _parse_run_notes(path: Path) -> list[dict[str, Any]]:
     return [notes[nid] for nid in order if nid not in retracted and notes[nid].get("text")]
 
 
-def _summarize_archived_report(run_id: str, path: Path) -> dict[str, Any] | None:
+def _extract_perspective_lines(
+    cur: dict[str, Any],
+    configured_perspectives: list[dict[str, Any]],
+) -> tuple[str, Any, str, Any]:
+    """Bind primary perspective labels to their exact percentages via perspective IDs (never dict key order)."""
+    label_a, label_b = "Line A", "Line B"
+    pct_a: Any = None
+    pct_b: Any = None
+    persp_map = cur.get("perspectives") if isinstance(cur.get("perspectives"), dict) else {}
+
+    def _pct_from_entry(entry: Any) -> Any:
+        if isinstance(entry, dict):
+            for k in ("closed_pct", "online_closed_pct", "pct"):
+                if entry.get(k) is not None:
+                    return entry[k]
+        elif isinstance(entry, (int, float)):
+            return entry
+        return None
+
+    primary = [p for p in configured_perspectives if isinstance(p, dict) and p.get("id")]
+    if len(primary) >= 1:
+        label_a = str(primary[0].get("label") or label_a)
+        pct_a = _pct_from_entry(persp_map.get(str(primary[0]["id"])))
+    if len(primary) >= 2:
+        label_b = str(primary[1].get("label") or label_b)
+        pct_b = _pct_from_entry(persp_map.get(str(primary[1]["id"])))
+
+    if pct_a is None or pct_b is None:
+        by_prefix: dict[str, Any] = {}
+        ordered_vals: list[Any] = []
+        for k, v in cur.items():
+            if k.endswith("_closed_pct") and k != "combined_closed_pct" and v is not None:
+                by_prefix[k[: -len("_closed_pct")].lower()] = v
+                ordered_vals.append(v)
+        if pct_a is None:
+            for cand in (label_a.lower(), label_a.lower()[:4], "line_a"):
+                if cand in by_prefix:
+                    pct_a = by_prefix[cand]
+                    break
+            if pct_a is None and ordered_vals:
+                pct_a = ordered_vals[0]
+        if pct_b is None:
+            for cand in (label_b.lower(), label_b.lower()[:4], "line_b"):
+                if cand in by_prefix:
+                    pct_b = by_prefix[cand]
+                    break
+            if pct_b is None and len(ordered_vals) > 1:
+                pct_b = ordered_vals[1]
+    return label_a, pct_a, label_b, pct_b
+
+
+def _summarize_archived_report(
+    run_id: str,
+    path: Path,
+    configured_perspectives: list[dict[str, Any]] | None = None,
+) -> dict[str, Any] | None:
     data, err = _read_json_safe(path)
     if not data or err:
         return None
@@ -262,6 +342,7 @@ def _summarize_archived_report(run_id: str, path: Path) -> dict[str, Any] | None
         except ValueError:
             waves = None
 
+    label_a, pct_a, label_b, pct_b = _extract_perspective_lines(cur, configured_perspectives or [])
     return {
         "run_id": run_id,
         "ts_utc": cur.get("captured_utc") or datetime.fromtimestamp(path.stat().st_mtime, tz=timezone.utc).isoformat(timespec="seconds"),
@@ -276,15 +357,10 @@ def _summarize_archived_report(run_id: str, path: Path) -> dict[str, Any] | None
         "active_hours": data.get("active_hours"),
         "headline_metrics": {
             "combined_pct": cur.get("combined_closed_pct"),
-            "line_a_pct": next(
-                (v for k, v in cur.items() if k.endswith("_closed_pct") and k != "combined_closed_pct"),
-                None,
-            ),
-            "line_b_pct": (
-                [v for k, v in cur.items() if k.endswith("_closed_pct") and k != "combined_closed_pct"][1]
-                if len([v for k, v in cur.items() if k.endswith("_closed_pct") and k != "combined_closed_pct"]) > 1
-                else None
-            ),
+            "label_a": label_a,
+            "line_a_pct": pct_a,
+            "label_b": label_b,
+            "line_b_pct": pct_b,
             "direct_bio_ancestors": cur.get("direct_ancestors"),
             "bio_delta": deltas.get("direct_ancestors", 0),
             "total_delta": deltas.get("people", 0),
@@ -317,13 +393,17 @@ def _velocity_range(vel_path: Path) -> dict[str, Any]:
                 row = json.loads(line)
             except ValueError:
                 continue
-            r = row.get("resolved_per_hour")
-            if r is None or float(r) <= 0:
-                r = row.get("leaves_per_hour")
-            try:
-                val = float(r)
-            except (TypeError, ValueError):
+            if not isinstance(row, dict):
                 continue
+            val = 0.0
+            for key in ("resolved_per_hour", "leaves_per_hour"):
+                try:
+                    cand = float(row.get(key))
+                except (TypeError, ValueError):
+                    continue
+                if math.isfinite(cand) and cand > 0:
+                    val = cand
+                    break
             if val > 0:
                 rates.append(val)
     except OSError:
@@ -343,27 +423,64 @@ def _velocity_range(vel_path: Path) -> dict[str, Any]:
 
 
 class OpsStatusCollector:
-    """Thread-safe, mtime- and TTL-cached read-only aggregator for the Operations Status Page."""
+    """Thread-safe, mtime- and stale-while-revalidate cached read-only aggregator for the Operations Status Page."""
 
     def __init__(self, archive_root: Path | None = None) -> None:
         self.archive_root = Path(archive_root).resolve() if archive_root is not None else _resolve_archive_root()
         self._lock = threading.Lock()
-        self._bb_cache: tuple[tuple[tuple[int, int] | None, tuple[int, int] | None] | None, Any, float] = (None, None, 0.0)
+        self._bb_refresh_lock = threading.Lock()
+        self._queue_refresh_lock = threading.Lock()
+        self._burn_refresh_lock = threading.Lock()
+        self._power_refresh_lock = threading.Lock()
+        self._providers_refresh_lock = threading.Lock()
+        self._refreshing: set[str] = set()
+        self._bb_cache: tuple[tuple[Any, ...] | None, Any, float] = (None, None, 0.0)
         self._queue_cache: tuple[float, dict[str, Any]] = (0.0, {})
         self._tree_counts_cache: tuple[tuple[Any, ...], dict[str, int]] = ((), {})
         self._burn_cache: tuple[float, dict[str, dict[str, Any]]] = (0.0, {})
+        self._power_cache: tuple[float, dict[str, Any]] = (0.0, {})
+        self._providers_cache: tuple[float, dict[str, Any]] = (0.0, {})
+
+    def _trigger_bg_refresh(self, key: str, fn: Any) -> None:
+        with self._lock:
+            if key in self._refreshing:
+                return
+            self._refreshing.add(key)
+
+        def _worker() -> None:
+            try:
+                fn()
+            finally:
+                with self._lock:
+                    self._refreshing.discard(key)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _readonly_blackboard_candidates(self) -> list[Path]:
+        """Compute blackboard replay paths strictly read-only (never touches `.cache` or writes probe files)."""
+        cdir = blackboard.git_common_dir(self.archive_root)
+        candidates = [
+            cdir / "nexus-blackboard.jsonl",
+            cdir.parent / ".cache/nexus-blackboard.jsonl",
+            self.archive_root / ".cache/nexus-blackboard.jsonl",
+        ]
+        seen: set[Path] = set()
+        out: list[Path] = []
+        for p in candidates:
+            rp = p.resolve()
+            if rp not in seen:
+                seen.add(rp)
+                out.append(rp)
+        return out
 
     def _get_blackboard(self, now_ts: float) -> tuple[Any | None, dict[str, Any]]:
-        bb_path, _ = blackboard.blackboard_paths(self.archive_root)
-        fallback_path = self.archive_root / ".cache/nexus-blackboard.jsonl"
-        sig_primary = _file_sig(bb_path)
-        sig_fallback = _file_sig(fallback_path) if fallback_path != bb_path else None
-        sig = (sig_primary, sig_fallback)
-        mtimes = [s[0] / 1e9 for s in (sig_primary, sig_fallback) if s is not None]
+        cand_paths = self._readonly_blackboard_candidates()
+        sigs = tuple(_file_sig(p) for p in cand_paths)
+        mtimes = [s[0] / 1e9 for s in sigs if s is not None]
         src_age = (now_ts - max(mtimes)) if mtimes else None
         with self._lock:
             cached_sig, cached_state, _ = self._bb_cache
-            if (sig_primary is not None or sig_fallback is not None) and sig == cached_sig and cached_state is not None:
+            if any(s is not None for s in sigs) and sigs == cached_sig and cached_state is not None:
                 return cached_state, {
                     "name": "nexus-blackboard.jsonl",
                     "age_label": _format_age(src_age),
@@ -372,67 +489,124 @@ class OpsStatusCollector:
                     "cached": True,
                     "error": None,
                 }
-        try:
-            state = blackboard.load_state(self.archive_root)
+        with self._bb_refresh_lock:
             with self._lock:
-                self._bb_cache = (sig, state, now_ts)
-            return state, {
-                "name": "nexus-blackboard.jsonl",
-                "age_label": _format_age(src_age),
-                "age_sec": round(src_age, 1) if src_age is not None else None,
-                "ok": True,
-                "cached": False,
-                "error": None,
-            }
-        except Exception as exc:
-            return None, {
-                "name": "nexus-blackboard.jsonl",
-                "age_label": _format_age(src_age),
-                "age_sec": round(src_age, 1) if src_age is not None else None,
-                "ok": False,
-                "cached": False,
-                "error": str(exc)[:120],
-            }
+                cached_sig, cached_state, _ = self._bb_cache
+                if any(s is not None for s in sigs) and sigs == cached_sig and cached_state is not None:
+                    return cached_state, {
+                        "name": "nexus-blackboard.jsonl",
+                        "age_label": _format_age(src_age),
+                        "age_sec": round(src_age, 1) if src_age is not None else None,
+                        "ok": True,
+                        "cached": True,
+                        "error": None,
+                    }
+            try:
+                state = blackboard.load_state(self.archive_root)
+                with self._lock:
+                    self._bb_cache = (sigs, state, now_ts)
+                return state, {
+                    "name": "nexus-blackboard.jsonl",
+                    "age_label": _format_age(src_age),
+                    "age_sec": round(src_age, 1) if src_age is not None else None,
+                    "ok": True,
+                    "cached": False,
+                    "error": None,
+                }
+            except Exception as exc:
+                return None, {
+                    "name": "nexus-blackboard.jsonl",
+                    "age_label": _format_age(src_age),
+                    "age_sec": round(src_age, 1) if src_age is not None else None,
+                    "ok": False,
+                    "cached": False,
+                    "error": str(exc)[:120],
+                }
+
+    def _compute_queue(self, now_ts: float) -> tuple[dict[str, Any], str | None]:
+        with self._queue_refresh_lock:
+            try:
+                plan = blackboard.build_live_occ_plan(self.archive_root)
+                payload = {
+                    "unintegrated_actionable": int(plan.get("active_pending_deltas") or 0),
+                    "held_for_review": int(plan.get("needs_blind_review_count") or 0),
+                    "held_total": int(plan.get("held_count") or 0),
+                    "singletons": int(plan.get("conflict_free_singleton_count") or 0),
+                    "source_age_sec": 0.0,
+                }
+                with self._lock:
+                    self._queue_cache = (time.time(), payload)
+                return payload, None
+            except Exception as exc:
+                return {"unintegrated_actionable": None, "held_for_review": None, "singletons": None, "source_age_sec": None}, str(exc)[:120]
 
     def _get_queue(self, now_ts: float, ttl_sec: float = 30.0) -> tuple[dict[str, Any], dict[str, Any]]:
         with self._lock:
             ts, cached = self._queue_cache
-            if cached and (now_ts - ts) < ttl_sec:
-                age = round(now_ts - ts, 1)
-                return dict(cached, source_age_sec=age), {
-                    "name": "contribution-queue",
-                    "age_label": _format_age(age),
-                    "ok": True,
-                    "cached": True,
-                    "error": None,
-                }
-        try:
-            plan = blackboard.build_live_occ_plan(self.archive_root)
-            actionable = int(plan.get("active_pending_deltas") or 0)
-            held = int(plan.get("needs_blind_review_count") or 0)
-            payload = {
-                "unintegrated_actionable": actionable,
-                "held_for_review": held,
-                "singletons": int(plan.get("conflict_free_singleton_count") or 0),
-                "source_age_sec": 0.0,
-            }
-            with self._lock:
-                self._queue_cache = (now_ts, payload)
-            return payload, {
+        if cached:
+            age = max(0.0, round(time.time() - ts, 1))
+            if age >= ttl_sec:
+                self._trigger_bg_refresh("queue", lambda: self._compute_queue(time.time()))
+            return dict(cached, source_age_sec=age), {
                 "name": "contribution-queue",
-                "age_label": "0s ago",
+                "age_label": _format_age(age),
                 "ok": True,
-                "cached": False,
+                "cached": True,
                 "error": None,
             }
-        except Exception as exc:
-            return {"unintegrated_actionable": None, "held_for_review": None, "source_age_sec": None}, {
-                "name": "contribution-queue",
-                "age_label": "error",
-                "ok": False,
-                "cached": False,
-                "error": str(exc)[:120],
-            }
+        payload, err = self._compute_queue(now_ts)
+        return payload, {
+            "name": "contribution-queue",
+            "age_label": "error" if err else "0s ago",
+            "ok": err is None,
+            "cached": False,
+            "error": err,
+        }
+
+    def _get_power(self, now_ts: float, ttl_sec: float = 15.0) -> dict[str, Any]:
+        with self._lock:
+            ts, cached = self._power_cache
+        if cached and (now_ts - ts) < ttl_sec:
+            return dict(cached)
+        with self._power_refresh_lock:
+            with self._lock:
+                ts, cached = self._power_cache
+                if cached and (now_ts - ts) < ttl_sec:
+                    return dict(cached)
+            pwr = session_guard.power_status()
+            with self._lock:
+                self._power_cache = (now_ts, pwr)
+            return dict(pwr)
+
+    def _get_provider_budgets(self, now_ts: float, ttl_sec: float = 30.0) -> dict[str, Any]:
+        with self._lock:
+            ts, cached = self._providers_cache
+        if cached and (now_ts - ts) < ttl_sec:
+            return dict(cached)
+        with self._providers_refresh_lock:
+            with self._lock:
+                ts, cached = self._providers_cache
+                if cached and (now_ts - ts) < ttl_sec:
+                    return dict(cached)
+            sb_eval: dict[str, Any] = {}
+            try:
+                from genealogy_harness.engine import sub_budget
+
+                sb_raw = sub_budget.evaluate_all_providers(
+                    archive_root=self.archive_root,
+                    offline=True,
+                    persist=False,
+                    codex_logged_in_override=(True, "ops_status_readonly"),
+                    claude_available_override=True,
+                    now_ts=now_ts,
+                )
+                raw_sb_provs = sb_raw.get("providers")
+                sb_eval = raw_sb_provs if isinstance(raw_sb_provs, dict) else sb_raw
+            except Exception:
+                sb_eval = {}
+            with self._lock:
+                self._providers_cache = (now_ts, sb_eval)
+            return dict(sb_eval)
 
     def _get_live_counts(self) -> dict[str, int]:
         tree_p = self.archive_root / "family/tree.json"
@@ -470,31 +644,37 @@ class OpsStatusCollector:
             self._tree_counts_cache = (sig, counts)
         return counts
 
+    def _compute_burn_5h(self) -> dict[str, dict[str, Any]]:
+        with self._burn_refresh_lock:
+            rollup: dict[str, dict[str, Any]] = {}
+            try:
+                from genealogy_harness.telemetry import burn
+
+                data = burn.collect_burn(window_hours=5.0)
+                for row in data.get("provider_totals") or []:
+                    prov = str(row.get("provider") or "").lower()
+                    if not prov:
+                        continue
+                    rollup[prov] = {
+                        "turns_5h": int(row.get("turns") or 0),
+                        "fresh_in_5h": int(row.get("fresh_input") or 0),
+                        "output_5h": int(row.get("output") or 0),
+                        "unsplit_5h": int(row.get("unsplit_total") or 0),
+                    }
+            except Exception:
+                rollup = {}
+            with self._lock:
+                self._burn_cache = (time.time(), rollup)
+            return rollup
+
     def _get_recent_burn_5h(self, now_ts: float, ttl_sec: float = 60.0) -> dict[str, dict[str, Any]]:
         with self._lock:
             ts, cached = self._burn_cache
-            if cached and (now_ts - ts) < ttl_sec:
-                return cached
-        rollup: dict[str, dict[str, Any]] = {}
-        try:
-            from genealogy_harness.telemetry import burn
-
-            data = burn.collect_burn(window_hours=5.0)
-            for row in data.get("provider_totals") or []:
-                prov = str(row.get("provider") or "").lower()
-                if not prov:
-                    continue
-                rollup[prov] = {
-                    "turns_5h": int(row.get("turns") or 0),
-                    "fresh_in_5h": int(row.get("fresh_input") or 0),
-                    "output_5h": int(row.get("output") or 0),
-                    "unsplit_5h": int(row.get("unsplit_total") or 0),
-                }
-        except Exception:
-            rollup = {}
-        with self._lock:
-            self._burn_cache = (now_ts, rollup)
-        return rollup
+        if cached:
+            if (time.time() - ts) >= ttl_sec:
+                self._trigger_bg_refresh("burn", self._compute_burn_5h)
+            return cached
+        return self._compute_burn_5h()
 
     def _recent_contributions(self, now_ts: float, limit: int = 8) -> list[dict[str, Any]]:
         croot = self.archive_root / "research/contributions"
@@ -532,15 +712,13 @@ class OpsStatusCollector:
         sources_meta: list[dict[str, Any]] = []
 
         # 0. Archive metadata + local portal config
-        label_a, label_b = "Line A", "Line B"
+        configured_perspectives: list[dict[str, Any]] = []
         try:
             arch_cfg = _load_archive_config(self.archive_root)
             arch_title = str((arch_cfg.get("archive") or {}).get("title") or "Family Archive")
-            persp = [p for p in (arch_cfg.get("perspectives") or []) if isinstance(p, dict) and p.get("label")]
-            if len(persp) >= 1:
-                label_a = str(persp[0]["label"])
-            if len(persp) >= 2:
-                label_b = str(persp[1]["label"])
+            configured_perspectives = [
+                p for p in (arch_cfg.get("perspectives") or []) if isinstance(p, dict) and p.get("id")
+            ]
         except Exception:
             arch_title = "Family Archive"
         local_cfg = _load_local_portals(self.archive_root)
@@ -561,14 +739,28 @@ class OpsStatusCollector:
             }
         )
         raw_portals = (ps_data or {}).get("portals") or {}
+        apf_error: str | None = None
         try:
             apf = portal_status.auth_preflight(path=ps_path, include_dna=False, now=now_dt)
-        except Exception:
+        except Exception as exc:
+            apf_error = str(exc)[:120]
             apf = {"action_required": [], "verify_live": [], "deferred": [], "ready": [], "keepalive_due": []}
         keepalive_origins = {str(k.get("origin")) for k in (apf.get("keepalive_due") or [])}
 
         portals_out: list[dict[str, Any]] = []
         banner_items: list[dict[str, Any]] = []
+        if ps_err or apf_error:
+            banner_items.append(
+                {
+                    "kind": "portal_data_error",
+                    "severity": "warning",
+                    "title": "Portal status unavailable",
+                    "detail": str(ps_err or apf_error),
+                    "url": "",
+                    "owner": "",
+                    "age_label": "now",
+                }
+            )
         for origin, label, login_url in portal_status.PRIORITY_AUTH_PORTALS:
             rec = raw_portals.get(origin) or {}
             pol = portal_status.get_rate_policy(origin) or {}
@@ -620,6 +812,9 @@ class OpsStatusCollector:
                 "blocked": "Access blocked",
             }
             browser_owner = portal_status.configured_browser_owner(origin, local_cfg)
+            aimd_scale = portal_status._aimd_scale(rec)
+            raw_hr_cap = pol.get("max_queries_per_hour")
+            eff_hr_cap = max(1, int(round(int(raw_hr_cap) * aimd_scale))) if raw_hr_cap else None
             portals_out.append(
                 {
                     "origin": origin,
@@ -634,25 +829,63 @@ class OpsStatusCollector:
                     "keepalive_due": origin in keepalive_origins,
                     "active_session": active_out,
                     "usage_last_hour": last_h,
-                    "max_queries_per_hour": pol.get("max_queries_per_hour"),
+                    "max_queries_per_hour": eff_hr_cap,
+                    "aimd_scale": aimd_scale,
                     "usage_last_24h": last_24h,
                     "max_queries_per_day": pol.get("max_queries_per_day"),
                 }
             )
 
-        # Confirmed priority login actions -> Top Action Banner
+        # Confirmed priority login/block actions -> Top Action Banner
         for row in apf.get("action_required") or []:
+            orig = str(row.get("origin") or "")
+            row_st = str(row.get("status") or "auth_expired")
+            owner_fam = portal_status.configured_browser_owner(orig, local_cfg) or str(local_prefs.get("browser_mode") or "browser")
+            if row_st == "blocked":
+                title_s = f"{row.get('label') or orig} access blocked"
+                detail_s = f"Check access state in {owner_fam} browser; other lanes continue automatically."
+            else:
+                title_s = f"{row.get('label') or orig} sign-in needed"
+                detail_s = f"Sign in inside {owner_fam} browser. Other lanes continue running automatically."
+            banner_items.append(
+                {
+                    "kind": row_st,
+                    "severity": "action",
+                    "title": title_s,
+                    "detail": detail_s,
+                    "url": str(row.get("login_url") or ""),
+                    "owner": owner_fam,
+                    "age_label": f"{row.get('checked_age_hours')}h ago" if row.get("checked_age_hours") is not None else "",
+                }
+            )
+        verify_live_rows = apf.get("verify_live") or []
+        auth_verify_rows = [r for r in verify_live_rows if str(r.get("status") or "") in {"auth_expired", "auth_recheck"}]
+        for row in auth_verify_rows:
             orig = str(row.get("origin") or "")
             owner_fam = portal_status.configured_browser_owner(orig, local_cfg) or str(local_prefs.get("browser_mode") or "browser")
             banner_items.append(
                 {
-                    "kind": str(row.get("status") or "auth_expired"),
+                    "kind": "auth_recheck",
                     "severity": "action",
-                    "title": f"{row.get('label') or orig} sign-in needed",
-                    "detail": f"Sign in inside {owner_fam} browser. Other lanes continue running automatically.",
+                    "title": f"{row.get('label') or orig} sign-in unverified",
+                    "detail": f"Previously signed out ({row.get('checked_age_hours')}h ago); verify or sign in inside {owner_fam} browser.",
                     "url": str(row.get("login_url") or ""),
                     "owner": owner_fam,
                     "age_label": f"{row.get('checked_age_hours')}h ago" if row.get("checked_age_hours") is not None else "",
+                }
+            )
+        other_verify = [r for r in verify_live_rows if r not in auth_verify_rows]
+        if other_verify:
+            labels = ", ".join(str(r.get("label") or r.get("origin")) for r in other_verify)
+            banner_items.append(
+                {
+                    "kind": "verify_live",
+                    "severity": "warning",
+                    "title": f"Portal check due ({len(other_verify)})",
+                    "detail": f"Needs a 1-probe live check before next browser wave: {labels}.",
+                    "url": str(other_verify[0].get("login_url") or ""),
+                    "owner": "",
+                    "age_label": "stale",
                 }
             )
 
@@ -755,7 +988,23 @@ class OpsStatusCollector:
                     }
                 )
 
-        run_active = phase not in {"completed", "idle"} and (any_active_portal or bool(active_leases_out) or (hb_age_min is not None and hb_age_min < 60.0))
+        def _belongs_to_run(tag: str) -> bool:
+            if not active_run_id:
+                return True
+            t = (tag or "").strip().lower()
+            rid = active_run_id.strip().lower()
+            return bool(t and (t == rid or t.startswith(rid) or rid in t))
+
+        matching_active_portal = any(
+            p["active_session"] is not None and _belongs_to_run(p["active_session"].get("owner", ""))
+            for p in portals_out
+        )
+        matching_leases = [l for l in active_leases_out if _belongs_to_run(l.get("run_id", ""))]
+        run_active = phase not in {"completed", "idle"} and (
+            matching_active_portal
+            or bool(matching_leases)
+            or (hb_age_min is not None and hb_age_min < 60.0)
+        )
         hb_stale = bool(run_active and hb_age_min is not None and hb_age_min >= STALE_HEARTBEAT_MINUTES)
         if hb_stale:
             banner_items.append(
@@ -783,7 +1032,7 @@ class OpsStatusCollector:
             )
 
         planned_dt = _parse_iso(timed_end_utc)
-        rem_min = round(max(0.0, (planned_dt - now_dt).total_seconds()) / 60.0, 1) if planned_dt else None
+        rem_min = round((planned_dt - now_dt).total_seconds() / 60.0, 1) if planned_dt else None
         elapsed_min = round(max(0.0, (now_dt - started_dt).total_seconds()) / 60.0, 1) if started_dt else None
 
         # Baseline deltas
@@ -802,9 +1051,11 @@ class OpsStatusCollector:
         sources_meta.append(queue_src)
         vel_out = _velocity_range(self.archive_root / ".cache/run-velocity.jsonl")
 
-        # 5. Sleep guard, power, downtime, and providers
-        sg_status = session_guard.awake_status(state_dir=self.archive_root / ".cache/session-guard", now=now_dt)
-        pwr = sg_status.get("power") or session_guard.power_status()
+        # 5. Sleep guard (strictly non-mutating prune=False), cached power, downtime, and cached providers
+        sg_status = session_guard.awake_status(
+            state_dir=self.archive_root / ".cache/session-guard", now=now_dt, prune=False
+        )
+        pwr = self._get_power(now_ts)
         if pwr.get("warning"):
             banner_items.append(
                 {
@@ -821,55 +1072,32 @@ class OpsStatusCollector:
 
         providers_out: list[dict[str, Any]] = []
         burn_5h = self._get_recent_burn_5h(now_ts)
-        try:
-            from genealogy_harness.engine import sub_budget
-
-            sb_raw = sub_budget.evaluate_all_providers(
-                archive_root=self.archive_root,
-                offline=True,
-                persist=False,
-                now_ts=now_ts,
+        sb_eval = self._get_provider_budgets(now_ts)
+        for pname in ("gemini", "claude", "codex"):
+            pinfo = sb_eval.get(pname) or {}
+            b = burn_5h.get(pname) or {}
+            providers_out.append(
+                {
+                    "name": pname,
+                    "status": str(pinfo.get("status") or "unknown"),
+                    "used_pct": pinfo.get("used_percent"),
+                    "resets_at": pinfo.get("resets_at_utc") or pinfo.get("resets_at"),
+                    "turns_5h": b.get("turns_5h"),
+                    "fresh_in_5h": b.get("fresh_in_5h"),
+                    "output_5h": b.get("output_5h"),
+                }
             )
-            raw_sb_provs = sb_raw.get("providers")
-            sb_eval: dict[str, Any] = raw_sb_provs if isinstance(raw_sb_provs, dict) else sb_raw
-            for pname in ("gemini", "claude", "codex"):
-                pinfo = sb_eval.get(pname) or {}
-                b = burn_5h.get(pname) or {}
-                providers_out.append(
-                    {
-                        "name": pname,
-                        "status": str(pinfo.get("status") or "unknown"),
-                        "used_pct": pinfo.get("used_percent"),
-                        "resets_at": pinfo.get("resets_at_utc") or pinfo.get("resets_at"),
-                        "turns_5h": b.get("turns_5h"),
-                        "fresh_in_5h": b.get("fresh_in_5h"),
-                        "output_5h": b.get("output_5h"),
-                    }
-                )
-        except Exception:
-            for pname in ("gemini", "claude", "codex"):
-                b = burn_5h.get(pname) or {}
-                providers_out.append(
-                    {
-                        "name": pname,
-                        "status": "unknown",
-                        "used_pct": None,
-                        "resets_at": None,
-                        "turns_5h": b.get("turns_5h"),
-                        "fresh_in_5h": b.get("fresh_in_5h"),
-                        "output_5h": b.get("output_5h"),
-                    }
-                )
 
-        # 6. Run results, live notes, and concluded closeout summary
+        # 6. Run results, live notes, and concluded closeout summary (index ALL summaries; show top 15 + selected)
         sum_dir = self.archive_root / ".cache/run-summaries"
         available_runs: list[dict[str, Any]] = []
         summary_paths: dict[str, Path] = {}
         if sum_dir.is_dir():
             cand_files = sorted(sum_dir.glob("*.json"), key=lambda p: p.stat().st_mtime, reverse=True)
+            for sf in cand_files:
+                summary_paths[sf.stem] = sf
             for sf in cand_files[:15]:
                 rid = sf.stem
-                summary_paths[rid] = sf
                 sdata, _ = _read_json_safe(sf)
                 ver = (sdata or {}).get("verdict") or {}
                 cur_s = (sdata or {}).get("current") or {}
@@ -883,9 +1111,29 @@ class OpsStatusCollector:
                     }
                 )
 
-        eff_selected = (selected_run or "").strip()
-        if eff_selected and _safe_run_id(eff_selected) in summary_paths:
-            eff_selected = _safe_run_id(eff_selected)
+        requested_run = (selected_run or "").strip()
+        if requested_run:
+            norm_req = _safe_run_id(requested_run)
+            if norm_req in summary_paths:
+                eff_selected = norm_req
+                if not any(r["run_id"] == norm_req for r in available_runs):
+                    sf = summary_paths[norm_req]
+                    sdata, _ = _read_json_safe(sf)
+                    ver = (sdata or {}).get("verdict") or {}
+                    cur_s = (sdata or {}).get("current") or {}
+                    available_runs.append(
+                        {
+                            "run_id": norm_req,
+                            "ts_utc": cur_s.get("captured_utc") or datetime.fromtimestamp(sf.stat().st_mtime, tz=timezone.utc).isoformat(timespec="seconds"),
+                            "grade": str(ver.get("grade") or ""),
+                            "verdict_label": str(ver.get("tier") or ""),
+                            "has_summary": True,
+                        }
+                    )
+            elif active_run_id and norm_req == _safe_run_id(active_run_id):
+                eff_selected = norm_req
+            else:
+                raise KeyError(f"Unknown run_id: {requested_run}")
         elif active_run_id and _safe_run_id(active_run_id) in summary_paths:
             eff_selected = _safe_run_id(active_run_id)
         elif active_run_id:
@@ -908,26 +1156,29 @@ class OpsStatusCollector:
             )
 
         selected_summary = (
-            _summarize_archived_report(eff_selected, summary_paths[eff_selected])
+            _summarize_archived_report(eff_selected, summary_paths[eff_selected], configured_perspectives)
             if eff_selected in summary_paths
             else None
         )
-        if selected_summary and isinstance(selected_summary.get("headline_metrics"), dict):
-            selected_summary["headline_metrics"]["label_a"] = label_a
-            selected_summary["headline_metrics"]["label_b"] = label_b
-        # If the active run already has a concluded summary, enrich baseline deltas from it
         if selected_summary and eff_selected == _safe_run_id(active_run_id):
             hm = selected_summary.get("headline_metrics") or {}
-            if deltas_out["bio_ancestors_delta"] is None and hm.get("bio_delta") is not None:
-                deltas_out["bio_ancestors_delta"] = hm["bio_delta"]
-            if deltas_out["people_delta"] is None and hm.get("total_delta") is not None:
-                deltas_out["people_delta"] = hm["total_delta"]
-            if deltas_out["ceilings_delta"] is None and hm.get("ceilings_delta") is not None:
-                deltas_out["ceilings_delta"] = hm["ceilings_delta"]
-            if deltas_out["originals_delta"] is None and hm.get("evidence_delta") is not None:
-                deltas_out["originals_delta"] = hm["evidence_delta"]
-            if deltas_out["portraits_delta"] is None and hm.get("portraits_delta") is not None:
-                deltas_out["portraits_delta"] = hm["portraits_delta"]
+            if phase in {"completed", "closeout"} and not run_active:
+                if selected_summary.get("elapsed_hours") is not None:
+                    elapsed_min = round(float(selected_summary["elapsed_hours"]) * 60.0, 1)
+                if timed_wave is None and selected_summary.get("waves") is not None:
+                    timed_wave = selected_summary["waves"]
+                deltas_out = {
+                    "available": True,
+                    "people_delta": hm.get("total_delta"),
+                    "bio_ancestors_delta": hm.get("bio_delta"),
+                    "ceilings_delta": hm.get("ceilings_delta"),
+                    "originals_delta": hm.get("evidence_delta"),
+                    "portraits_delta": hm.get("portraits_delta"),
+                    "sources_delta": None,
+                }
+            else:
+                if deltas_out["bio_ancestors_delta"] is None and hm.get("bio_delta") is not None:
+                    deltas_out["bio_ancestors_delta"] = hm["bio_delta"]
 
         live_notes = (
             _parse_run_notes(self.archive_root / ".cache/run-notes" / f"{eff_selected}.jsonl")
@@ -935,17 +1186,38 @@ class OpsStatusCollector:
             else []
         )
 
+        # Surface any failed sources as a warning so the banner never claims "all clear" over broken reads
+        failed_sources = [s["name"] for s in sources_meta if not s.get("ok")]
+        if failed_sources and not any(i["kind"] == "portal_data_error" for i in banner_items):
+            banner_items.append(
+                {
+                    "kind": "source_error",
+                    "severity": "warning",
+                    "title": f"Data source read error ({len(failed_sources)})",
+                    "detail": f"Could not read: {', '.join(failed_sources)}.",
+                    "url": "",
+                    "owner": "",
+                    "age_label": "now",
+                }
+            )
+
         # Finalize top banner verdict
-        has_action = any(i["severity"] == "action" for i in banner_items)
-        has_warn = any(i["severity"] == "warning" for i in banner_items)
-        if has_action:
+        action_items = [i for i in banner_items if i["severity"] == "action"]
+        warn_items = [i for i in banner_items if i["severity"] == "warning"]
+        if action_items:
             banner_state = "action_needed"
-            action_cnt = sum(1 for i in banner_items if i["severity"] == "action")
-            banner_headline = f"{action_cnt} portal action{'s' if action_cnt != 1 else ''} waiting for you"
+            if len(action_items) == 1:
+                banner_headline = action_items[0]["title"]
+            else:
+                kinds = {i["kind"] for i in action_items}
+                if kinds <= {"auth_expired", "auth_recheck", "blocked"}:
+                    banner_headline = f"{len(action_items)} portal items need attention"
+                else:
+                    banner_headline = f"{len(action_items)} items need your attention"
             banner_subline = "All other portals and open-archive workers keep running automatically."
-        elif has_warn:
+        elif warn_items:
             banner_state = "warning"
-            warn_cnt = sum(1 for i in banner_items if i["severity"] == "warning")
+            warn_cnt = len(warn_items)
             banner_headline = f"{warn_cnt} non-blocking warning{'s' if warn_cnt != 1 else ''}"
             banner_subline = "Active research continues; review the notice below when convenient."
         else:
@@ -954,7 +1226,10 @@ class OpsStatusCollector:
             if run_active:
                 banner_subline = "Priority portals are healthy or in automatic cooldown; active run is moving."
             elif selected_summary:
-                banner_subline = f"Latest run ({eff_selected}) concluded cleanly; full results are below."
+                v_grade = selected_summary.get("verdict_grade") or ""
+                v_lbl = selected_summary.get("verdict_label") or "completed"
+                v_tag = f"({v_lbl} {v_grade})".strip() if (v_lbl or v_grade) else ""
+                banner_subline = f"Latest run {eff_selected} finished {v_tag}; full results are below."
             else:
                 banner_subline = "Priority portals are healthy or in automatic cooldown."
 
@@ -1032,13 +1307,40 @@ def render_html() -> str:
     return ops_status_ui.STATUS_PAGE_HTML
 
 
+def _allowed_host_headers(host: str, port: int) -> set[str]:
+    norm_host = (host or DEFAULT_HOST).strip().lower()
+    allowed: set[str] = set()
+    if norm_host in LOOPBACK_HOSTS:
+        for h in ("127.0.0.1", "localhost", "[::1]"):
+            allowed.add(f"{h}:{port}")
+            if port == 80:
+                allowed.add(h)
+    else:
+        allowed.add(f"{norm_host}:{port}")
+        if port == 80:
+            allowed.add(norm_host)
+    return allowed
+
+
 def make_server(
     archive_root: Path | None = None,
     *,
     host: str = DEFAULT_HOST,
     port: int = DEFAULT_PORT,
+    allow_remote: bool = False,
+    auth_token: str = "",
 ) -> ThreadingHTTPServer:
+    norm_host = (host or DEFAULT_HOST).strip().lower()
+    eff_token = (auth_token or os.environ.get("OPS_STATUS_AUTH_TOKEN") or "").strip()
+    if norm_host not in LOOPBACK_HOSTS:
+        if not allow_remote or not eff_token:
+            raise ValueError(
+                "Non-loopback host binding requires --allow-remote AND a non-empty --auth-token "
+                "(or OPS_STATUS_AUTH_TOKEN) to protect private archive telemetry."
+            )
+
     collector = OpsStatusCollector(archive_root)
+    server_holder: list[ThreadingHTTPServer] = []
 
     class _Handler(BaseHTTPRequestHandler):
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
@@ -1050,28 +1352,187 @@ def make_server(
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store, max-age=0")
             self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Content-Security-Policy", "frame-ancestors 'none'")
             self.end_headers()
             self.wfile.write(body)
 
-        def do_GET(self) -> None:  # noqa: N802
-            parsed = urlparse(self.path)
-            route = parsed.path.rstrip("/") or "/"
-            if route == "/":
-                self._send_bytes(render_html().encode("utf-8"), "text/html; charset=utf-8")
-                return
-            if route == "/api/status":
-                qs = parse_qs(parsed.query)
-                sel = (qs.get("run") or [""])[0].strip() or None
-                payload = collector.collect(selected_run=sel)
-                raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-                self._send_bytes(raw, "application/json; charset=utf-8")
-                return
-            if route == "/health":
-                self._send_bytes(b'{"ok":true}', "application/json; charset=utf-8")
-                return
-            self._send_bytes(b'{"error":"not_found"}', "application/json; charset=utf-8", status=HTTPStatus.NOT_FOUND)
+        def _check_access(self) -> bool:
+            bound_port = server_holder[0].server_address[1] if server_holder else int(port)
+            allowed = _allowed_host_headers(norm_host, bound_port)
+            req_host = (self.headers.get("Host") or "").strip().lower()
+            if req_host not in allowed:
+                self._send_bytes(b'{"error":"forbidden_host"}', "application/json; charset=utf-8", status=HTTPStatus.FORBIDDEN)
+                return False
+            if eff_token:
+                auth_hdr = (self.headers.get("Authorization") or "").strip()
+                if auth_hdr != f"Bearer {eff_token}":
+                    self._send_bytes(b'{"error":"unauthorized"}', "application/json; charset=utf-8", status=HTTPStatus.UNAUTHORIZED)
+                    return False
+            return True
 
-    return ThreadingHTTPServer((host, int(port)), _Handler)
+        def do_GET(self) -> None:  # noqa: N802
+            try:
+                if not self._check_access():
+                    return
+                parsed = urlparse(self.path)
+                route = parsed.path.rstrip("/") or "/"
+                if route == "/":
+                    self._send_bytes(render_html().encode("utf-8"), "text/html; charset=utf-8")
+                    return
+                if route == "/api/status":
+                    qs = parse_qs(parsed.query)
+                    sel = (qs.get("run") or [""])[0].strip() or None
+                    try:
+                        payload = collector.collect(selected_run=sel)
+                    except KeyError as exc:
+                        err = json.dumps({"error": "unknown_run", "detail": str(exc)}).encode("utf-8")
+                        self._send_bytes(err, "application/json; charset=utf-8", status=HTTPStatus.NOT_FOUND)
+                        return
+                    raw = json.dumps(payload, ensure_ascii=False, allow_nan=False).encode("utf-8")
+                    self._send_bytes(raw, "application/json; charset=utf-8")
+                    return
+                if route == "/health":
+                    self._send_bytes(b'{"ok":true}', "application/json; charset=utf-8")
+                    return
+                self._send_bytes(b'{"error":"not_found"}', "application/json; charset=utf-8", status=HTTPStatus.NOT_FOUND)
+            except Exception as exc:
+                err = json.dumps({"error": "internal_error", "detail": str(exc)[:160]}).encode("utf-8")
+                self._send_bytes(err, "application/json; charset=utf-8", status=HTTPStatus.INTERNAL_SERVER_ERROR)
+
+    srv = ThreadingHTTPServer((host, int(port)), _Handler)
+    server_holder.append(srv)
+    return srv
+
+
+def _health_ok(host: str, port: int, timeout: float = 0.75) -> bool:
+    url = f"http://{host}:{port}/health"
+    req = urllib.request.Request(url, headers={"Host": f"{host}:{port}"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            if resp.status != 200:
+                return False
+            data = json.loads(resp.read().decode("utf-8"))
+            return bool(isinstance(data, dict) and data.get("ok"))
+    except (OSError, urllib.error.URLError, ValueError):
+        return False
+
+
+def ensure_server(
+    archive_root: Path | None = None,
+    *,
+    host: str = DEFAULT_HOST,
+    port: int = DEFAULT_PORT,
+    wait_seconds: float = 3.0,
+) -> dict[str, Any]:
+    """Ensure a local read-only Operations Status Page is running on `host:port` (idempotent)."""
+    norm_host = (host or DEFAULT_HOST).strip().lower()
+    if norm_host not in LOOPBACK_HOSTS:
+        raise ValueError("ensure_server only supports loopback hosts (127.0.0.1, localhost, ::1)")
+    root = Path(archive_root).resolve() if archive_root is not None else _resolve_archive_root()
+    url = f"http://{norm_host}:{int(port)}/"
+    state_file = root / SERVER_STATE_REL
+    state_file.parent.mkdir(parents=True, exist_ok=True)
+    lock_file = state_file.parent / ".server.lock"
+
+    with _exclusive_lock(lock_file):
+        if _health_ok(norm_host, int(port)):
+            prev, _ = _read_json_safe(state_file)
+            return {
+                "ok": True,
+                "already_running": True,
+                "url": url,
+                "pid": (prev or {}).get("pid"),
+                "host": norm_host,
+                "port": int(port),
+            }
+        proc = subprocess.Popen(
+            [
+                sys.executable,
+                "-m",
+                "genealogy_harness.engine.ops_status",
+                "serve",
+                "--host",
+                norm_host,
+                "--port",
+                str(int(port)),
+                "--root",
+                str(root),
+            ],
+            start_new_session=True,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+
+        def _write_server_state() -> None:
+            ident = session_guard._process_identity(proc.pid)
+            rec = {
+                "pid": proc.pid,
+                "lstart": ident[0] if ident else "",
+                "comm": ident[1] if ident else "",
+                "host": norm_host,
+                "port": int(port),
+                "url": url,
+                "started_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            }
+            tmp = state_file.parent / f".{state_file.name}.{uuid4().hex}.tmp"
+            try:
+                tmp.write_text(json.dumps(rec, indent=2) + "\n", encoding="utf-8")
+                os.replace(tmp, state_file)
+            finally:
+                tmp.unlink(missing_ok=True)
+
+        _write_server_state()
+
+    deadline = time.monotonic() + max(0.5, float(wait_seconds))
+    while time.monotonic() < deadline:
+        if _health_ok(norm_host, int(port), timeout=0.5):
+            # Re-capture settled (lstart, comm) after exec completes so stop_server always matches.
+            with _exclusive_lock(lock_file):
+                _write_server_state()
+            return {
+                "ok": True,
+                "already_running": False,
+                "url": url,
+                "pid": proc.pid,
+                "host": norm_host,
+                "port": int(port),
+            }
+        time.sleep(0.1)
+    return {
+        "ok": False,
+        "already_running": False,
+        "url": url,
+        "pid": proc.pid,
+        "host": norm_host,
+        "port": int(port),
+        "error": "health_timeout",
+    }
+
+
+def stop_server(archive_root: Path | None = None) -> dict[str, Any]:
+    """Stop a background server launched by `ensure_server`, verifying PID identity before signaling."""
+    root = Path(archive_root).resolve() if archive_root is not None else _resolve_archive_root()
+    state_file = root / SERVER_STATE_REL
+    state_file.parent.mkdir(parents=True, exist_ok=True)
+    lock_file = state_file.parent / ".server.lock"
+    with _exclusive_lock(lock_file):
+        raw, _ = _read_json_safe(state_file)
+        raw = raw or {}
+        pid = int(raw.get("pid") or 0)
+        terminated = False
+        if pid > 0:
+            ident = session_guard._process_identity(pid)
+            rec_lstart = str(raw.get("lstart") or "").strip()
+            rec_comm = str(raw.get("comm") or "").strip().lower()
+            if ident is not None and (not rec_lstart or ident[0] == rec_lstart) and (not rec_comm or ident[1] == rec_comm):
+                try:
+                    os.kill(pid, signal.SIGTERM)
+                    terminated = True
+                except OSError:
+                    terminated = False
+        state_file.unlink(missing_ok=True)
+        return {"stopped": bool(raw), "terminated_pid": pid if terminated else None}
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1085,7 +1546,19 @@ def main(argv: list[str] | None = None) -> int:
     sv = sub.add_parser("serve", help="Run the local read-only Operations Status Page on 127.0.0.1")
     sv.add_argument("--host", default=DEFAULT_HOST)
     sv.add_argument("--port", type=int, default=DEFAULT_PORT)
+    sv.add_argument("--allow-remote", action="store_true", help="Permit binding to a non-loopback host (requires --auth-token)")
+    sv.add_argument("--auth-token", default="", help="Bearer token required when binding non-loopback")
     sv.add_argument("--root", type=Path, default=None)
+
+    en = sub.add_parser("ensure", help="Idempotently start the local status server in the background and print its URL")
+    en.add_argument("--host", default=DEFAULT_HOST)
+    en.add_argument("--port", type=int, default=DEFAULT_PORT)
+    en.add_argument("--root", type=Path, default=None)
+    en.add_argument("--json", action="store_true")
+
+    sp = sub.add_parser("stop", help="Stop a background Operations Status Page started by `ensure`")
+    sp.add_argument("--root", type=Path, default=None)
+    sp.add_argument("--json", action="store_true")
 
     sn = sub.add_parser("snapshot", help="Print a one-shot status summary or JSON snapshot")
     sn.add_argument("--run-id", default=None)
@@ -1147,8 +1620,36 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"  - {p['label']:15s}: {p['status_label']} ({p['checked_age_label']}) owner={p.get('browser_owner') or '-'}{act}")
         return 0
 
+    if args.command == "ensure":
+        res = ensure_server(args.root, host=args.host, port=args.port)
+        if args.json:
+            print(json.dumps(res, indent=2))
+        elif res.get("ok"):
+            tag = "already running" if res.get("already_running") else f"started pid={res.get('pid')}"
+            print(f"Operations Status Page ({tag}): {res['url']}")
+        else:
+            print(f"Operations Status Page failed to start: {res.get('error')}", file=sys.stderr)
+        return 0 if res.get("ok") else 1
+
+    if args.command == "stop":
+        res = stop_server(args.root)
+        if args.json:
+            print(json.dumps(res, indent=2))
+        else:
+            if res.get("terminated_pid"):
+                print(f"Operations Status Page STOPPED (pid={res['terminated_pid']})")
+            else:
+                print("Operations Status Page STOPPED (no active background server)")
+        return 0
+
     if args.command == "serve":
-        srv = make_server(args.root, host=args.host, port=args.port)
+        srv = make_server(
+            args.root,
+            host=args.host,
+            port=args.port,
+            allow_remote=args.allow_remote,
+            auth_token=args.auth_token,
+        )
         actual_port = srv.server_address[1]
         print(f"Operations Status Page listening at http://{args.host}:{actual_port}/ (read-only, outside site/)", flush=True)
         try:

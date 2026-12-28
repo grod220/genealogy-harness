@@ -3,13 +3,17 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+import io
 import json
+import math
 from pathlib import Path
 import tempfile
+import threading
+import time
 import unittest
 from unittest import mock
 
-from genealogy_harness.engine import portal_status, session_guard
+from genealogy_harness.engine import portal_status, session_guard, wave_ops
 
 
 class SingleBrowserOwnerAndKeepaliveTests(unittest.TestCase):
@@ -221,6 +225,7 @@ class SessionGuardUnitTests(unittest.TestCase):
             mock.patch.object(session_guard, "_caffeinate_path", return_value="/usr/bin/caffeinate"),
             mock.patch.object(session_guard, "power_status", return_value=ac_power),
             mock.patch.object(session_guard.subprocess, "Popen", return_value=fake_proc) as mocked_popen,
+            mock.patch.object(session_guard, "_process_identity", return_value=("Mon Dec 28 17:00:00 2026", "caffeinate")),
             mock.patch.object(session_guard, "_pid_is_alive", return_value=True),
             mock.patch.object(session_guard.os, "kill") as mocked_kill,
         ):
@@ -303,6 +308,252 @@ class SessionGuardUnitTests(unittest.TestCase):
         self.assertAlmostEqual(summary["by_cause"][0]["minutes"], 120.0)
         self.assertEqual(summary["by_cause"][1]["cause"], "login")
         self.assertAlmostEqual(summary["by_cause"][1]["minutes"], 45.0)
+
+    def test_foreground_awake_releases_lock_before_wait_so_stop_never_deadlocks(self) -> None:
+        started_wait = threading.Event()
+        release_wait = threading.Event()
+
+        class _FakeProc:
+            pid = 515151
+
+            def wait(self) -> int:
+                started_wait.set()
+                release_wait.wait(timeout=3.0)
+                return 0
+
+            def terminate(self) -> None:
+                release_wait.set()
+
+        ac_power = {"supported": True, "on_ac": True, "battery_pct": 100, "charging": False, "warning": None}
+        with (
+            mock.patch.object(session_guard, "_caffeinate_path", return_value="/usr/bin/caffeinate"),
+            mock.patch.object(session_guard, "power_status", return_value=ac_power),
+            mock.patch.object(session_guard.subprocess, "Popen", return_value=_FakeProc()),
+            mock.patch.object(session_guard, "_process_identity", return_value=("Mon Dec 28 17:00:00 2026", "caffeinate")),
+            mock.patch.object(session_guard, "_pid_is_alive", return_value=True),
+            mock.patch.object(session_guard.os, "kill", side_effect=lambda _pid, _sig: release_wait.set()),
+        ):
+            out: dict = {}
+
+            def _run_fg() -> None:
+                out["res"] = session_guard.start_awake(
+                    run_id="fg-test", max_hours=1.0, foreground=True, state_dir=self.sdir, now=self.now
+                )
+
+            th = threading.Thread(target=_run_fg, daemon=True)
+            th.start()
+            self.assertTrue(started_wait.wait(timeout=2.0))
+            # stop_awake MUST acquire .awake.lock immediately without deadlocking!
+            stopped = session_guard.stop_awake(state_dir=self.sdir)
+            th.join(timeout=2.0)
+            self.assertTrue(stopped["stopped"])
+            self.assertEqual(stopped["terminated_pid"], 515151)
+            self.assertFalse(th.is_alive())
+
+    def test_stop_awake_refuses_to_signal_reused_non_caffeinate_pid(self) -> None:
+        self.sdir.mkdir(parents=True, exist_ok=True)
+        (self.sdir / "awake.json").write_text(
+            json.dumps(
+                {
+                    "caffeinate_pid": 777777,
+                    "lstart": "Mon Dec 28 10:00:00 2026",
+                    "comm": "caffeinate",
+                    "run_id": "stale",
+                    "started_utc": self.now.isoformat(timespec="seconds"),
+                    "expires_utc": (self.now + timedelta(hours=2)).isoformat(timespec="seconds"),
+                }
+            ),
+            encoding="utf-8",
+        )
+        # Reused PID now belongs to an unrelated process (different comm & lstart)
+        with (
+            mock.patch.object(session_guard, "_pid_is_alive", return_value=True),
+            mock.patch.object(session_guard, "_process_identity", return_value=("Mon Dec 28 16:59:00 2026", "python3")),
+            mock.patch.object(session_guard.os, "kill") as mocked_kill,
+        ):
+            res = session_guard.stop_awake(state_dir=self.sdir)
+        self.assertTrue(res["stopped"])
+        self.assertIsNone(res["terminated_pid"])
+        mocked_kill.assert_not_called()
+
+    def test_start_awake_replaces_expiring_guard_when_longer_horizon_requested(self) -> None:
+        self.sdir.mkdir(parents=True, exist_ok=True)
+        (self.sdir / "awake.json").write_text(
+            json.dumps(
+                {
+                    "caffeinate_pid": 111111,
+                    "lstart": "Mon Dec 28 10:00:00 2026",
+                    "comm": "caffeinate",
+                    "run_id": "old-run",
+                    "started_utc": (self.now - timedelta(hours=15, minutes=55)).isoformat(timespec="seconds"),
+                    "expires_utc": (self.now + timedelta(minutes=5)).isoformat(timespec="seconds"),
+                }
+            ),
+            encoding="utf-8",
+        )
+        fake_new = mock.Mock(pid=222222)
+        ac_power = {"supported": True, "on_ac": True, "battery_pct": 100, "charging": False, "warning": None}
+        with (
+            mock.patch.object(session_guard, "_caffeinate_path", return_value="/usr/bin/caffeinate"),
+            mock.patch.object(session_guard, "power_status", return_value=ac_power),
+            mock.patch.object(session_guard, "_process_identity", return_value=("Mon Dec 28 10:00:00 2026", "caffeinate")),
+            mock.patch.object(session_guard, "_pid_is_alive", return_value=True),
+            mock.patch.object(session_guard.subprocess, "Popen", return_value=fake_new) as mocked_popen,
+            mock.patch.object(session_guard.os, "kill") as mocked_kill,
+        ):
+            r = session_guard.start_awake(run_id="new-long-run", max_hours=16.0, state_dir=self.sdir, now=self.now)
+        self.assertTrue(r["active"])
+        self.assertFalse(r["already_running"])
+        self.assertEqual(r["caffeinate_pid"], 222222)
+        mocked_kill.assert_called_once()
+        mocked_popen.assert_called_once()
+
+    def test_pmset_not_charging_and_require_ac_rejects_unknown_power(self) -> None:
+        not_chg = session_guard.parse_pmset_batt(
+            "Now drawing from 'AC Power'\n -InternalBattery-0\t80%; AC attached; not charging present: true\n"
+        )
+        self.assertTrue(not_chg["on_ac"])
+        self.assertFalse(not_chg["charging"])
+
+        unknown_pwr = {"supported": True, "on_ac": None, "battery_pct": None, "charging": False, "warning": None}
+        with (
+            mock.patch.object(session_guard, "_caffeinate_path", return_value="/usr/bin/caffeinate"),
+            mock.patch.object(session_guard, "power_status", return_value=unknown_pwr),
+        ):
+            res = session_guard.start_awake(run_id="unk", require_ac=True, state_dir=self.sdir, now=self.now)
+        self.assertFalse(res["active"])
+        self.assertEqual(res["reason"], "on_battery_ac_required")
+
+    def test_downtime_rejects_nan_inf_negative_and_ntfy_enforces_https_and_strips_note(self) -> None:
+        for bad in (-1.0, math.nan, math.inf, -math.inf):
+            with self.assertRaises(ValueError):
+                session_guard.log_downtime("login", bad, state_dir=self.sdir, now=self.now)
+
+        # Plain http:// ntfy_url must be rejected
+        ok_http, detail_http = session_guard._send_ntfy("http://ntfy.sh/test", "Title", "Body")
+        self.assertFalse(ok_http)
+        self.assertIn("https", detail_http)
+
+        # Outbound notification body must NOT leak private free-form `note`
+        captured: list[str] = []
+
+        def _fake_macos(_title: str, body: str) -> tuple[bool, str]:
+            captured.append(body)
+            return True, "ok"
+
+        with mock.patch.object(session_guard, "_send_macos_notification", side_effect=_fake_macos):
+            session_guard.notify_auth_expired(
+                "familysearch.org",
+                label="FamilySearch",
+                login_url="https://www.familysearch.org/en/search/",
+                note="SECRET_PRIVATE_ANCESTOR_DETAIL",
+                notifications_cfg={"enabled": True, "macos": True},
+                state_dir=self.sdir,
+                now=self.now,
+            )
+        self.assertEqual(len(captured), 1)
+        self.assertNotIn("SECRET_PRIVATE_ANCESTOR_DETAIL", captured[0])
+
+
+class PortalOwnerAndWaveCloseHardeningTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.archive_root = Path(self.tmp.name)
+        (self.archive_root / "project").mkdir(parents=True)
+        (self.archive_root / ".ledger/local").mkdir(parents=True)
+        (self.archive_root / ".git").mkdir(parents=True)
+        self.psp = self.archive_root / "project/portal-status.json"
+        self.psp.write_text(json.dumps({"schema_version": 1, "portals": {}}), encoding="utf-8")
+        self.local_cfg_path = self.archive_root / ".ledger/local/portals.json"
+        self.local_cfg_path.write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "subscriptions": {},
+                    "preferences": {
+                        "browser_mode": "antigravity",
+                        "enforce_single_browser_owner": True,
+                        "portal_browser_owners": {
+                            "archion.de": "antigravity",
+                            "ancestry.com": "codex",
+                        },
+                        "notifications": {
+                            "enabled": True,
+                            "macos": True,
+                            "imessage_to": "+15551234567",
+                            "ntfy_url": "https://ntfy.sh/private-topic-token",
+                        },
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        self.now = datetime(2026, 12, 28, 17, 0, 0, tzinfo=timezone.utc)
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def test_unrecognized_owner_fails_closed_and_blocked_portal_defers_verify_live(self) -> None:
+        portal_status.clear_cooldown("archion.de", path=self.psp, now=self.now)
+        # Unrecognized owner string like date-prefixed run_id must fail CLOSED when enforcement is on
+        chk = portal_status.evaluate_budget("archion.de", owner="2026-12-28-mystery", path=self.psp, now=self.now)
+        self.assertFalse(chk["allowed"])
+        self.assertTrue(any("unrecognized" in r or "browser_owner_mismatch" in r for r in chk["reasons"]))
+
+        # Blocked portal with active cooldown stays deferred in auth_preflight (not verify_live)
+        portal_status.record_usage(
+            "ancestry.com",
+            queries=1,
+            owner="codex-w1",
+            status="turnstile",
+            path=self.psp,
+            now=self.now,
+        )
+        apf = portal_status.auth_preflight(path=self.psp, now=self.now + timedelta(minutes=5))
+        self.assertNotIn("ancestry.com", [x["origin"] for x in apf["verify_live"]])
+        self.assertIn("ancestry.com", [x["origin"] for x in apf["deferred"]])
+
+    def test_first_ever_auth_expired_notifies_and_configure_redacts_secrets(self) -> None:
+        with mock.patch.object(session_guard, "_send_macos_notification", return_value=(True, "ok")) as mocked:
+            # Brand-new portal entry (not previously in portal-status.json) immediately expires -> MUST notify
+            res = portal_status.record_usage(
+                "familysearch.org",
+                queries=0,
+                owner="agy-first",
+                status="auth_expired",
+                client="browser",
+                path=self.psp,
+                now=self.now,
+            )
+        self.assertEqual(mocked.call_count, 1)
+        self.assertTrue(res["notification"]["sent"])
+
+        # configure --json must redact imessage_to and ntfy_url
+        buf = io.StringIO()
+        with (
+            mock.patch.dict("os.environ", {"GENEALOGY_LOCAL_STATE_DIR": str(self.archive_root / ".ledger/local")}),
+            mock.patch("sys.stdout", buf),
+        ):
+            rc = portal_status.main(["configure", "--json"])
+        self.assertEqual(rc, 0)
+        out = buf.getvalue()
+        self.assertNotIn("+15551234567", out)
+        self.assertNotIn("private-topic-token", out)
+        self.assertIn("[redacted]", out)
+
+    def test_wave_close_next_wave_uses_portal_owner_over_date_prefixed_run_id(self) -> None:
+        now_live = datetime.now(timezone.utc)
+        portal_status.clear_cooldown("archion.de", path=self.psp, now=now_live)
+        res = wave_ops.wave_close(
+            root=self.archive_root,
+            run_id="2026-12-28-wave-1",
+            portal_owner="agy-w1",
+            portal_status_path=self.psp,
+            next_origin="archion.de",
+            next_planned_queries=5,
+            next_run_id="2026-12-28-wave-2",
+        )
+        self.assertTrue(res["next_session"]["allowed"], msg=str(res))
 
 
 if __name__ == "__main__":

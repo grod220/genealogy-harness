@@ -442,7 +442,7 @@ def wave_close(
         if next_origin:
             sess = portal_status.start_session(
                 next_origin,
-                owner=next_owner or next_run_id or portal_owner or run_id,
+                owner=next_owner or portal_owner or next_run_id or run_id,
                 planned_queries=int(next_planned_queries),
                 ttl_minutes=int(next_ttl_minutes),
                 path=pstatus_path,
@@ -486,7 +486,7 @@ def wave_close(
                     result["ok"] = False
         finally:
             if next_origin and next_archival_id and not (nlease or {}).get("granted") and sess and sess.get("session_id"):
-                portal_status.cancel_session(next_origin, next_owner or next_run_id or portal_owner or run_id,
+                portal_status.cancel_session(next_origin, next_owner or portal_owner or next_run_id or run_id,
                                              sess["session_id"], pstatus_path)
                 result["next_session"].update(allowed=False, rolled_back=True)
         if result["ok"] and (next_origin or next_archival_id):
@@ -499,9 +499,10 @@ def wave_close(
 
         _ops_status.try_write_heartbeat(
             archive_root=archive_root,
-            run_id=next_run_id or run_id or None,
             phase="research" if (next_origin or next_archival_id) else "integrate",
             note=f"wave_close ({origin or next_origin or 'open'})",
+            preserve_run_id=True,
+            only_if_active=True,
             updated_by="wave_ops:wave_close",
         )
     except Exception:
