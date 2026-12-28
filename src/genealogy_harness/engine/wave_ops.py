@@ -438,6 +438,7 @@ def wave_close(
                 if cur.get("generation") != lease["lease"]["generation"]:
                     return dict(result, ok=False, reason="next lease expired or replaced")
             return dict(result, **opened)
+        sess: dict[str, Any] | None = None
         if next_origin:
             sess = portal_status.start_session(
                 next_origin,
@@ -484,7 +485,7 @@ def wave_close(
                 if not nlease.get("granted"):
                     result["ok"] = False
         finally:
-            if next_origin and next_archival_id and not (nlease or {}).get("granted"):
+            if next_origin and next_archival_id and not (nlease or {}).get("granted") and sess and sess.get("session_id"):
                 portal_status.cancel_session(next_origin, next_owner or next_run_id or portal_owner or run_id,
                                              sess["session_id"], pstatus_path)
                 result["next_session"].update(allowed=False, rolled_back=True)
@@ -492,6 +493,19 @@ def wave_close(
             ledger_state["reservation"] = reservation
             ledger_state["opened"] = {key: result[key] for key in ("next_session", "next_lease")}
             _save_ledger(ledger_state)
+
+    try:
+        from genealogy_harness.engine import ops_status as _ops_status
+
+        _ops_status.try_write_heartbeat(
+            archive_root=archive_root,
+            run_id=next_run_id or run_id or None,
+            phase="research" if (next_origin or next_archival_id) else "integrate",
+            note=f"wave_close ({origin or next_origin or 'open'})",
+            updated_by="wave_ops:wave_close",
+        )
+    except Exception:
+        pass
 
     return result
 
@@ -574,10 +588,13 @@ def main_wave_close(argv: list[str] | None = None) -> int:
     parser.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output")
     args = parser.parse_args(argv)
 
-    acquire_list = None
+    acquire_list: list[dict[str, Any]] | None = None
     if args.acquire_manifest:
         raw_acq = json.loads(Path(args.acquire_manifest).read_text(encoding="utf-8"))
-        acquire_list = raw_acq["files"] if isinstance(raw_acq, dict) and "files" in raw_acq else raw_acq
+        extracted = raw_acq["files"] if isinstance(raw_acq, dict) and "files" in raw_acq else raw_acq
+        if not isinstance(extracted, list):
+            raise ValueError("acquire-manifest must be a JSON list or an object with a 'files' list")
+        acquire_list = extracted
 
     stage_spec = None
     if args.stage_spec:

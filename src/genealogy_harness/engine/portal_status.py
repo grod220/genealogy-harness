@@ -1805,7 +1805,7 @@ def _record_usage_unlocked(
             else:
                 rec.pop("cooldown_until_utc", None)
 
-    if protected and (_parse_iso(rec.get("cooldown_until_utc")) or now) < cooldown:
+    if protected and cooldown is not None and (_parse_iso(rec.get("cooldown_until_utc")) or now) < cooldown:
         rec["cooldown_until_utc"] = cooldown.isoformat(timespec="seconds")
     save_status(data, path)
     last_hour, last_24h = _usage_totals(usage_log, now)
@@ -2128,7 +2128,7 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(res, indent=2, ensure_ascii=False))
         else:
             if res["action_required"]:
-                print("PORTAL AUTH PREFLIGHT — ACTION REQUIRED (flag to user immediately before starting run):")
+                print("PORTAL AUTH PREFLIGHT — NON-BLOCKING LOGIN NOTICE (skipped automatically while all other lanes run):")
                 for row in res["action_required"]:
                     note_bit = f" — {row['note'][:110]}" if row["note"] else ""
                     action = "LOGIN NEEDED" if row["status"] == "auth_expired" else "ACCESS BLOCKED"

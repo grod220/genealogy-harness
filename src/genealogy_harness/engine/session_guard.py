@@ -125,7 +125,7 @@ def parse_pmset_batt(raw: str) -> dict[str, Any]:
     if on_ac is False:
         pct_s = f" ({pct}%)" if pct is not None else ""
         warning = (
-            f"Laptop is on BATTERY power{pct_s} — `caffeinate -s` only prevents system sleep on AC power "
+            f"Laptop is on BATTERY power{pct_s} — caffeinate -s only prevents system sleep on AC power "
             "and cannot prevent a flat battery or lid-close sleep. Plug into AC power for unattended runs."
         )
     return {
@@ -546,8 +546,9 @@ def notify_auth_expired(
     body = " ".join(parts)
 
     with _exclusive_lock(lock_path):
-        state = _read_json(state_file)
-        last_map = state.get("last_sent_utc") if isinstance(state.get("last_sent_utc"), dict) else {}
+        state = _read_json(state_file) or {}
+        raw_last_map = state.get("last_sent_utc")
+        last_map: dict[str, Any] = raw_last_map if isinstance(raw_last_map, dict) else {}
         last_dt = _parse_iso(last_map.get(origin))
         if not force and last_dt is not None and (now_dt - last_dt) < timedelta(minutes=eff_cd):
             rem = round((timedelta(minutes=eff_cd) - (now_dt - last_dt)).total_seconds() / 60.0, 1)
