@@ -84,6 +84,7 @@ def http_get(url, timeout=45, retries=3, min_bytes=1, initial_delay=1.0, require
                 delay *= 2.0
                 continue
             raise
+    raise EmptyResponseError(f"Failed to fetch {url} after {retries + 1} attempts")
 
 
 def parse_page_spec(spec, max_page=None):
@@ -217,6 +218,8 @@ def extract_manifest_summary(ark_id, raw_manifest):
             svc = res.get("service") or {}
             if isinstance(svc, list) and svc:
                 svc = svc[0]
+            if not isinstance(svc, dict):
+                svc = {}
             service_url = svc.get("@id") or svc.get("id") or res.get("@id") or ""
         elif "items" in canvas:
             try:

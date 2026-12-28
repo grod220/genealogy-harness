@@ -353,7 +353,9 @@ def _windows_pid_is_alive(pid):
     wait_timeout = 0x00000102
     access_denied = 5
 
-    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    win_dll = getattr(ctypes, "WinDLL")
+    get_last_error = getattr(ctypes, "get_last_error")
+    kernel = win_dll("kernel32", use_last_error=True)
     kernel.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
     kernel.OpenProcess.restype = wintypes.HANDLE
     kernel.WaitForSingleObject.argtypes = (wintypes.HANDLE, wintypes.DWORD)
@@ -364,7 +366,7 @@ def _windows_pid_is_alive(pid):
     handle = kernel.OpenProcess(synchronize, False, pid)
     if not handle:
         # Avoid reclaiming a possibly live worker's claim if access is denied.
-        return ctypes.get_last_error() == access_denied
+        return get_last_error() == access_denied
     try:
         # A process handle becomes signaled on exit. Zero timeout never blocks.
         return kernel.WaitForSingleObject(handle, 0) == wait_timeout
@@ -1038,7 +1040,7 @@ def main():
         selected = all_tasks if args.all else active_tasks
         opp_by_id = {}
         try:
-            import opportunity
+            import opportunity  # type: ignore[import-not-found]
 
             ready_subset = [
                 t for t in selected

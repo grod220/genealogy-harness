@@ -16,6 +16,7 @@ from collections import defaultdict
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
+from functools import lru_cache
 import hashlib
 from uuid import uuid4
 from genealogy_harness.engine import integrity
@@ -595,14 +596,29 @@ _PLACE_STOPWORDS = frozenset({
 })
 
 
+_FOLD_NON_ALNUM_RE = re.compile(r"[^a-z0-9]+")
+_FOLD_DUP_RE = re.compile(r"(.)\1+")
+_PAREN_RE = re.compile(r"\([^)]*\)")
+_QUOTE_RE = re.compile(r'["“”\'‘’]')
+_NAME_SPLIT_RE = re.compile(r"[\s,;/]+")
+_PLACE_SPLIT_RE = re.compile(r"[^A-Za-zÀ-ÖØ-öø-ÿß]+")
+_COMBINING_DELETE_TABLE: dict[int, None] = {
+    cp: None for cp in range(0x0300, sys.maxunicode + 1) if unicodedata.combining(chr(cp))
+}
+
+
+@lru_cache(maxsize=65536)
 def _fold_token(raw: str) -> str:
-    s = raw.replace("ß", "s").replace("ẞ", "s").lower()
-    s = unicodedata.normalize("NFKD", s)
-    s = "".join(ch for ch in s if not unicodedata.combining(ch))
-    s = re.sub(r"[^a-z0-9]+", "", s)
+    if not raw:
+        return ""
+    if raw.isascii():
+        s = raw.lower()
+    else:
+        s = raw.replace("ß", "s").replace("ẞ", "s").lower()
+        s = unicodedata.normalize("NFKD", s).translate(_COMBINING_DELETE_TABLE)
+    s = _FOLD_NON_ALNUM_RE.sub("", s)
     # Collapse double consonants so Strauß/Strauss and Müller/Muller match cleanly.
-    s = re.sub(r"(.)\1+", r"\1", s)
-    return s
+    return _FOLD_DUP_RE.sub(r"\1", s)
 
 
 def _person_name_keys(person: dict[str, Any]) -> set[tuple[str, str]]:
@@ -615,10 +631,10 @@ def _person_name_keys(person: dict[str, Any]) -> set[tuple[str, str]]:
         if alias:
             raw_names.append(str(alias))
     for nm in raw_names:
-        cleaned = re.sub(r"\([^)]*\)", " ", nm)
-        cleaned = re.sub(r'["“”\'‘’]', " ", cleaned)
+        cleaned = _PAREN_RE.sub(" ", nm)
+        cleaned = _QUOTE_RE.sub(" ", cleaned)
         toks = []
-        for piece in re.split(r"[\s,;/]+", cleaned):
+        for piece in _NAME_SPLIT_RE.split(cleaned):
             ft = _fold_token(piece)
             if ft and len(ft) >= 2 and ft not in _NAME_IGNORE_TOKENS:
                 toks.append(ft)
@@ -643,7 +659,7 @@ def _person_place_tokens(person: dict[str, Any]) -> set[str]:
             parts.append(str(person[k])[:280])
     tokens: set[str] = set()
     for part in parts:
-        for piece in re.split(r"[^A-Za-zÀ-ÖØ-öø-ÿß]+", part):
+        for piece in _PLACE_SPLIT_RE.split(part):
             ft = _fold_token(piece)
             if len(ft) >= 4 and ft not in _PLACE_STOPWORDS:
                 tokens.add(ft)
@@ -905,14 +921,18 @@ def _read_git_head_json(root: Path, relpath: str) -> Any | None:
     return None
 
 
-def _load_head_state(root: Path = ROOT) -> tuple[set[str], set[str], list[dict[str, Any]], list[dict[str, Any]]]:
+def _load_head_state_with_people(
+    root: Path = ROOT,
+) -> tuple[set[str], set[str], list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
     pids: set[str] = set()
     sids: set[str] = set()
     sources: list[dict[str, Any]] = []
     coverage: list[dict[str, Any]] = []
+    people: list[dict[str, Any]] = []
     tdata = _read_git_head_json(root, "family/tree.json")
     if isinstance(tdata, dict):
-        pids = {str(p["id"]) for p in tdata.get("people", []) if isinstance(p, dict) and p.get("id")}
+        people = [p for p in tdata.get("people", []) if isinstance(p, dict) and p.get("id")]
+        pids = {str(p["id"]) for p in people}
     sdata = _read_git_head_json(root, "family/sources.json")
     if sdata is not None:
         sources = sdata.get("sources", []) if isinstance(sdata, dict) else sdata
@@ -920,6 +940,11 @@ def _load_head_state(root: Path = ROOT) -> tuple[set[str], set[str], list[dict[s
     cdata = _read_git_head_json(root, "project/search-coverage.json")
     if isinstance(cdata, dict):
         coverage = cdata.get("entries", [])
+    return pids, sids, sources, coverage, people
+
+
+def _load_head_state(root: Path = ROOT) -> tuple[set[str], set[str], list[dict[str, Any]], list[dict[str, Any]]]:
+    pids, sids, sources, coverage, _ = _load_head_state_with_people(root)
     return pids, sids, sources, coverage
 
 
@@ -934,8 +959,7 @@ def build_live_occ_plan(root: Path = ROOT) -> dict[str, Any]:
     """Scan unintegrated contribution deltas on disk and partition them via OCC."""
     from check_contribution import TREE_DELTA_NAMES, find_unintegrated_runs
 
-    pids, sids, sources, coverage = _load_head_state(root)
-    head_people = _load_head_people(root)
+    pids, sids, sources, coverage, head_people = _load_head_state_with_people(root)
     runs = find_unintegrated_runs(root, include_merged_phantoms=True)
     deltas: list[tuple[str, dict[str, Any]]] = []
     contrib_root = root / "research/contributions"

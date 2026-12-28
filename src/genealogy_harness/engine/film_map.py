@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import re
 import sys
+from typing import NoReturn
 import unicodedata
 from uuid import uuid4
 
@@ -270,7 +271,7 @@ def upsert_film(entry: dict, path: Path = DEFAULT_PATH) -> dict:
 
 
 class _HintArgumentParser(argparse.ArgumentParser):
-    def error(self, message: str) -> None:
+    def error(self, message: str) -> NoReturn:
         self.print_usage(sys.stderr)
         sys.stderr.write(
             f"{self.prog}: error: {message}\n"

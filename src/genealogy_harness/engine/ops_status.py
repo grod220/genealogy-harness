@@ -348,7 +348,7 @@ class OpsStatusCollector:
     def __init__(self, archive_root: Path | None = None) -> None:
         self.archive_root = Path(archive_root).resolve() if archive_root is not None else _resolve_archive_root()
         self._lock = threading.Lock()
-        self._bb_cache: tuple[tuple[int, int] | None, Any, float] = (None, None, 0.0)
+        self._bb_cache: tuple[tuple[tuple[int, int] | None, tuple[int, int] | None] | None, Any, float] = (None, None, 0.0)
         self._queue_cache: tuple[float, dict[str, Any]] = (0.0, {})
         self._tree_counts_cache: tuple[tuple[Any, ...], dict[str, int]] = ((), {})
         self._burn_cache: tuple[float, dict[str, dict[str, Any]]] = (0.0, {})
@@ -458,11 +458,13 @@ class OpsStatusCollector:
             counts["ceilings_count"] = len(entries or [])
         p_data, _ = _read_json_safe(port_p)
         if p_data:
-            plist = p_data.get("portraits") if isinstance(p_data.get("portraits"), list) else []
+            raw_plist = p_data.get("portraits")
+            plist = raw_plist if isinstance(raw_plist, list) else []
             counts["portraits_count"] = len(plist)
         e_data, _ = _read_json_safe(ev_p)
         if e_data:
-            files = e_data.get("files") if isinstance(e_data.get("files"), (dict, list)) else []
+            raw_files = e_data.get("files")
+            files = raw_files if isinstance(raw_files, (dict, list)) else []
             counts["evidence_files"] = len(files)
         with self._lock:
             self._tree_counts_cache = (sig, counts)
@@ -587,7 +589,8 @@ class OpsStatusCollector:
                 if (cd_dt is not None and cd_dt > now_dt)
                 else None
             )
-            usage_log = rec.get("usage_log") if isinstance(rec.get("usage_log"), list) else []
+            raw_usage_log = rec.get("usage_log")
+            usage_log: list[dict[str, Any]] = raw_usage_log if isinstance(raw_usage_log, list) else []
             last_h, last_24h = portal_status._usage_totals(usage_log, now_dt)
 
             active_raw = rec.get("active_session")
@@ -827,7 +830,8 @@ class OpsStatusCollector:
                 persist=False,
                 now_ts=now_ts,
             )
-            sb_eval = sb_raw.get("providers") if isinstance(sb_raw.get("providers"), dict) else sb_raw
+            raw_sb_provs = sb_raw.get("providers")
+            sb_eval: dict[str, Any] = raw_sb_provs if isinstance(raw_sb_provs, dict) else sb_raw
             for pname in ("gemini", "claude", "codex"):
                 pinfo = sb_eval.get(pname) or {}
                 b = burn_5h.get(pname) or {}

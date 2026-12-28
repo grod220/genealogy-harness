@@ -42,7 +42,10 @@ try:
     from genealogy_harness.filelock import exclusive_lock
 except Exception:  # pragma: no cover - fallback when run outside installed package
     resolve_roots = None  # type: ignore[assignment]
-    exclusive_lock = None  # type: ignore[assignment]
+
+    @contextmanager
+    def exclusive_lock(lock_path: Path, *, blocking: bool = True) -> Iterator[Any]:  # type: ignore[misc]
+        yield None
 
 SCHEMA_VERSION = 1
 STATE_FILENAME = "sub-budget.json"
@@ -239,9 +242,9 @@ class CodexAppServerAdapter:
         snapshot: dict[str, Any] | None = None
 
         if cli_ready:
-            if snap_override is not None:
+            if isinstance(snap_override, dict):
                 snapshot = snap_override
-                telemetry_source = str(snapshot.get("source") or "override")
+                telemetry_source = str(snap_override.get("source") or "override")
             else:
                 if not offline:
                     snapshot, probe_msg = probe_codex_app_server(codex_bin=codex_bin, now_ts=now_ts)
@@ -249,8 +252,9 @@ class CodexAppServerAdapter:
                         reasons.append(f"live probe unavailable ({probe_msg}); falling back to local sessions")
                 if snapshot is None:
                     snapshot, fb_msg = probe_codex_sessions_fallback(codex_dir=codex_dir, now_ts=now_ts)
-                    if snapshot is None and isinstance(pstate.get("last_snapshot"), dict):
-                        snapshot = pstate["last_snapshot"]
+                    cached_snap = pstate.get("last_snapshot")
+                    if snapshot is None and isinstance(cached_snap, dict):
+                        snapshot = cached_snap
                         telemetry_source = "cached_state"
                     elif snapshot is None:
                         reasons.append(f"local session fallback unavailable ({fb_msg})")
@@ -993,7 +997,8 @@ def evaluate_provider(
     cli_detail = str(probe_res.get("cli_detail") or "available")
 
     # Linear time-to-reset pace metrics for multi-day rolling windows (e.g., Codex 7-day window)
-    snap_obj = probe_res.get("snapshot") if isinstance(probe_res.get("snapshot"), dict) else {}
+    raw_snap = probe_res.get("snapshot")
+    snap_obj = raw_snap if isinstance(raw_snap, dict) else {}
     window_minutes = _parse_float(snap_obj.get("window_minutes"))
     pace_guard_enabled = bool(pstate.get("pace_guard_enabled", policy.get("pace_guard_enabled", DEFAULT_PACE_GUARD_ENABLED)))
     pace_margin_pct = float(pstate.get("pace_margin_percent", policy.get("pace_margin_percent", DEFAULT_PACE_MARGIN_PERCENT)))
@@ -1313,7 +1318,7 @@ def worker_slot(
                         continue
                     if str(other_cfg.get("plane2_role") or "overflow").strip().lower() != "primary":
                         continue
-                    other_opts = {"offline": True}
+                    other_opts: dict[str, Any] = {"offline": True}
                     if other_name == "codex":
                         other_opts["codex_snapshot_override"] = dict(other_cfg.get("last_snapshot") or {}, source="cached_state")
                         other_opts["codex_logged_in_override"] = (True, "cached")

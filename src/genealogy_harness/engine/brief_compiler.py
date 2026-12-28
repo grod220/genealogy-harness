@@ -38,13 +38,13 @@ from search_log import load_registry, matches as cov_matches
 from tree_audit import normalize_token, person_places, split_name
 
 try:
-    from corpus_index import DEFAULT_DB, search_index
+    from corpus_index import DEFAULT_DB, search_index  # type: ignore[import-not-found]
 except ImportError:
     DEFAULT_DB = ROOT / ".cache/corpus.db"
     search_index = None  # type: ignore[assignment]
 
 try:
-    from banyan_npe import DEFAULT_DNA_DB, DNA_CARD_MAX_TOKENS, detect_dna_target, format_brief_dna_card
+    from banyan_npe import DEFAULT_DNA_DB, DNA_CARD_MAX_TOKENS, detect_dna_target, format_brief_dna_card  # type: ignore[import-not-found]
 except ImportError:
     DEFAULT_DNA_DB = ROOT / ".cache/dna.db"
     DNA_CARD_MAX_TOKENS = 240
@@ -52,13 +52,13 @@ except ImportError:
     format_brief_dna_card = None  # type: ignore[assignment]
 
 try:
-    from distill_priors import matching_priors
+    from distill_priors import matching_priors  # type: ignore[import-not-found]
 except ImportError:
     def matching_priors(_blob: str) -> list[str]:  # type: ignore[misc]
         return []
 
 try:
-    from fan_graph import format_brief_fan_leads, has_fan_tables, query_fan, resolve_corpus_db
+    from fan_graph import format_brief_fan_leads, has_fan_tables, query_fan, resolve_corpus_db  # type: ignore[import-not-found]
 except ImportError:
     format_brief_fan_leads = None  # type: ignore[assignment]
     has_fan_tables = None  # type: ignore[assignment]
@@ -66,7 +66,7 @@ except ImportError:
     resolve_corpus_db = None  # type: ignore[assignment]
 
 try:
-    from lifepath_solver import (
+    from lifepath_solver import (  # type: ignore[import-not-found]
         COMPACT_CARD_MAX_TOKENS,
         detect_active_identity_hypothesis,
         format_brief_lifepath_card,
@@ -108,20 +108,20 @@ def format_open_archive_hints(blob: str, **kwargs) -> list[str]:
     return _engine_open_archive_hints(blob, **kwargs)
 
 try:
-    from portrait_gaps import DEFAULT_PORTRAITS, format_person_portrait_brief_line
+    from portrait_gaps import DEFAULT_PORTRAITS, format_person_portrait_brief_line  # type: ignore[import-not-found]
 except ImportError:
     DEFAULT_PORTRAITS = ROOT / "site/portraits.json"
     def format_person_portrait_brief_line(*_args, **_kwargs) -> str:  # type: ignore[misc]
         return ""
 
 try:
-    from context_gaps import format_person_context_brief_line
+    from context_gaps import format_person_context_brief_line  # type: ignore[import-not-found]
 except ImportError:
     def format_person_context_brief_line(*_args, **_kwargs) -> str:  # type: ignore[misc]
         return ""
 
 try:
-    from branch_progress import format_person_ceiling_brief_line
+    from branch_progress import format_person_ceiling_brief_line  # type: ignore[import-not-found]
 except ImportError:
     def format_person_ceiling_brief_line(*_args, **_kwargs) -> tuple[str, bool]:  # type: ignore[misc]
         return "", False
@@ -173,7 +173,7 @@ def _better_event_evidence(event: dict, events: list[dict]) -> dict:
         if len({other["date"] for other in refinements}) == 1:
             same_date.extend(refinements)
 
-    return max([event, *same_date], key=lambda other: STATUS_RANK.get(other.get("status"), -1))
+    return max([event, *same_date], key=lambda other: STATUS_RANK.get(str(other.get("status") or ""), -1))
 
 
 def extract_subgraph(tree: dict, person_id: str, depth: int = 2) -> list[str]:

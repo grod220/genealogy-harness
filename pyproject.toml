@@ -57,3 +57,10 @@ where = ["src"]
 [tool.setuptools.package-data]
 genealogy_harness = ["site_engine/static/*"]
 "genealogy_harness.site_engine" = ["static/*"]
+
+[tool.pyright]
+include = ["src/genealogy_harness"]
+extraPaths = ["src"]
+pythonVersion = "3.11"
+typeCheckingMode = "standard"
+reportMissingModuleSource = "none"

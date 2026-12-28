@@ -903,7 +903,8 @@ def _apply_patch(
         for sid in p["sources"]:
             if sid not in source_ids:
                 raise unknown_source_error(f"Person {pid}", str(sid))
-        p["events"] = [normalize_event(ev, pid, p["sources"]) for ev in p["events"]]
+        pid_str = str(pid)
+        p["events"] = [normalize_event(ev, pid_str, p["sources"]) for ev in p["events"]]
         tree["people"].append(p)
         people_by_id[pid] = p
         summary["added_people"].append(pid)
@@ -1517,7 +1518,7 @@ def _apply_patch(
             touched_rel_keys.add(f"{rtype}:{a}:{b}")
     if touched_rel_keys:
         try:
-            import proof_audit  # local tools module
+            import proof_audit  # type: ignore[import-not-found]  # local tools module
             summary["proof_advisory"] = proof_audit.advisory_for_delta(
                 root, tree, sdata["sources"], touched_rel_keys
             )

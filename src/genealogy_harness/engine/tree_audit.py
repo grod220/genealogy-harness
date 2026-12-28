@@ -10,6 +10,7 @@ import argparse
 from collections import defaultdict, deque
 from dataclasses import asdict, dataclass
 from difflib import SequenceMatcher
+from functools import lru_cache
 import json
 from pathlib import Path
 import re
@@ -382,14 +383,38 @@ class CollapseNode:
     max_gen: int
 
 
+_NON_ALNUM_SPACE_RE = re.compile(r"[^a-z0-9\s]+")
+_COLLAPSE_DUP_RE = re.compile(r"(.)\1+")
+_CLEAN_PAREN_RE = re.compile(r"\([^)]*\)")
+_CLEAN_QUOTE_RE = re.compile(r'["“”\'‘’][^"“”\'‘’]*["“”\'‘’]')
+_COMBINING_DELETE_TABLE: dict[int, None] = {
+    cp: None for cp in range(0x0300, sys.maxunicode + 1) if unicodedata.combining(chr(cp))
+}
+
+
+@lru_cache(maxsize=65536)
+def _strip_accents_cached(text: str) -> str:
+    if text.isascii():
+        return text
+    return unicodedata.normalize("NFKD", text).translate(_COMBINING_DELETE_TABLE)
+
+
 def strip_accents(text: str) -> str:
-    nfkd = unicodedata.normalize("NFKD", text or "")
-    return "".join(ch for ch in nfkd if not unicodedata.combining(ch))
+    if not text:
+        return ""
+    return _strip_accents_cached(text)
+
+
+@lru_cache(maxsize=65536)
+def _normalize_token_cached(text: str) -> str:
+    s = text.lower() if text.isascii() else _strip_accents_cached(text).lower()
+    return " ".join(_NON_ALNUM_SPACE_RE.sub(" ", s).split())
 
 
 def normalize_token(text: str) -> str:
-    cleaned = re.sub(r"[^a-z0-9\s]", " ", strip_accents(text).lower())
-    return re.sub(r"\s+", " ", cleaned).strip()
+    if not text:
+        return ""
+    return _normalize_token_cached(text)
 
 
 def phonetic_surname(surname: str) -> str:
@@ -401,7 +426,7 @@ def phonetic_surname(surname: str) -> str:
     # Italian/Spanish gentle phonetic reduction: double letters -> single, j/y->i, h dropped, ch->c
     s = tok.replace("ch", "c").replace("gh", "g").replace("h", "")
     s = s.replace("j", "i").replace("y", "i").replace("z", "s")
-    s = re.sub(r"(.)\1+", r"\1", s)
+    s = _COLLAPSE_DUP_RE.sub(r"\1", s)
     return SURNAME_CANONICAL_MAP.get(s, s)
 
 

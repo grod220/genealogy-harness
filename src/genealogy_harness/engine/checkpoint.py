@@ -139,7 +139,7 @@ def checkpoint(root=None, run_ids=None, message=None, include_manifest=None):
         paths = changed_paths(root, run_ids, include_manifest=include_manifest)
         if not paths:
             return None
-        runs = sorted({run_of(path, evidence_prefix=ev_dir) for path in paths} - {None})
+        runs = sorted({r for path in paths if (r := run_of(path, evidence_prefix=ev_dir)) is not None})
         subject = message or "Checkpoint contributions: " + (", ".join(runs) or "evidence manifest")
         result = commit_once(root, paths, subject)
         if result is not False:

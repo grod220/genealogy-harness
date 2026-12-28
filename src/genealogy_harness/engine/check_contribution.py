@@ -470,7 +470,7 @@ def inspect_contribution(run_dir, *, validate_patch=False):
             )
             author_prov = integrity.detect_author_provider(delta_obj, run_dir)
             reviewer_prov = _detect_provider(rev_match.group(1)) if rev_match else None
-            if author_prov and reviewer_prov and author_prov == reviewer_prov:
+            if author_prov and reviewer_prov and author_prov == reviewer_prov and rev_match is not None:
                 warnings.append(
                     f"Same-provider self-review detected in second-reading.md "
                     f"(author={author_prov}, Reviewer={rev_match.group(1).strip()!r}); "
@@ -789,7 +789,7 @@ _SIMPLE_RUN_ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 
 def _build_corpus_matcher(root):
     """Lazily read canonical files once and provide O(1)-fast exact substring membership."""
-    state = {"loaded": False, "corpus": "", "tokens": set(), "token_blob": ""}
+    state = {"loaded": False, "corpus": "", "tokens": set(), "token_blob": "", "long_blob": ""}
 
     def _ensure_loaded():
         if state["loaded"]:
@@ -819,6 +819,7 @@ def _build_corpus_matcher(root):
         state["corpus"] = corpus
         state["tokens"] = tokens
         state["token_blob"] = "\n".join(tokens)
+        state["long_blob"] = "\n".join(t for t in tokens if len(t) >= 12)
         state["loaded"] = True
 
     def contains(run_id):
@@ -826,7 +827,8 @@ def _build_corpus_matcher(root):
         if run_id in state["tokens"]:
             return True
         if run_id and _SIMPLE_RUN_ID_RE.match(run_id):
-            return run_id in state["token_blob"]
+            blob = state["long_blob"] if len(run_id) >= 12 else state["token_blob"]
+            return run_id in blob
         return run_id in state["corpus"]
 
     return contains

@@ -312,6 +312,8 @@ def verify_bundle(delta, proposal_path, mark_dirs):
                 raise ValueError(f"Unapplied constituent operations in {folder}")
             remaining.subtract(included)
             signer = check(data, folder)
+        if path is None:
+            raise ValueError(f"Missing proposal file path for receipt in {folder}")
         receipts[folder] = {"proposal_sha256": digest(data), "patch_file": path.name,
                             "operation_counts": counts(data), "reviewer": signer}
     return receipts

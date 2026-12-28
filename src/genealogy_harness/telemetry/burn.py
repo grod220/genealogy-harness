@@ -145,7 +145,8 @@ def parse_codex_session(
                 except ValueError:
                     continue
                 etype = ev.get("type")
-                payload = ev.get("payload") if isinstance(ev.get("payload"), dict) else {}
+                raw_payload = ev.get("payload")
+                payload = raw_payload if isinstance(raw_payload, dict) else {}
                 if etype in ("turn_context", "session_meta"):
                     m = str(payload.get("model") or "").strip()
                     if m:
@@ -153,9 +154,12 @@ def parse_codex_session(
                     continue
                 if etype != "event_msg" or payload.get("type") != "token_count":
                     continue
-                info = payload.get("info") if isinstance(payload.get("info"), dict) else {}
-                last_usage = info.get("last_token_usage") if isinstance(info.get("last_token_usage"), dict) else {}
-                total_usage = info.get("total_token_usage") if isinstance(info.get("total_token_usage"), dict) else {}
+                raw_info = payload.get("info")
+                info = raw_info if isinstance(raw_info, dict) else {}
+                raw_last = info.get("last_token_usage")
+                last_usage = raw_last if isinstance(raw_last, dict) else {}
+                raw_total = info.get("total_token_usage")
+                total_usage = raw_total if isinstance(raw_total, dict) else {}
                 if not last_usage:
                     continue
                 # Deduplicate repeated token_count heartbeats that carry identical cumulative totals.

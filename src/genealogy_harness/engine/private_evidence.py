@@ -391,7 +391,7 @@ def inspect_image(path: Path, *, expected_sha256: str | None = None,
     if not require_complete and not complete and width > 0 and height > 0 and error and "Truncated" in error:
         error = None
 
-    if sha_match is False:
+    if sha_match is False and expected_sha256 is not None:
         sha_err = f"SHA-256 mismatch (expected {expected_sha256.strip().lower()}, got {sha})"
         error = f"{error}; {sha_err}" if error else sha_err
 
@@ -1155,6 +1155,8 @@ def acquire(root, run_id, name, reference, publisher, url=None, source_file=None
         if effective_source:
             shutil.copy2(effective_source, temporary)
         else:
+            if not url:
+                raise ValueError("URL is required when no local source file is provided")
             request = Request(url, headers=default_request_headers(url, headers))
             with urlopen(request, timeout=60) as response:
                 content_len = response.headers.get("Content-Length") if hasattr(response, "headers") else None

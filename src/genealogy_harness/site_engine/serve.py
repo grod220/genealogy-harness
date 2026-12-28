@@ -276,6 +276,7 @@ def main(argv: list[str] | None = None, *, site_root: Path | None = None, docs_r
         roots = resolve_roots(args.archive)
         site_root = roots.build_output_root
         docs_root = docs_root or (roots.archive_root / "documents")
+    assert site_root is not None
     try:
         return serve_directory(site_root, docs_root, port=args.port, open_browser=args.open)
     except OSError as exc:
