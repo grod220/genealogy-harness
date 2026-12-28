@@ -116,6 +116,90 @@ class TestCorpusMatcherAndUnintegratedRuns(unittest.TestCase):
             self.assertIsNone(by_id["fresh-pending-run"]["hold"])
             self.assertTrue(by_id["fresh-pending-run"]["has_report"])
 
+    def test_occ_receipt_cache_invalidates_on_tampered_delta(self) -> None:
+        import os
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "project/branches").mkdir(parents=True)
+            contrib = root / "research/contributions/matched-run"
+            contrib.mkdir(parents=True)
+            delta = {"add_coverage": []}
+            delta_path = contrib / "proposed-delta.json"
+            delta_path.write_text(json.dumps(delta), encoding="utf-8")
+            (contrib / ".integrated.json").write_text(
+                json.dumps({
+                    "patch_file": "proposed-delta.json",
+                    "proposal_sha256": integrity.digest(delta),
+                    "operation_counts": integrity.counts(delta),
+                }),
+                encoding="utf-8",
+            )
+            # Run 1 populates matched_receipts cache
+            self.assertEqual(check_contribution.find_unintegrated_runs(root, include_merged_phantoms=True), [])
+            self.assertTrue((root / ".cache/occ-receipt-cache.sqlite").is_file())
+            # Run 2 hits cache
+            self.assertEqual(check_contribution.find_unintegrated_runs(root, include_merged_phantoms=True), [])
+            # Tampering with proposed-delta.json invalidates cache and flags receipt mismatch
+            delta_path.write_text(json.dumps({"add_coverage": [{"id": "auto"}]}), encoding="utf-8")
+            st = delta_path.stat()
+            os.utime(delta_path, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000))
+            runs = check_contribution.find_unintegrated_runs(root, include_merged_phantoms=True)
+            self.assertEqual(len(runs), 1)
+            self.assertEqual(runs[0]["hold"], "invalid or changed proposal receipt")
+
+
+class TestBlackboardCheckpoint(unittest.TestCase):
+    def test_incremental_checkpoint_resume_and_truncation_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / ".cache").mkdir()
+            ev_path, _ = blackboard.blackboard_paths(root)
+            ev_path.parent.mkdir(parents=True, exist_ok=True)
+            # Write > 16KB of synthetic clue events so checkpointing activates
+            lines = [
+                json.dumps({
+                    "kind": "clue",
+                    "clue_id": f"c-{i:04d}",
+                    "person_id": f"p{i}",
+                    "service": "agy",
+                    "run_id": f"run-{i}",
+                    "summary": "Synthetic clue payload padding " + ("x" * 120),
+                    "artifact_sha256": f"{i:064x}",
+                })
+                for i in range(140)
+            ]
+            ev_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+            st1 = blackboard.load_state(root)
+            self.assertEqual(len(st1.clues), 140)
+            self.assertTrue(blackboard._checkpoint_path(root).is_file())
+
+            # Append one new event and verify incremental resume picks it up
+            with ev_path.open("a", encoding="utf-8") as fh:
+                fh.write(
+                    json.dumps({
+                        "kind": "clue",
+                        "clue_id": "c-tail",
+                        "person_id": "pTail",
+                        "service": "codex",
+                        "run_id": "run-tail",
+                        "summary": "Appended after checkpoint",
+                        "artifact_sha256": "a" * 64,
+                    })
+                    + "\n"
+                )
+            st2 = blackboard.load_state(root)
+            self.assertEqual(len(st2.clues), 141)
+            self.assertIn("c-tail", st2.clues)
+
+            # Truncate/replace log and verify clean fallback to full replay from byte 0
+            ev_path.write_text(lines[0] + "\n", encoding="utf-8")
+            st3 = blackboard.load_state(root)
+            self.assertEqual(len(st3.clues), 1)
+            self.assertIn("c-0000", st3.clues)
+            self.assertNotIn("c-tail", st3.clues)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import re
+import sqlite3
 import subprocess
 import sys
 
@@ -787,9 +788,9 @@ _CORPUS_TOKEN_RE = re.compile(r"[A-Za-z0-9._-]+")
 _SIMPLE_RUN_ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 
 
-def _build_corpus_matcher(root):
+def _build_corpus_matcher(root, *, keep_raw_corpus: bool = True):
     """Lazily read canonical files once and provide O(1)-fast exact substring membership."""
-    state = {"loaded": False, "corpus": "", "tokens": set(), "token_blob": "", "long_blob": ""}
+    state: dict = {"loaded": False, "corpus": "", "tokens": set(), "token_blob": "", "long_blob": ""}
 
     def _ensure_loaded():
         if state["loaded"]:
@@ -814,9 +815,16 @@ def _build_corpus_matcher(root):
                 root / "site/portraits.json",
             ]
         )
-        corpus = "\n".join(p.read_text(errors="ignore") for p in canon_files if p.is_file())
-        tokens = set(_CORPUS_TOKEN_RE.findall(corpus))
-        state["corpus"] = corpus
+        tokens: set[str] = set()
+        raw_parts: list[str] = []
+        for p in canon_files:
+            if not p.is_file():
+                continue
+            text = p.read_text(errors="ignore")
+            tokens.update(_CORPUS_TOKEN_RE.findall(text))
+            if keep_raw_corpus:
+                raw_parts.append(text)
+        state["corpus"] = "\n".join(raw_parts) if keep_raw_corpus else ""
         state["tokens"] = tokens
         state["token_blob"] = "\n".join(tokens)
         state["long_blob"] = "\n".join(t for t in tokens if len(t) >= 12)
@@ -826,15 +834,51 @@ def _build_corpus_matcher(root):
         _ensure_loaded()
         if run_id in state["tokens"]:
             return True
-        if run_id and _SIMPLE_RUN_ID_RE.match(run_id):
+        if run_id and _SIMPLE_RUN_ID_RE.fullmatch(run_id):
             blob = state["long_blob"] if len(run_id) >= 12 else state["token_blob"]
             return run_id in blob
+        if not keep_raw_corpus:
+            # Rare fallback if caller didn't expect non-token run IDs
+            raw_matcher = _build_corpus_matcher(root, keep_raw_corpus=True)
+            return raw_matcher(run_id)
         return run_id in state["corpus"]
 
     return contains
 
 
-def find_unintegrated_runs(root=ROOT, *, include_merged_phantoms=False):
+_RECEIPT_CACHE_VERSION = 1
+
+
+def _open_receipt_cache(root: Path):
+    cache_path = Path(root) / ".cache/occ-receipt-cache.sqlite"
+    try:
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(str(cache_path), timeout=0.5)
+        ver = conn.execute("PRAGMA user_version").fetchone()[0]
+        if ver != _RECEIPT_CACHE_VERSION:
+            conn.execute("DROP TABLE IF EXISTS matched_receipts")
+            conn.execute(f"PRAGMA user_version = {_RECEIPT_CACHE_VERSION}")
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS matched_receipts ("
+            "run_id TEXT PRIMARY KEY, "
+            "m_dev INTEGER, m_ino INTEGER, m_size INTEGER, m_mtime_ns INTEGER, m_ctime_ns INTEGER, "
+            "patch_name TEXT, "
+            "p_dev INTEGER, p_ino INTEGER, p_size INTEGER, p_mtime_ns INTEGER, p_ctime_ns INTEGER)"
+        )
+        return conn
+    except (OSError, sqlite3.Error):
+        return None
+
+
+def _stat_key_5(path_str: str) -> tuple[int, int, int, int, int] | None:
+    try:
+        st = os.stat(path_str)
+        return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+    except OSError:
+        return None
+
+
+def find_unintegrated_runs(root=ROOT, *, include_merged_phantoms=False, parsed_deltas_out=None):
     """Separate actionable proposals from legacy, malformed and changed receipts.
 
     Report-only runs can be tracked by citations. A cited proposal without a
@@ -843,7 +887,10 @@ def find_unintegrated_runs(root=ROOT, *, include_merged_phantoms=False):
     contrib_root = root / "research/contributions"
     if not contrib_root.is_dir():
         return []
-    in_corpus = _build_corpus_matcher(root)
+    with os.scandir(contrib_root) as it:
+        entries = sorted((e for e in it if e.is_dir()), key=lambda e: e.name)
+    needs_raw_corpus = any(not _SIMPLE_RUN_ID_RE.fullmatch(e.name) for e in entries)
+    in_corpus = _build_corpus_matcher(root, keep_raw_corpus=needs_raw_corpus)
 
     # Lazily prepare HEAD content-hash fingerprints for phantom delta-staging detection.
     head_ctx = None
@@ -870,85 +917,134 @@ def find_unintegrated_runs(root=ROOT, *, include_merged_phantoms=False):
     from genealogy_harness.config import contributions_media_dir as _contributions_media_dir
     media_root = root / _contributions_media_dir(root)
 
-    with os.scandir(contrib_root) as it:
-        entries = sorted((e for e in it if e.is_dir()), key=lambda e: e.name)
+    # Cache ONLY cryptographically verified "matched" receipts keyed on full target stat tuples
+    # of both .integrated.json and the proposal file. Any change to either file re-verifies SHA-256 live.
+    rc_conn = _open_receipt_cache(root)
+    cached_matched: dict[str, tuple[tuple[int, int, int, int, int], str, tuple[int, int, int, int, int]]] = {}
+    if rc_conn is not None:
+        try:
+            cached_matched = {
+                row[0]: ((row[1], row[2], row[3], row[4], row[5]), row[6], (row[7], row[8], row[9], row[10], row[11]))
+                for row in rc_conn.execute(
+                    "SELECT run_id, m_dev, m_ino, m_size, m_mtime_ns, m_ctime_ns, "
+                    "patch_name, p_dev, p_ino, p_size, p_mtime_ns, p_ctime_ns FROM matched_receipts"
+                )
+            }
+        except sqlite3.Error:
+            cached_matched = {}
+    new_matched_rows: list[tuple] = []
 
     unintegrated = []
-    for entry in entries:
-        run_id = entry.name
-        dir_str = entry.path
-        if os.path.isfile(os.path.join(dir_str, ".superseded.json")):
-            continue
-        delta_paths = [
-            os.path.join(dir_str, name)
-            for name in TREE_DELTA_NAMES
-            if os.path.isfile(os.path.join(dir_str, name))
-        ]
-        if not delta_paths:
-            if os.path.exists(os.path.join(dir_str, ".integrated.json")) or in_corpus(run_id):
+    try:
+        for entry in entries:
+            run_id = entry.name
+            dir_str = entry.path
+            if os.path.isfile(os.path.join(dir_str, ".superseded.json")):
                 continue
-        run_dir = Path(dir_str)
-        files = [Path(p) for p in delta_paths]
-        hold = receipt_status(run_dir, files[0] if files else None)
-        if len(files) > 1:
-            hold = "multiple proposal files"
-        elif hold == "matched":
-            continue
-        elif files and not hold and in_corpus(run_id):
-            hold = "referenced without a matching receipt"
-        if files and hold != "multiple proposal files":
-            try:
-                content = json.loads(files[0].read_text(encoding="utf-8"))
-                integrity.validate_shape(content)
-                report_path = run_dir / "report.md"
-                report_text = (
-                    report_path.read_text(encoding="utf-8", errors="replace")
-                    if report_path.is_file()
-                    else ""
-                )
-                if not hold and integrity.consequential(content, report_text):
-                    integrity.require_review(content, run_dir)
-            except (ValueError, OSError) as exc:
-                hold = str(exc)
-        if hold and include_merged_phantoms:
-            unintegrated.append({"run_id": run_id, "hold": hold})
-            continue
-        prov = media_root / run_id / "provenance.json"
-        evidence_count = 0
-        if prov.is_file():
-            try:
-                pdata = json.loads(prov.read_text())
-                evidence_count = len(pdata["files"] if isinstance(pdata, dict) else pdata)
-            except (ValueError, KeyError):
-                pass
-        has_report = os.path.isfile(os.path.join(dir_str, "report.md"))
-        already_merged_phantom = False
-        if not hold and not include_merged_phantoms and not has_report and evidence_count == 0 and files:
-            ctx = _get_head_ctx()
-            if ctx is not None:
-                _bb, pids, sids, sh, stu, ch = ctx
+            delta_paths = [
+                os.path.join(dir_str, name)
+                for name in TREE_DELTA_NAMES
+                if os.path.isfile(os.path.join(dir_str, name))
+            ]
+            marker_str = os.path.join(dir_str, ".integrated.json")
+            if not delta_paths:
+                if os.path.exists(marker_str) or in_corpus(run_id):
+                    continue
+            if len(delta_paths) == 1:
+                m_stat = _stat_key_5(marker_str)
+                if m_stat is not None:
+                    p_stat = _stat_key_5(delta_paths[0])
+                    p_name = os.path.basename(delta_paths[0])
+                    hit = cached_matched.get(run_id)
+                    if hit is not None and p_stat is not None and hit == (m_stat, p_name, p_stat):
+                        continue
+            run_dir = Path(dir_str)
+            files = [Path(p) for p in delta_paths]
+            hold = receipt_status(run_dir, files[0] if files else None)
+            if len(files) > 1:
+                hold = "multiple proposal files"
+            elif hold == "matched":
+                if len(delta_paths) == 1:
+                    m_stat = _stat_key_5(marker_str)
+                    p_stat = _stat_key_5(delta_paths[0])
+                    if m_stat is not None and p_stat is not None:
+                        new_matched_rows.append((run_id, *m_stat, os.path.basename(delta_paths[0]), *p_stat))
+                continue
+            elif files and not hold and in_corpus(run_id):
+                hold = "referenced without a matching receipt"
+            parsed_content = None
+            if files and hold != "multiple proposal files":
                 try:
-                    ddata = json.loads(files[0].read_text(encoding="utf-8"))
-                    if _bb.is_delta_already_merged_in_head(
-                        ddata,
-                        existing_pids=pids,
-                        existing_sids=sids,
-                        head_src_hashes=sh,
-                        head_src_tu_hashes=stu,
-                        head_cov_hashes=ch,
-                    ):
-                        already_merged_phantom = True
-                except (OSError, ValueError):
+                    parsed_content = json.loads(files[0].read_text(encoding="utf-8"))
+                    integrity.validate_shape(parsed_content)
+                    report_path = run_dir / "report.md"
+                    report_text = (
+                        report_path.read_text(encoding="utf-8", errors="replace")
+                        if report_path.is_file()
+                        else ""
+                    )
+                    if not hold and integrity.consequential(parsed_content, report_text):
+                        integrity.require_review(parsed_content, run_dir)
+                except (ValueError, OSError) as exc:
+                    hold = str(exc)
+                    parsed_content = None
+            if parsed_deltas_out is not None and parsed_content is not None and not hold:
+                parsed_deltas_out[run_id] = parsed_content
+            if hold and include_merged_phantoms:
+                unintegrated.append({"run_id": run_id, "hold": hold})
+                continue
+            prov = media_root / run_id / "provenance.json"
+            evidence_count = 0
+            if prov.is_file():
+                try:
+                    pdata = json.loads(prov.read_text())
+                    evidence_count = len(pdata["files"] if isinstance(pdata, dict) else pdata)
+                except (ValueError, KeyError):
                     pass
-        if already_merged_phantom and not include_merged_phantoms:
-            continue
-        unintegrated.append({
-            "run_id": run_id,
-            "has_report": has_report,
-            "hold": hold,
-            "has_second_reading": os.path.isfile(os.path.join(dir_str, "second-reading.md")),
-            "evidence_count": evidence_count,
-        })
+            has_report = os.path.isfile(os.path.join(dir_str, "report.md"))
+            already_merged_phantom = False
+            if not hold and not include_merged_phantoms and not has_report and evidence_count == 0 and files:
+                ctx = _get_head_ctx()
+                if ctx is not None:
+                    _bb, pids, sids, sh, stu, ch = ctx
+                    try:
+                        ddata = parsed_content if parsed_content is not None else json.loads(files[0].read_text(encoding="utf-8"))
+                        if _bb.is_delta_already_merged_in_head(
+                            ddata,
+                            existing_pids=pids,
+                            existing_sids=sids,
+                            head_src_hashes=sh,
+                            head_src_tu_hashes=stu,
+                            head_cov_hashes=ch,
+                        ):
+                            already_merged_phantom = True
+                    except (OSError, ValueError):
+                        pass
+            if already_merged_phantom and not include_merged_phantoms:
+                continue
+            unintegrated.append({
+                "run_id": run_id,
+                "has_report": has_report,
+                "hold": hold,
+                "has_second_reading": os.path.isfile(os.path.join(dir_str, "second-reading.md")),
+                "evidence_count": evidence_count,
+            })
+    finally:
+        if rc_conn is not None:
+            try:
+                if new_matched_rows:
+                    rc_conn.executemany(
+                        "INSERT OR REPLACE INTO matched_receipts "
+                        "(run_id, m_dev, m_ino, m_size, m_mtime_ns, m_ctime_ns, "
+                        "patch_name, p_dev, p_ino, p_size, p_mtime_ns, p_ctime_ns) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        new_matched_rows,
+                    )
+                    rc_conn.commit()
+            except sqlite3.Error:
+                pass
+            finally:
+                rc_conn.close()
     return unintegrated
 
 

@@ -18,6 +18,8 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from functools import lru_cache
 import hashlib
+import io
+import os
 from uuid import uuid4
 from genealogy_harness.engine import integrity
 import json
@@ -262,24 +264,144 @@ class BlackboardState:
         }
 
 
-def load_state(root: Path = ROOT) -> BlackboardState:
-    """Load the shared CRDT state by replaying `<git-common-dir>` and `.cache` blackboard logs."""
-    state = BlackboardState()
-    for events_path in _all_blackboard_event_paths(root):
-        if not events_path.is_file():
+_CHECKPOINT_VERSION = 1
+_CHECKPOINT_MIN_BYTES = 16384
+
+
+def _checkpoint_path(root: Path) -> Path:
+    events_path, _ = blackboard_paths(root)
+    return events_path.with_suffix(".checkpoint.json")
+
+
+def _apply_tail_lines(state: BlackboardState, raw_bytes: bytes) -> int:
+    """Apply only complete newline-terminated JSONL lines; return number of bytes consumed."""
+    last_nl = raw_bytes.rfind(b"\n")
+    if last_nl < 0:
+        return 0
+    consumed = last_nl + 1
+    for line in raw_bytes[:consumed].decode("utf-8", errors="replace").splitlines():
+        line = line.strip()
+        if not line:
             continue
         try:
-            for line in events_path.read_text(encoding="utf-8").splitlines():
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    ev = json.loads(line)
-                except ValueError:
-                    continue
-                state.apply_event(ev)
+            ev = json.loads(line)
+        except ValueError:
+            continue
+        state.apply_event(ev)
+    return consumed
+
+
+def load_state(root: Path = ROOT) -> BlackboardState:
+    """Load the shared CRDT state with incremental byte-offset checkpointing over append-only logs."""
+    event_paths = [p for p in _all_blackboard_event_paths(root) if p.is_file()]
+    if not event_paths:
+        return BlackboardState()
+
+    ckpt_file = _checkpoint_path(root)
+    ckpt_files: dict[str, dict[str, int]] = {}
+    state = BlackboardState()
+    can_resume = False
+
+    if ckpt_file.is_file():
+        try:
+            raw_ckpt = json.loads(ckpt_file.read_text(encoding="utf-8"))
+            if (
+                isinstance(raw_ckpt, dict)
+                and raw_ckpt.get("version") == _CHECKPOINT_VERSION
+                and isinstance(raw_ckpt.get("files"), dict)
+                and isinstance(raw_ckpt.get("state"), dict)
+            ):
+                ckpt_files = raw_ckpt["files"]
+                st_obj = raw_ckpt["state"]
+                # Verify every checkpointed file still exists with same (dev, ino) and non-shrinking size.
+                # If a log file vanished, rotated, or was truncated, fall back to a full clean replay.
+                active_keys = {str(p.resolve()) for p in event_paths}
+                if set(ckpt_files.keys()).issubset(active_keys):
+                    ok = True
+                    for p in event_paths:
+                        pk = str(p.resolve())
+                        meta = ckpt_files.get(pk)
+                        if meta is None:
+                            continue
+                        st = p.stat()
+                        if (
+                            meta.get("dev") != st.st_dev
+                            or meta.get("ino") != st.st_ino
+                            or st.st_size < int(meta.get("offset", 0))
+                        ):
+                            ok = False
+                            break
+                    if ok:
+                        state = BlackboardState(
+                            leases=dict(st_obj.get("leases") or {}),
+                            negative_bands=dict(st_obj.get("negative_bands") or {}),
+                            clues=dict(st_obj.get("clues") or {}),
+                            version_epoch=int(st_obj.get("version_epoch") or 0),
+                        )
+                        can_resume = True
+        except (OSError, ValueError, TypeError):
+            can_resume = False
+
+    if not can_resume:
+        state = BlackboardState()
+        ckpt_files = {}
+
+    new_offsets: dict[str, dict[str, int]] = {}
+    total_bytes = 0
+    advanced = not can_resume
+
+    for events_path in event_paths:
+        pk = str(events_path.resolve())
+        try:
+            st = events_path.stat()
         except OSError:
             continue
+        total_bytes += st.st_size
+        start_off = int(ckpt_files[pk]["offset"]) if (can_resume and pk in ckpt_files) else 0
+        if start_off == st.st_size:
+            new_offsets[pk] = {"dev": st.st_dev, "ino": st.st_ino, "offset": start_off}
+            continue
+        try:
+            with events_path.open("rb") as fh:
+                fh.seek(start_off)
+                tail = fh.read()
+        except OSError:
+            continue
+        consumed = _apply_tail_lines(state, tail)
+        # Handle a rare final line lacking a trailing newline without advancing checkpoint past it
+        if consumed < len(tail):
+            rem = tail[consumed:].decode("utf-8", errors="replace").strip()
+            if rem:
+                try:
+                    state.apply_event(json.loads(rem))
+                except ValueError:
+                    pass
+        end_off = start_off + consumed
+        if end_off != start_off:
+            advanced = True
+        new_offsets[pk] = {"dev": st.st_dev, "ino": st.st_ino, "offset": end_off}
+
+    if advanced and total_bytes >= _CHECKPOINT_MIN_BYTES:
+        tmp = ckpt_file.parent / f".{ckpt_file.name}.{uuid4().hex}.tmp"
+        try:
+            ckpt_file.parent.mkdir(parents=True, exist_ok=True)
+            payload = {
+                "version": _CHECKPOINT_VERSION,
+                "files": new_offsets,
+                "state": {
+                    "leases": state.leases,
+                    "negative_bands": state.negative_bands,
+                    "clues": state.clues,
+                    "version_epoch": state.version_epoch,
+                },
+            }
+            tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+            os.replace(tmp, ckpt_file)
+        except OSError:
+            pass
+        finally:
+            tmp.unlink(missing_ok=True)
+
     return state
 
 
@@ -602,9 +724,6 @@ _PAREN_RE = re.compile(r"\([^)]*\)")
 _QUOTE_RE = re.compile(r'["“”\'‘’]')
 _NAME_SPLIT_RE = re.compile(r"[\s,;/]+")
 _PLACE_SPLIT_RE = re.compile(r"[^A-Za-zÀ-ÖØ-öø-ÿß]+")
-_COMBINING_DELETE_TABLE: dict[int, None] = {
-    cp: None for cp in range(0x0300, sys.maxunicode + 1) if unicodedata.combining(chr(cp))
-}
 
 
 @lru_cache(maxsize=65536)
@@ -614,8 +733,8 @@ def _fold_token(raw: str) -> str:
     if raw.isascii():
         s = raw.lower()
     else:
-        s = raw.replace("ß", "s").replace("ẞ", "s").lower()
-        s = unicodedata.normalize("NFKD", s).translate(_COMBINING_DELETE_TABLE)
+        # Combining marks produced by NFKD are all >= U+0300, so _FOLD_NON_ALNUM_RE strips them in C.
+        s = unicodedata.normalize("NFKD", raw.replace("ß", "s").replace("ẞ", "s").lower())
     s = _FOLD_NON_ALNUM_RE.sub("", s)
     # Collapse double consonants so Strauß/Strauss and Müller/Muller match cleanly.
     return _FOLD_DUP_RE.sub(r"\1", s)
@@ -921,6 +1040,60 @@ def _read_git_head_json(root: Path, relpath: str) -> Any | None:
     return None
 
 
+def _read_git_head_json_batch(root: Path, relpaths: tuple[str, ...]) -> dict[str, Any]:
+    """Read multiple canonical JSON files from a single pinned git HEAD commit via one cat-file --batch call."""
+    out: dict[str, Any] = {}
+    head_sha = ""
+    try:
+        rev = subprocess.run(
+            ["git", "rev-parse", "--verify", "HEAD"],
+            cwd=root,
+            capture_output=True,
+            text=True,
+        )
+        if rev.returncode == 0:
+            head_sha = rev.stdout.strip()
+    except OSError:
+        head_sha = ""
+
+    if head_sha:
+        specs = [f"{head_sha}:{rel}" for rel in relpaths]
+        try:
+            proc = subprocess.run(
+                ["git", "cat-file", "--batch"],
+                cwd=root,
+                input=("".join(f"{s}\n" for s in specs)).encode("utf-8"),
+                capture_output=True,
+            )
+            if proc.returncode == 0 and proc.stdout:
+                buf = io.BytesIO(proc.stdout)
+                for rel in relpaths:
+                    header = buf.readline()
+                    if not header:
+                        break
+                    parts = header.rstrip(b"\r\n").split()
+                    if len(parts) >= 3 and parts[1] == b"blob":
+                        size = int(parts[2])
+                        payload = buf.read(size)
+                        buf.read(1)  # trailing LF
+                        try:
+                            out[rel] = json.loads(payload.decode("utf-8"))
+                        except (UnicodeDecodeError, ValueError):
+                            pass
+        except OSError:
+            pass
+
+    for rel in relpaths:
+        if rel not in out:
+            disk_path = root / rel
+            if disk_path.is_file():
+                try:
+                    out[rel] = json.loads(disk_path.read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    pass
+    return out
+
+
 def _load_head_state_with_people(
     root: Path = ROOT,
 ) -> tuple[set[str], set[str], list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
@@ -929,15 +1102,18 @@ def _load_head_state_with_people(
     sources: list[dict[str, Any]] = []
     coverage: list[dict[str, Any]] = []
     people: list[dict[str, Any]] = []
-    tdata = _read_git_head_json(root, "family/tree.json")
+    loaded = _read_git_head_json_batch(
+        root, ("family/tree.json", "family/sources.json", "project/search-coverage.json")
+    )
+    tdata = loaded.get("family/tree.json")
     if isinstance(tdata, dict):
         people = [p for p in tdata.get("people", []) if isinstance(p, dict) and p.get("id")]
         pids = {str(p["id"]) for p in people}
-    sdata = _read_git_head_json(root, "family/sources.json")
+    sdata = loaded.get("family/sources.json")
     if sdata is not None:
         sources = sdata.get("sources", []) if isinstance(sdata, dict) else sdata
         sids = {str(s["id"]) for s in sources if isinstance(s, dict) and s.get("id")}
-    cdata = _read_git_head_json(root, "project/search-coverage.json")
+    cdata = loaded.get("project/search-coverage.json")
     if isinstance(cdata, dict):
         coverage = cdata.get("entries", [])
     return pids, sids, sources, coverage, people
@@ -960,7 +1136,8 @@ def build_live_occ_plan(root: Path = ROOT) -> dict[str, Any]:
     from check_contribution import TREE_DELTA_NAMES, find_unintegrated_runs
 
     pids, sids, sources, coverage, head_people = _load_head_state_with_people(root)
-    runs = find_unintegrated_runs(root, include_merged_phantoms=True)
+    parsed_deltas: dict[str, dict[str, Any]] = {}
+    runs = find_unintegrated_runs(root, include_merged_phantoms=True, parsed_deltas_out=parsed_deltas)
     deltas: list[tuple[str, dict[str, Any]]] = []
     contrib_root = root / "research/contributions"
     held = {}
@@ -969,6 +1146,9 @@ def build_live_occ_plan(root: Path = ROOT) -> dict[str, Any]:
         cdir = contrib_root / cid
         if item.get("hold"):
             held[cid] = item["hold"]
+            continue
+        if cid in parsed_deltas:
+            deltas.append((cid, parsed_deltas[cid]))
             continue
         for fn in TREE_DELTA_NAMES:
             df = cdir / fn

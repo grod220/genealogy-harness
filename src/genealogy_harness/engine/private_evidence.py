@@ -472,36 +472,54 @@ def is_ignored_evidence_path(
     return False
 
 
+def _is_ignored_filename(name: str) -> bool:
+    if name == ".DS_Store":
+        return True
+    if name.startswith(".") and name.endswith(".tmp"):
+        return True
+    dot = name.rfind(".")
+    if dot > 0:
+        suffix = name[dot:].lower()
+        if suffix in IN_FLIGHT_TEMP_SUFFIXES or suffix in COMPILER_CACHE_SUFFIXES:
+            return True
+    return False
+
+
 def evidence_files(root):
-    root = Path(root)
-    prefixes = _contrib_prefixes(root)
-    files = []
+    root_path = Path(root)
+    prefixes = _contrib_prefixes(root_path)
+    files: list[Path] = []
     for directory in EVIDENCE_DIRECTORIES:
-        base = root / directory
+        base = root_path / directory
         if not base.is_dir():
             continue
-        for dirpath, dirnames, filenames in os.walk(base):
-            dir_path = Path(dirpath)
+        # Stack carries (dir_str, rel_parts_tuple, in_contrib_run) so we never call Path.relative_to() per file.
+        base_parts = (directory,)
+        stack: list[tuple[str, tuple[str, ...]]] = [(str(base), base_parts)]
+        while stack:
+            cur_dir, rel_parts = stack.pop()
+            skip_scratch = any(
+                len(rel_parts) >= len(pref) + 1 and rel_parts[: len(pref)] == pref
+                for pref in prefixes
+            )
             try:
-                rel_dir_parts = dir_path.relative_to(root).parts
-            except ValueError:
-                rel_dir_parts = ()
-            if dirnames:
-                dirnames[:] = [d for d in dirnames if d not in CACHE_SUBDIRS]
-            if dirnames and rel_dir_parts:
-                for pref in prefixes:
-                    n = len(pref)
-                    if len(rel_dir_parts) >= n + 1 and rel_dir_parts[:n] == pref:
-                        dirnames[:] = [d for d in dirnames if d not in SCRATCH_SUBDIRS]
-                        break
-            for fname in filenames:
-                path = dir_path / fname
-                try:
-                    is_file = path.is_file()
-                except OSError:
-                    continue
-                if is_file and not is_ignored_evidence_path(path, root, contrib_prefixes=prefixes):
-                    files.append(path)
+                with os.scandir(cur_dir) as it:
+                    for entry in it:
+                        name = entry.name
+                        try:
+                            if entry.is_dir(follow_symlinks=False):
+                                if name in CACHE_SUBDIRS:
+                                    continue
+                                if skip_scratch and name in SCRATCH_SUBDIRS:
+                                    continue
+                                stack.append((entry.path, rel_parts + (name,)))
+                            elif entry.is_file(follow_symlinks=True):
+                                if not _is_ignored_filename(name):
+                                    files.append(Path(entry.path))
+                        except OSError:
+                            continue
+            except OSError:
+                continue
     return sorted(files)
 
 
@@ -509,7 +527,7 @@ def evidence_path_index(paths, *, source):
     """Use canonical Unicode equivalence for comparison, keeping original spellings."""
     by_normalized_path = {}
     for path in paths:
-        key = normalize("NFC", path)
+        key = path if path.isascii() else normalize("NFC", path)
         if key in by_normalized_path:
             previous = by_normalized_path[key]
             if previous == path:

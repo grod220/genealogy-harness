@@ -45,7 +45,8 @@ except Exception:  # pragma: no cover - fallback when run outside installed pack
 
     @contextmanager
     def exclusive_lock(lock_path: Path, *, blocking: bool = True) -> Iterator[Any]:  # type: ignore[misc]
-        yield None
+        raise RuntimeError(f"genealogy_harness.filelock is required to lock {lock_path}")
+        yield None  # pragma: no cover
 
 SCHEMA_VERSION = 1
 STATE_FILENAME = "sub-budget.json"
