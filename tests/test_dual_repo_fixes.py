@@ -339,8 +339,8 @@ class TestDualRepoFixes(unittest.TestCase):
                 "entries": [
                     {
                         "id": "DIS-1",
-                        "namesake_name": "John Cooper (fl. 1665) vs. John Mayor (fl. 1665)",
-                        "distinct_from_person_ids": ["pCooper", "pMayor"],
+                        "namesake_name": "John Tanner (fl. 1665) vs. John Mayor (fl. 1665)",
+                        "distinct_from_person_ids": ["pTanner", "pMayor"],
                         "proven_identity": "Two distinct competing candidate fathers.",
                     },
                     {
@@ -353,7 +353,7 @@ class TestDualRepoFixes(unittest.TestCase):
             }
             (repo / "project/disambiguations.json").write_text(json.dumps(dis_data), encoding="utf-8")
             pairs = tree_audit._load_disambiguated_pairs(repo / "family/tree.json")
-            self.assertIn(("pCooper", "pMayor"), pairs)
+            self.assertIn(("pMayor", "pTanner"), pairs)
             self.assertNotIn(("pUnrelatedA", "pUnrelatedB"), pairs)
 
 
