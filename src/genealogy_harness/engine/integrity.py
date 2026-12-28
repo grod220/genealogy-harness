@@ -76,6 +76,29 @@ def mutations(delta):
     return Counter((key, digest(row)) for key in OPERATIONS for row in delta.get(key, []))
 
 
+DISPUTED_READING = re.compile(r"\bdisputed (?:reading|transcription)\b", re.I)
+_NEGATOR = re.compile(
+    r"\b(?:no|not|none|nothing|never|neither|nor|without|zero|free\s+of|absent"
+    r"|lacks?|lacking)\b[^.;:\n]*$",
+    re.I,
+)
+_CLAUSE_BREAK = re.compile(r",\s+(?:but|yet|though|although|while|whereas|however)\b", re.I)
+
+
+def has_disputed_reading(text: str) -> bool:
+    """True when `text` asserts a disputed reading, rather than denying one."""
+    if not text:
+        return False
+    for match in DISPUTED_READING.finditer(text):
+        lead = text[:match.start()]
+        starts = [lead.rfind(c) + 1 for c in ".;:\n"]
+        breaks = [m.end() for m in _CLAUSE_BREAK.finditer(lead)]
+        clause = lead[max(starts + breaks + [0]):]
+        if not _NEGATOR.search(clause):
+            return True
+    return False
+
+
 def consequential(delta, report=""):
     if any(row.get("replace_sources") for key in ("update_people", "update_relationships")
            for row in delta.get(key, [])):
@@ -85,7 +108,7 @@ def consequential(delta, report=""):
     # Closing a search suppresses future work, even without a parent edit.
     if delta.get("add_ceilings") or delta.get("merge_people") or delta.get("requires_review"):
         return True
-    if re.search(r"(?im)^Second reading required\b|\bdisputed (reading|transcription)\b", report):
+    if re.search(r"(?im)^Second reading required\b", report) or has_disputed_reading(report):
         return True
     for key in ("add_relationships", "update_relationships", "remove_relationships"):
         for row in delta.get(key, []):

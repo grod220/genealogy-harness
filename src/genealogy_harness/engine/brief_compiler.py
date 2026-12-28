@@ -433,7 +433,7 @@ def compile_brief(
         m = re.match(r"^COV-(\d+)$", str(entry.get("id", "")))
         return int(m.group(1)) if m else 0
 
-    scored_cov: list[tuple[int, int, dict]] = []
+    scored_cov: list[tuple[int, int, bool, dict]] = []
     for e in cov_entries:
         loc_hit = bool(locality and cov_matches(e, locality=locality))
         sur_hit = bool(surname and cov_matches(e, name=surname))
@@ -456,10 +456,12 @@ def compile_brief(
             score += 1
         if str(e.get("status") or "").lower() == "exhausted_with_hits":
             score += 2
-        scored_cov.append((score, _cov_num(e), e))
+        person_matched = bool(pid_hit or exact_hit)
+        scored_cov.append((score, _cov_num(e), person_matched, e))
 
     scored_cov.sort(key=lambda item: (-item[0], -item[1]))
-    cov_hits = [item[2] for item in scored_cov[:6]]
+    cov_hits = [item[3] for item in scored_cov[:6]]
+    omitted_cov = [item[3] for item in scored_cov[5:] if item[2]]
 
     # 2. Ruled-out namesakes
     dis_hits = query_disambig(name=surname, locality=locality)
@@ -626,9 +628,26 @@ def compile_brief(
 
     if cov_hits:
         out.append("## 2. Exhausted Coverage (DO NOT RE-SEARCH)")
+        shown_aids = set()
         for c in cov_hits[:5]:
-            aid_tag = f" [{c['archival_id']}]" if c.get("archival_id") else ""
+            aid = str(c.get("archival_id") or "").strip()
+            if aid:
+                shown_aids.add(aid)
+            aid_tag = f" [{aid}]" if aid else ""
             out.append(f"- `{c['id']}` [{c['status'].upper()}] {c['locality']} | {c['series']} ({c['years']}){aid_tag}: {c['scope'][:80]}")
+        if omitted_cov:
+            extra_aids = []
+            seen_extra = set()
+            for c in omitted_cov:
+                aid = str(c.get("archival_id") or "").strip()
+                if aid and aid not in shown_aids and aid not in seen_extra:
+                    seen_extra.add(aid)
+                    short_aid = aid if len(aid) <= 24 else f"{aid[:21]}..."
+                    extra_aids.append(f"`{short_aid}`")
+            if extra_aids:
+                shown_extra = extra_aids[:6]
+                tail = f" (+{len(extra_aids) - 6} more)" if len(extra_aids) > 6 else ""
+                out.append(f"- **More covered IDs ({len(omitted_cov)} omitted):** {', '.join(shown_extra)}{tail}")
         out.append("")
     else:
         out.extend(["## 2. Exhausted Coverage: none logged (run `genealogy coverage check` first).", ""])

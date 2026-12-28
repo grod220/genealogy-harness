@@ -22,34 +22,22 @@ CONSEQUENTIAL_PATTERNS = [
 
 TREE_DELTA_NAMES = ("proposed-delta.json", "delta.json", "patch.json")
 UNPROMOTED_PARENT_STATUSES = ("candidate", "disputed", "provisional_identity")
+try:
+    from .integrity import (
+        DISPUTED_READING,
+        _CLAUSE_BREAK,
+        _NEGATOR,
+        has_disputed_reading,
+    )
+except ImportError:
+    from integrity import (
+        DISPUTED_READING,
+        _CLAUSE_BREAK,
+        _NEGATOR,
+        has_disputed_reading,
+    )
+
 EXPLICIT_REVIEW = re.compile(r"^Second reading required(?:\s*:.*)?$", re.I | re.M)
-DISPUTED_READING = re.compile(r"\bdisputed (?:reading|transcription)\b", re.I)
-# A report that says there is NO disputed reading is reporting the absence of one, and
-# must not trip the gate that the presence of one trips. Looks back a short way for a
-# negator, stopping at a sentence boundary so a negation in the previous sentence does
-# not mask a real disputed reading in this one.
-_NEGATOR = re.compile(
-    r"\b(?:no|not|none|nothing|never|neither|nor|without|zero|free\s+of|absent"
-    r"|lacks?|lacking)\b[^.;:\n]*$",
-    re.I,
-)
-# A contrasting clause starts a fresh assertion: "no disputed reading of the date, but
-# the place is a disputed reading" asserts one, and the earlier "no" must not mask it.
-_CLAUSE_BREAK = re.compile(r",\s+(?:but|yet|though|although|while|whereas|however)\b", re.I)
-
-
-def has_disputed_reading(text: str) -> bool:
-    """True when `text` asserts a disputed reading, rather than denying one."""
-    if not text:
-        return False
-    for match in DISPUTED_READING.finditer(text):
-        lead = text[:match.start()]
-        starts = [lead.rfind(c) + 1 for c in ".;:\n"]
-        breaks = [m.end() for m in _CLAUSE_BREAK.finditer(lead)]
-        clause = lead[max(starts + breaks + [0]):]
-        if not _NEGATOR.search(clause):
-            return True
-    return False
 
 SECOND_READING_PATTERNS = [
     re.compile(r"\bsecond\s+(?:source\s+)?read(?:ing|er)\b", re.I),
