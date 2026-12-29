@@ -529,19 +529,26 @@ def scan_live_processes(archive_root: Path) -> tuple[list[dict[str, Any]], list[
 
     for pid, ppid, etime_min, cmd in raw_rows:
         cmd_low = cmd.lower()
+        # Inspect ONLY the leading executable + initial flag prefix (never prompt text!)
+        cmd_head = cmd.split("\n", 1)[0]
+        cmd_tokens = cmd_head.split(None, 16)
+        exe_tok = (cmd_tokens[0] if cmd_tokens else "").lower()
+        exe_base = Path(exe_tok).name if exe_tok else ""
+        prefix_str = " ".join(cmd_tokens[:12])
+        prefix_low = prefix_str.lower()
 
-        # Skip GUI Electron helper apps, wrapper shells, & unrelated system processes
+        # Skip GUI Electron helper apps and wrapper shells by executable path ONLY
         if (
-            "/applications/claude.app/" in cmd_low
-            or "/applications/chatgpt.app/" in cmd_low
-            or "helper.app/" in cmd_low
-            or re.match(r"^(?:/bin/|/usr/bin/)?(?:ba|z)?sh\s+-[a-z]*c\b", cmd_low)
+            "/applications/claude.app/" in exe_tok
+            or "/applications/chatgpt.app/" in exe_tok
+            or "helper.app/" in exe_tok
+            or exe_base in {"sh", "bash", "zsh"} and len(cmd_tokens) >= 2 and re.match(r"^-[a-z]*c$", cmd_tokens[1].lower())
         ):
             continue
 
-        # 1. Background support daemons
-        if "browser_shot_harvester.py" in cmd_low:
-            m_run = _RUN_ID_FLAG_RE.search(cmd)
+        # 1. Background support daemons (checked on leading command tokens, not prompt text)
+        if exe_base.startswith("python") and "browser_shot_harvester.py" in prefix_low:
+            m_run = _RUN_ID_FLAG_RE.search(prefix_str)
             daemons.append(
                 {
                     "pid": pid,
@@ -552,7 +559,7 @@ def scan_live_processes(archive_root: Path) -> tuple[list[dict[str, Any]], list[
                 }
             )
             continue
-        if cmd_low.startswith("/usr/bin/caffeinate") or " caffeinate " in cmd_low:
+        if exe_base == "caffeinate":
             daemons.append(
                 {
                     "pid": pid,
@@ -564,21 +571,26 @@ def scan_live_processes(archive_root: Path) -> tuple[list[dict[str, Any]], list[
             )
             continue
 
-        # 2. Live research CLI workers (`claude -p`, `codex exec`, wave orchestrators)
-        is_claude_cli = bool(re.search(r"(?:^|/)claude\s+(?:.*\s)?(?:-p|--print)\b", cmd))
-        is_codex_cli = bool(re.search(r"(?:^|/)codex\s+exec\b", cmd))
-        is_claude_wave = "claude_wave.py" in cmd_low
-        is_codex_wave = "codex_wave.py" in cmd_low
+        # 2. Live research CLI workers (`claude -p`, `codex [global-flags] exec`, wave orchestrators)
+        is_claude_cli = exe_base == "claude" and any(t in {"-p", "--print"} for t in cmd_tokens[1:12])
+        is_codex_cli = (
+            exe_base == "codex"
+            or (exe_base in {"node", "nodejs"} and any(Path(t).name.lower() == "codex" or t.lower().endswith("/codex") for t in cmd_tokens[1:4]))
+        ) and ("exec" in cmd_tokens[1:12])
+        is_claude_wave = exe_base.startswith("python") and "claude_wave.py" in prefix_low
+        is_codex_wave = exe_base.startswith("python") and "codex_wave.py" in prefix_low
         if not (is_claude_cli or is_codex_cli or is_claude_wave or is_codex_wave):
             continue
 
         parent_meta = orch_by_pid.get(ppid) or {}
-        m_mod = _MODEL_FLAG_RE.search(cmd)
+        m_mod = _MODEL_FLAG_RE.search(prefix_str)
         model = m_mod.group(1) if m_mod else ""
-        m_per = _PERSON_FLAG_RE.search(cmd)
+        m_per = _PERSON_FLAG_RE.search(prefix_str)
         person_hint = (m_per.group(1).split(",")[0] if m_per else "") or str(parent_meta.get("person_hint") or "")
-        m_ver = _VERIFY_DIR_RE.search(cmd)
-        is_verify = bool(m_ver or "--visual-audit" in cmd_low or "--role verifier" in cmd_low or parent_meta.get("is_verify"))
+        m_ver = _VERIFY_DIR_RE.search(prefix_str)
+        m_run = _RUN_ID_FLAG_RE.search(prefix_str)
+        run_hint = m_run.group(1) if m_run else ""
+        is_verify = bool(m_ver or "--visual-audit" in prefix_low or "--role verifier" in prefix_low or parent_meta.get("is_verify"))
         verify_hint = (Path(m_ver.group(1).split(",")[0]).name if m_ver else "") or str(parent_meta.get("verify_hint") or "")
 
         if is_claude_cli or is_claude_wave:
@@ -611,8 +623,10 @@ def scan_live_processes(archive_root: Path) -> tuple[list[dict[str, Any]], list[
                 "task": task,
                 "person_id": person_hint,
                 "verify_dir": verify_hint,
+                "run_id": run_hint,
                 "portal": "",
                 "pid": pid,
+                "ppid": ppid,
                 "elapsed_minutes": etime_min,
                 "signal": "Live OS process",
                 "is_orchestrator": is_claude_wave or is_codex_wave,
@@ -620,7 +634,13 @@ def scan_live_processes(archive_root: Path) -> tuple[list[dict[str, Any]], list[
             }
         )
 
-    return workers, daemons
+    # Collapse parent+child CLI worker pairs of the same provider (e.g. node codex wrapper + native codex child)
+    worker_prov_by_pid = {w["pid"]: w["provider"] for w in workers if not w.get("is_orchestrator")}
+    deduped_workers = [
+        w for w in workers
+        if w.get("is_orchestrator") or worker_prov_by_pid.get(w.get("ppid")) != w.get("provider")
+    ]
+    return deduped_workers, daemons
 
 
 def _infer_provider_from_slug(slug: str) -> str:
@@ -925,17 +945,31 @@ def collect_live_fleet(
         # Reconcile generic CLI worker processes with an unlinked blackboard lease for the same
         # provider so one active worker is never double-counted as both a lease and a raw process.
         pw_prov = ops_status_viz.normalize_service(pw.get("provider"))
+        pw_run = str(pw.get("run_id") or "")
         pw_task = str(pw.get("task") or "")
-        if pw_task in {"Claude CLI research worker", "Codex CLI research worker"}:
-            matched_lease = next(
-                (
-                    t for t in threads
-                    if t.get("signal") == "Blackboard lease"
-                    and t.get("pid") is None
-                    and t.get("provider") == pw_prov
-                ),
-                None,
-            )
+        if pw_task in {"Claude CLI research worker", "Codex CLI research worker"} or pw_run:
+            matched_lease = None
+            if pw_run:
+                matched_lease = next(
+                    (
+                        t for t in threads
+                        if t.get("signal") == "Blackboard lease"
+                        and t.get("pid") is None
+                        and t.get("provider") == pw_prov
+                        and str(t.get("run_id") or "") == pw_run
+                    ),
+                    None,
+                )
+            if matched_lease is None and pw_task in {"Claude CLI research worker", "Codex CLI research worker"}:
+                matched_lease = next(
+                    (
+                        t for t in threads
+                        if t.get("signal") == "Blackboard lease"
+                        and t.get("pid") is None
+                        and t.get("provider") == pw_prov
+                    ),
+                    None,
+                )
             if matched_lease is not None:
                 matched_lease["pid"] = pid
                 if isinstance(pid, int):

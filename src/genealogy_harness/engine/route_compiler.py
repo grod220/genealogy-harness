@@ -255,9 +255,10 @@ def compile_routes(root: Path | None = None, *, include_blackboard: bool = True)
         primary_vol = matching_vols[0] if matching_vols else ""
         if vols:
             for vid in vols:
-                rem_yrs = ledger.remaining_years(vid, win_lo, win_hi)
+                rem_yrs = ledger.remaining_years(vid, win_lo, win_hi, include_gaps=True)
                 vrs = ledger.by_volume.get(vid, [])
                 cov_yrs = il.merge_intervals([iv for v in vrs for iv in v.full_read_years])
+                gap_yrs = il.merge_intervals([iv for v in vrs for iv in v.gap_confirmed_years])
                 gap_conf = any(v.gap_confirmed for v in vrs)
                 acc_blk = any(v.access_blocked for v in vrs)
                 route_items.append({
@@ -265,11 +266,13 @@ def compile_routes(root: Path | None = None, *, include_blackboard: bool = True)
                     "repo": vrs[0].repo if vrs else primary_portal,
                     "target_years": [win_lo, win_hi],
                     "covered_full_read_years": [list(x) for x in cov_yrs],
+                    "gap_confirmed_years": [list(x) for x in gap_yrs],
                     "remaining_years": [list(x) for x in rem_yrs],
                     "gap_confirmed": gap_conf,
                     "access_blocked": acc_blk,
-                    # access_blocked is NOT read — only unblocked full interval coverage or confirmed register gap satisfies a route
-                    "satisfied": ((not rem_yrs) and not acc_blk) or gap_conf,
+                    # Only unblocked full interval coverage (full_read_years U gap_confirmed_years)
+                    # covering the leaf's target window satisfies a route. An out-of-window gap never closes it.
+                    "satisfied": (not rem_yrs) and not acc_blk,
                 })
         else:
             top_loc = locs[0].lower() if locs else "unknown"
@@ -278,6 +281,7 @@ def compile_routes(root: Path | None = None, *, include_blackboard: bool = True)
                 "repo": primary_portal,
                 "target_years": [win_lo, win_hi],
                 "covered_full_read_years": [],
+                "gap_confirmed_years": [],
                 "remaining_years": [[win_lo, win_hi]],
                 "gap_confirmed": False,
                 "access_blocked": False,
@@ -285,16 +289,20 @@ def compile_routes(root: Path | None = None, *, include_blackboard: bool = True)
             })
 
         all_routes_satisfied = bool(route_items) and all(r["satisfied"] for r in route_items)
-        has_core_vital_class = bool(fr_classes & {"baptism_birth", "marriage", "mixed"})
+        has_both_vital_classes = (
+            ("baptism_birth" in fr_classes and "marriage" in fr_classes)
+            or ("mixed" in fr_classes)
+        )
         missing_classes = [c for c in ("baptism_birth", "marriage") if c not in fr_classes and "mixed" not in fr_classes]
-        # Ready-to-close criteria: EVERY linked route must be satisfied (full_read or gap_confirmed)
-        # AND explicit person-linked full_read coverage must include a core vital register class
-        # (baptism/birth or marriage) or a confirmed register gap — never 3 unrelated tax/print rows!
+        # Ready-to-close criteria: EVERY linked route must have 0 remaining years in [win_lo, win_hi]
+        # (subtracting full_read_years U gap_confirmed_years, never access_blocked)
+        # AND explicit person-linked full_read/gap coverage must cover BOTH baptism_birth AND marriage
+        # (or an explicit mixed vital book). Unclassified or baptism-only rows never close a leaf.
         is_ready_close = (
             cstate == "online_open"
             and all_routes_satisfied
             and exp_fr_neg >= 1
-            and (has_core_vital_class or exp_gap_confirmed >= 1)
+            and has_both_vital_classes
         )
 
         checklist_entry = {

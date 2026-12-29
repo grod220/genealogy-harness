@@ -154,9 +154,19 @@ def _event_type(label: str) -> EventType | None:
     return EVENT_LABELS.get(label) or EVENT_LABELS.get(label.removesuffix("s"))
 
 
+MIN_VALID_YEAR = 1500
+MAX_VALID_YEAR = 2026
+
+
 def _year(text: str) -> int | None:
+    """Return the first 4-digit year ONLY when it falls in [1500, 2026]; reject implausible values cleanly."""
     match = YEAR_RE.search(text)
-    return int(match[1]) if match else None
+    if not match:
+        return None
+    val = int(match[1])
+    if not (MIN_VALID_YEAR <= val <= MAX_VALID_YEAR):
+        return None
+    return val
 
 
 def _json(path: Path) -> dict:
@@ -292,7 +302,7 @@ def _make_event(raw: str, data: Mapping[str, str], volume_id: str, town: str,
     event_type = _event_type(data.get("type", ""))
     date = data.get("date", "").strip()
     year = _year(date)
-    if not (surname and given and event_type and year):
+    if not (surname and given and event_type and year and MIN_VALID_YEAR <= year <= MAX_VALID_YEAR):
         return None
     locality = data.get("locality") or town
     locator = data.get("page") or page
@@ -1096,7 +1106,8 @@ def match_frontier(conn: sqlite3.Connection, root: str | Path, *, limit: int = 5
                    leaves: Iterable[FrontierLeaf] | None = None,
                    max_per_leaf: int | None = None,
                    exclude_people: Iterable[str] | None = None,
-                   exclude_inflight: bool = False) -> list[Match]:
+                   exclude_inflight: bool = False,
+                   parent_discovery_only: bool = False) -> list[Match]:
     """Rank plausible surname, town and year matches for open leaves as lead_only."""
     if limit < 0:
         raise ValueError("limit must be nonnegative")
@@ -1147,12 +1158,27 @@ def match_frontier(conn: sqlite3.Connection, root: str | Path, *, limit: int = 5
         if not spellings:
             continue
         query = "surname_norm : (" + " OR ".join(f'"{name}"' for name in sorted(spellings)) + ")"
+        lo_yr = max(MIN_VALID_YEAR, birth_start - 10)
+        hi_yr = min(MAX_VALID_YEAR, birth_end + (15 if parent_discovery_only else 110))
+        if lo_yr > hi_yr:
+            continue
         rows = conn.execute(
             "SELECT e.* FROM events_fts JOIN events e ON e.rowid=events_fts.rowid "
             "WHERE events_fts MATCH ? AND e.year BETWEEN ? AND ?",
-            (query, birth_start - 10, birth_end + 110),
+            (query, lo_yr, hi_yr),
         )
         for row in rows:
+            if row["year"] is None or not (MIN_VALID_YEAR <= int(row["year"]) <= MAX_VALID_YEAR):
+                continue
+            if parent_discovery_only:
+                if row["event_type"] not in {"birth", "baptism"}:
+                    continue
+                if not (row["father"] or row["mother"]):
+                    continue
+                row_given = _given_name(row["given_name"] or "")
+                leaf_given = _given_name(last[0])
+                if not row_given or not leaf_given or (row_given != leaf_given and not row_given.startswith(leaf_given[:3])):
+                    continue
             town, region, _ = _place(row["locality"] or "")
             locality = max((12 if region and region == local_region else 7
                             for local_town, local_region, _ in places if town and town == local_town
@@ -1321,6 +1347,9 @@ def main(argv: Sequence[str] | None = None, *, root: str | Path | None = None) -
     match = commands.add_parser("match-frontier")
     match.add_argument("--limit", type=_limit, default=50)
     match.add_argument("--exclude-inflight", action="store_true", help="Skip people leased on the blackboard or staged in unintegrated contributions")
+    match.add_argument("--parent-discovery-only", action="store_true", help="Restrict matches to birth/baptism rows naming at least one parent where the child given name matches the leaf")
+    match.add_argument("--all-roots", action="store_true", help="Compatibility flag (frontier already includes all roots)")
+    match.add_argument("--include-step-inlaws", action="store_true", help="Compatibility flag (frontier already includes step/in-law priority lines)")
     match.add_argument("--json", action="store_true")
     counts = commands.add_parser("stats")
     counts.add_argument("--json", action="store_true")
@@ -1346,7 +1375,13 @@ def main(argv: Sequence[str] | None = None, *, root: str | Path | None = None) -
                     for cluster in report["towns"]:
                         print(f"{cluster['leaf_count']:>6}  {cluster['town']}, {cluster['region']}")
             elif args.command == "match-frontier":
-                matches = match_frontier(conn, args.root, limit=args.limit, exclude_inflight=args.exclude_inflight)
+                matches = match_frontier(
+                    conn,
+                    args.root,
+                    limit=args.limit,
+                    exclude_inflight=args.exclude_inflight,
+                    parent_discovery_only=args.parent_discovery_only,
+                )
                 if args.json:
                     print(json.dumps(matches, indent=2, ensure_ascii=False))
                 else:

@@ -37,14 +37,21 @@ _MATRICULA_RE = re.compile(r"\b(kb\d{2,4}[-_]\d{1,3}(?:[-_][a-z0-9]+)?)\b", re.I
 _ARCINSYS_RE = re.compile(r"\b(arcinsys[-_\s:#]*\d{5,9})\b", re.IGNORECASE)
 _IA_RE = re.compile(r"archive\.org/(?:details|download)/([a-z0-9._-]+)", re.IGNORECASE)
 
-_YEAR_RANGE_RE = re.compile(r"\b(1[4-9]\d{2}|20[0-2]\d)\s*(?:[-–—/]|to|through|thru)\s*(1[4-9]\d{2}|20[0-2]\d|\d{2})\b", re.IGNORECASE)
+_YEAR_RANGE_4_RE = re.compile(
+    r"\b(1[4-9]\d{2}|20[0-2]\d)\s*(?:[-–—/]|to|through|thru)\s*(?:(?:\d{1,2}\s+)?(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z.]*\s+)?(1[4-9]\d{2}|20[0-2]\d)\b",
+    re.IGNORECASE,
+)
+_YEAR_RANGE_2_RE = re.compile(
+    r"\b(1[4-9]\d{2}|20[0-2]\d)\s*[-–—/]\s*(\d{2})(?![0-9]|\s*(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec|[a-z]{3,}))\b",
+    re.IGNORECASE,
+)
 _SINGLE_YEAR_RE = re.compile(r"\b(1[4-9]\d{2}|20[0-2]\d)\b")
 _FRAME_RANGE_RE = re.compile(
     r"\b(?:img|imgs|image|images|bild|bilder|frame|frames|f\.|fol\.?|p\.|pp\.?|pg=?)\s*#?\s*(\d{1,5})\s*(?:[-–—]|to|thru)\s*(\d{1,5})\b",
     re.IGNORECASE,
 )
 
-FULL_READ_STATUSES = {"exhausted_negative", "gap_confirmed", "access_blocked", "positive", "complete"}
+FULL_READ_STATUSES = {"exhausted_negative", "positive", "complete"}
 NEGATIVE_CLOSURE_STATUSES = {"exhausted_negative", "gap_confirmed", "access_blocked"}
 
 
@@ -118,17 +125,20 @@ def parse_year_intervals(text: str) -> list[Interval]:
     s = str(text)
     found: list[Interval] = []
     used_spans: list[tuple[int, int]] = []
-    for m in _YEAR_RANGE_RE.finditer(s):
+    for m in _YEAR_RANGE_4_RE.finditer(s):
+        y1, y2 = int(m.group(1)), int(m.group(2))
+        if 1400 <= y1 <= 2030 and 1400 <= y2 <= 2030 and abs(y2 - y1) <= 400:
+            found.append((min(y1, y2), max(y1, y2)))
+            used_spans.append(m.span())
+    for m in _YEAR_RANGE_2_RE.finditer(s):
+        if any(not (m.end() <= a or m.start() >= b) for a, b in used_spans):
+            continue
         y1 = int(m.group(1))
-        raw2 = m.group(2)
-        if len(raw2) == 2:
-            century = (y1 // 100) * 100
-            y2 = century + int(raw2)
-            if y2 < y1:
-                y2 += 100
-        else:
-            y2 = int(raw2)
-        if 1400 <= y1 <= 2030 and 1400 <= y2 <= 2030 and (y2 - y1) <= 400:
+        century = (y1 // 100) * 100
+        y2 = century + int(m.group(2))
+        if y2 < y1:
+            y2 += 100
+        if 1400 <= y1 <= 2030 and 1400 <= y2 <= 2030 and (y2 - y1) <= 100:
             found.append((min(y1, y2), max(y1, y2)))
             used_spans.append(m.span())
     if not found:
@@ -214,24 +224,47 @@ def canonical_volume_id(raw_id: str = "", *, repo: str = "", series: str = "", s
     return f"{c_repo}:{base[:56]}" if base else f"{c_repo}:unscoped"
 
 
+_CLASS_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
+    ("baptism_birth", re.compile(r"\b(?:tauf\w*|bapt\w*|birth\w*|nati|nacim\w*|christen\w*|geburt\w*)\b", re.IGNORECASE)),
+    ("marriage", re.compile(r"\b(?:trau\w*|heirat\w*|marr\w*|matrimon\w*|kopul\w*|copul\w*|bann\w*|ehe(?:buch|register|vertrag|verträge|vertraege|schliess\w*|schließ\w*)?)\b", re.IGNORECASE)),
+    ("death_burial", re.compile(r"\b(?:bestatt\w*|begräb\w*|begrab\w*|beerdig\w*|sterb\w*|burial\w*|death\w*|mort\w*|defunt\w*|tote\w*|tod(?:es)?\w*)\b", re.IGNORECASE)),
+    ("probate", re.compile(r"\b(?:probate\w*|wills?|estate\w*|orphan\w*|nachlass\w*|testament\w*)\b", re.IGNORECASE)),
+    ("land_deed", re.compile(r"\b(?:deeds?|land\s+(?:record|grant|book|roll|deed)|patent\w*|cadastr\w*|grundbuch\w*|erbenzins\w*)\b", re.IGNORECASE)),
+    ("census_tax_confirm", re.compile(r"\b(?:census\w*|padr[oó]n\w*|steuer\w*|tax(?:es|\s+roll|\s+list)?|muster\w*|konfirm\w*|confirm\w*)\b", re.IGNORECASE)),
+    ("index", re.compile(r"\b(?:index\w*|alphabetisch\w*\s+verzeichnis\w*|verzeichnis\w*)\b", re.IGNORECASE)),
+]
+_EXPLICIT_MIXED_RE = re.compile(
+    r"\b(?:kirchenbuch|kirchenbücher|familienregister|familienbuch|ortssippenbuch|ofb|vital\s+records?|bmd|parish\s+registers?|mis[cz]ell\w*)\b",
+    re.IGNORECASE,
+)
+
+
+def canonical_record_classes(series: str = "", scope: str = "") -> set[str]:
+    """Return ALL matched genealogical event classes using word boundaries; fallback is 'unclassified'."""
+    blob = f"{series or ''} {scope or ''}"
+    matched: set[str] = set()
+    for cls_name, pat in _CLASS_PATTERNS:
+        if pat.search(blob):
+            matched.add(cls_name)
+    vital_hits = matched & {"baptism_birth", "marriage", "death_burial"}
+    if len(vital_hits) >= 2:
+        matched.add("mixed")
+    elif not matched and _EXPLICIT_MIXED_RE.search(blob):
+        matched.add("mixed")
+    if not matched:
+        matched.add("unclassified")
+    return matched
+
+
 def canonical_record_class(series: str = "", scope: str = "") -> str:
-    """Classify record series into coarse genealogical event classes."""
-    blob = f"{series or ''} {scope or ''}".lower()
-    if any(k in blob for k in ("tauf", "bapt", "birth", "nati", "nacim", "christen", "geburt")):
-        return "baptism_birth"
-    if any(k in blob for k in ("trau", "heirat", "marr", "matrimon", "kopul", "copul", "bann", "ehe")):
-        return "marriage"
-    if any(k in blob for k in ("bestatt", "begräb", "begrab", "sterb", "burial", "death", "mort", "defunt", "tod")):
-        return "death_burial"
-    if any(k in blob for k in ("probate", "will", "estate", "orphan", "nachlass", "testament")):
-        return "probate"
-    if any(k in blob for k in ("deed", "land", "patent", "cadastr", "grundbuch", "erbenzins")):
-        return "land_deed"
-    if any(k in blob for k in ("census", "padrón", "padron", "steuer", "tax", "muster", "konfirm", "confirm")):
-        return "census_tax_confirm"
-    if any(k in blob for k in ("index", "register", "verzeichnis", "alphabet")):
-        return "index"
-    return "mixed"
+    """Classify record series into a primary coarse genealogical event class."""
+    classes = canonical_record_classes(series, scope)
+    if "mixed" in classes:
+        return "mixed"
+    for pref in ("baptism_birth", "marriage", "death_burial", "probate", "land_deed", "census_tax_confirm", "index"):
+        if pref in classes:
+            return pref
+    return "unclassified"
 
 
 @dataclass
@@ -241,6 +274,7 @@ class VolumeRecord:
     record_class: str
     localities: set[str] = field(default_factory=set)
     full_read_years: list[Interval] = field(default_factory=list)
+    gap_confirmed_years: list[Interval] = field(default_factory=list)
     partial_years: list[Interval] = field(default_factory=list)
     full_read_frames: list[Interval] = field(default_factory=list)
     partial_frames: list[Interval] = field(default_factory=list)
@@ -253,12 +287,16 @@ class VolumeRecord:
 
     def finalize(self) -> None:
         self.full_read_years = merge_intervals(self.full_read_years)
+        self.gap_confirmed_years = merge_intervals(self.gap_confirmed_years)
         self.partial_years = merge_intervals(self.partial_years)
         self.full_read_frames = merge_intervals(self.full_read_frames)
         self.partial_frames = merge_intervals(self.partial_frames)
 
-    def remaining_years(self, target_start: int, target_end: int) -> list[Interval]:
-        return subtract_intervals([(target_start, target_end)], self.full_read_years)
+    def remaining_years(self, target_start: int, target_end: int, *, include_gaps: bool = True) -> list[Interval]:
+        covered = list(self.full_read_years)
+        if include_gaps:
+            covered.extend(self.gap_confirmed_years)
+        return subtract_intervals([(target_start, target_end)], covered)
 
     def remaining_frames(self, frame_start: int, frame_end: int) -> list[Interval]:
         return subtract_intervals([(frame_start, frame_end)], self.full_read_frames)
@@ -270,6 +308,7 @@ class VolumeRecord:
             "record_class": self.record_class,
             "localities": sorted(self.localities),
             "full_read_years": [list(iv) for iv in self.full_read_years],
+            "gap_confirmed_years": [list(iv) for iv in self.gap_confirmed_years],
             "partial_years": [list(iv) for iv in self.partial_years],
             "full_read_frames": [list(iv) for iv in self.full_read_frames],
             "partial_frames": [list(iv) for iv in self.partial_frames],
@@ -311,12 +350,16 @@ class IntervalLedger:
         target_start: int,
         target_end: int,
         record_class: str | None = None,
+        *,
+        include_gaps: bool = True,
     ) -> list[Interval]:
         covered: list[Interval] = []
         for vr in self.by_volume.get(volume_id, []):
             if record_class and vr.record_class not in {record_class, "mixed"}:
                 continue
             covered.extend(vr.full_read_years)
+            if include_gaps:
+                covered.extend(vr.gap_confirmed_years)
         return subtract_intervals([(target_start, target_end)], covered)
 
     def remaining_frames(
@@ -397,38 +440,55 @@ def build_interval_ledger(root: Path | None = None, *, include_blackboard: bool 
         )
         if vid.endswith(":unscoped"):
             rows_unscoped_volume += 1
+        rclasses = canonical_record_classes(series, scope)
         rclass = canonical_record_class(series, scope)
-        key = (vid, rclass)
-        vr = ledger.volumes.get(key)
-        if vr is None:
-            vr = VolumeRecord(volume_id=vid, repo=repo, record_class=rclass)
-            ledger.volumes[key] = vr
-        if loc:
-            vr.localities.add(loc)
-        vr.coverage_ids.append(cid)
-
-        yr_ivs = parse_year_intervals(f"{years_str} {series}")
+        # Years field is authoritative — never merge it with the catalog span in `series`,
+        # which otherwise credits a 2-year read with a 63-year volume title span.
+        yr_ivs = parse_year_intervals(years_str)
+        if not yr_ivs:
+            yr_ivs = parse_year_intervals(series)
         if not yr_ivs:
             yr_ivs = parse_year_intervals(scope)
         fr_ivs = parse_frame_intervals(f"{series} {scope}")
 
+        # Record volume intervals under each matched vital/specific class (or primary class)
+        vol_classes = sorted(rclasses - {"mixed"}) if (rclasses - {"mixed"}) else [rclass]
+        if "mixed" in rclasses and not (rclasses & {"baptism_birth", "marriage", "death_burial"}):
+            vol_classes = ["mixed"]
+
         is_full_read = ev_lvl == "full_read" and status in FULL_READ_STATUSES
+        is_gap_confirmed = status == "gap_confirmed" and (not ev_lvl or ev_lvl == "full_read")
         if is_full_read:
             rows_full_read += 1
-            vr.full_read_count += 1
-            vr.full_read_years.extend(yr_ivs)
-            vr.full_read_frames.extend(fr_ivs)
-        else:
-            if status == "partial_band":
-                rows_partial += 1
-            vr.partial_count += 1
-            vr.partial_years.extend(yr_ivs)
-            vr.partial_frames.extend(fr_ivs)
+        elif status == "partial_band":
+            rows_partial += 1
 
-        if status == "gap_confirmed":
-            vr.gap_confirmed = True
-        if status == "access_blocked":
-            vr.access_blocked = True
+        target_vrs: list[VolumeRecord] = []
+        for vc in vol_classes:
+            key = (vid, vc)
+            vr = ledger.volumes.get(key)
+            if vr is None:
+                vr = VolumeRecord(volume_id=vid, repo=repo, record_class=vc)
+                ledger.volumes[key] = vr
+            if loc:
+                vr.localities.add(loc)
+            vr.coverage_ids.append(cid)
+            if is_full_read:
+                vr.full_read_count += 1
+                vr.full_read_years.extend(yr_ivs)
+                vr.full_read_frames.extend(fr_ivs)
+            elif is_gap_confirmed:
+                vr.gap_confirmed = True
+                vr.gap_confirmed_years.extend(yr_ivs)
+            else:
+                vr.partial_count += 1
+                vr.partial_years.extend(yr_ivs)
+                vr.partial_frames.extend(fr_ivs)
+            if status == "gap_confirmed":
+                vr.gap_confirmed = True
+            if status == "access_blocked":
+                vr.access_blocked = True
+            target_vrs.append(vr)
 
         # Explicit person linkage
         pids = [str(p).strip() for p in (entry.get("people") or entry.get("person_ids") or []) if p]
@@ -438,7 +498,8 @@ def build_interval_ledger(root: Path | None = None, *, include_blackboard: bool 
         if pids:
             rows_with_person += 1
             for pid in pids:
-                vr.explicit_people.add(pid)
+                for vr in target_vrs:
+                    vr.explicit_people.add(pid)
                 ps = ledger.by_person.get(pid)
                 if ps is None:
                     ps = PersonCoverageSummary(person_id=pid)
@@ -452,7 +513,8 @@ def build_interval_ledger(root: Path | None = None, *, include_blackboard: bool 
                     ps.full_read_neg_ids.append(cid)
                     ps.volumes_full_read.add(vid)
                     ps.repos_full_read.add(repo)
-                    ps.full_read_record_classes.add(rclass)
+                    if status != "access_blocked":
+                        ps.full_read_record_classes.update(rclasses)
                     if status in {"gap_confirmed", "access_blocked"}:
                         ps.explicit_gap_or_wall += 1
                     if status == "gap_confirmed":
@@ -472,14 +534,18 @@ def build_interval_ledger(root: Path | None = None, *, include_blackboard: bool 
                     continue
                 repo = canonical_repo(arch_id, scope)
                 vid = canonical_volume_id(arch_id, repo=repo, scope=scope)
-                rclass = canonical_record_class(arch_id, scope)
-                key = (vid, rclass)
-                vr = ledger.volumes.get(key)
-                if vr is None:
-                    vr = VolumeRecord(volume_id=vid, repo=repo, record_class=rclass)
-                    ledger.volumes[key] = vr
-                vr.full_read_years.extend(parse_year_intervals(f"{band} {scope}"))
-                vr.full_read_frames.extend(parse_frame_intervals(f"{band} {scope}"))
+                rclasses = canonical_record_classes(arch_id, scope)
+                vol_classes = sorted(rclasses - {"mixed"}) if (rclasses - {"mixed"}) else [canonical_record_class(arch_id, scope)]
+                nb_yrs = parse_year_intervals(band) or parse_year_intervals(scope)
+                nb_frs = parse_frame_intervals(band) or parse_frame_intervals(scope)
+                for vc in vol_classes:
+                    key = (vid, vc)
+                    vr = ledger.volumes.get(key)
+                    if vr is None:
+                        vr = VolumeRecord(volume_id=vid, repo=repo, record_class=vc)
+                        ledger.volumes[key] = vr
+                    vr.full_read_years.extend(nb_yrs)
+                    vr.full_read_frames.extend(nb_frs)
         except Exception:
             pass
 

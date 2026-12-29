@@ -516,8 +516,6 @@ def check_collision(
             if holder.get("person_id") == person_id:
                 if run_id and holder.get("run_id") == run_id:
                     continue
-                if service and holder.get("service") == service and not archival_id:
-                    continue
                 return {
                     "collision": True,
                     "reason": "active_person_lease",
@@ -1078,6 +1076,49 @@ def occ_partition_deltas(
             for other in idxs[1:]:
                 union(idxs[0], other)
 
+    # Cross-pending near-duplicate new-ancestor detection (catches two concurrent workers
+    # inventing different IDs for the same newly discovered parent before blind review/merge)
+    pending_people_by_name: dict[tuple[str, str], list[tuple[int, str, str, str, set[str], set[str]]]] = defaultdict(list)
+    near_dup_between_pending: list[dict[str, Any]] = []
+    seen_pending_pairs: set[tuple[str, str, str, str]] = set()
+    for idx, (cid, d) in enumerate(active_deltas):
+        children_by_parent: dict[str, set[str]] = defaultdict(set)
+        for rel in d.get("add_relationships") or []:
+            if isinstance(rel, dict) and rel.get("parent") and rel.get("child"):
+                children_by_parent[str(rel["parent"])].add(str(rel["child"]))
+        for p_obj in d.get("add_people") or []:
+            if not isinstance(p_obj, dict) or not p_obj.get("id"):
+                continue
+            npid = str(p_obj["id"])
+            nname = str(p_obj.get("name") or "")
+            p_places = _person_place_tokens(p_obj)
+            p_children = children_by_parent.get(npid, set())
+            for nk in _person_name_keys(p_obj):
+                for o_idx, o_cid, o_pid, o_name, o_places, o_children in pending_people_by_name.get(nk, ()):
+                    if o_idx == idx:
+                        continue
+                    shared_places = sorted(p_places & o_places)
+                    shared_children = sorted(p_children & o_children)
+                    if not (shared_places or shared_children):
+                        continue
+                    pair_key = tuple(sorted([(cid, npid), (o_cid, o_pid)]))
+                    flat_key = (pair_key[0][0], pair_key[0][1], pair_key[1][0], pair_key[1][1])
+                    if flat_key in seen_pending_pairs:
+                        continue
+                    seen_pending_pairs.add(flat_key)
+                    union(idx, o_idx)
+                    near_dup_between_pending.append({
+                        "delta_a": o_cid,
+                        "person_a": o_pid,
+                        "name_a": o_name,
+                        "delta_b": cid,
+                        "person_b": npid,
+                        "name_b": nname,
+                        "shared_places": shared_places[:5],
+                        "shared_children": shared_children[:5],
+                    })
+                pending_people_by_name[nk].append((idx, cid, npid, nname, p_places, p_children))
+
     components: dict[int, list[str]] = defaultdict(list)
     for idx in range(len(active_deltas)):
         components[find(idx)].append(active_deltas[idx][0])
@@ -1102,6 +1143,8 @@ def occ_partition_deltas(
         "cas_stale_id_collisions_with_head": sorted(stale_against_main),
         "near_dup_collisions_with_head": near_dup_against_head,
         "near_dup_collision_count": len(near_dup_against_head),
+        "near_dup_between_pending": near_dup_between_pending,
+        "near_dup_between_pending_count": len(near_dup_between_pending),
     }
 
 
@@ -1301,19 +1344,20 @@ def main(argv: list[str] | None = None) -> int:
     sub = parser.add_subparsers(dest="command", required=True)
 
     ls = sub.add_parser("lease", help="Acquire a cross-service CRDT work-unit lease")
-    ls.add_argument("--archival-id", required=True)
+    ls.add_argument("--archival-id", "--unit-id", dest="archival_id", required=True)
     ls.add_argument("--band", default="")
     ls.add_argument("--surname-skel", default="")
     ls.add_argument("--person-id", default="")
-    ls.add_argument("--service", required=True, help="e.g., agy, codex, claude")
-    ls.add_argument("--run-id", required=True)
+    ls.add_argument("--service", "--provider", dest="service", required=True, help="e.g., agy, codex, claude")
+    ls.add_argument("--run-id", default="manual-run")
+    ls.add_argument("--note", default="", help="Optional advisory note (ignored by lease key)")
     ls.add_argument("--ttl-minutes", type=int, default=DEFAULT_LEASE_TTL_MINUTES)
     ls.add_argument("--json", action="store_true")
 
     rl = sub.add_parser("release", help="Release an active CRDT work-unit lease")
-    rl.add_argument("--unit-id", required=True)
+    rl.add_argument("--unit-id", "--archival-id", dest="unit_id", required=True)
     rl.add_argument("--generation")
-    rl.add_argument("--service", default="")
+    rl.add_argument("--service", "--provider", dest="service", default="")
     rl.add_argument("--run-id", default="")
     rl.add_argument("--json", action="store_true")
 

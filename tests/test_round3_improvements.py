@@ -70,8 +70,8 @@ class TestRound3RouteCompiler(unittest.TestCase):
                             "status": "exhausted_negative", "evidence_level": "full_read", "people": ["taxLeaf"],
                         },
                         {
-                            "id": "COV-BAP-1", "repository": "Archion", "series": "Taufen 1690-1760",
-                            "scope": "ARCHION-900010 Taufen 1690-1760", "years": "1690-1760",
+                            "id": "COV-BAP-1", "repository": "Archion", "series": "Taufen und Trauungen 1690-1760",
+                            "scope": "ARCHION-900010 Taufen und Trauungen 1690-1760", "years": "1690-1760",
                             "status": "exhausted_negative", "evidence_level": "full_read", "people": ["bapLeaf"],
                         },
                         {

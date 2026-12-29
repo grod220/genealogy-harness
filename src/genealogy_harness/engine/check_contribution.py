@@ -189,16 +189,184 @@ def broken_local_links(run_dir, root=None):
     return problems
 
 
-def dry_run_delta(delta_path, root=None):
-    """Run the exact tree_patch validation used at integration (dry run, no claim). Return error text or None."""
+_IA_ITEM_PAGE_RE = re.compile(
+    r"archive\.org/(?:details|download|stream)/([a-z0-9._-]+)/.*?(?:page/(n?\d+)|_(\d{4})(?:_w\d+)?\.(?:jpg|jp2|png))",
+    re.IGNORECASE,
+)
+_FS_ARK_IMG_RE = re.compile(r"familysearch\.org/ark:/61903/([0-9:a-zA-Z_-]+)", re.IGNORECASE)
+_NS_REC_ID_RE = re.compile(r"archives\.novascotia\.ca/vital-statistics/([a-z]+)/?\?id=(\d+)", re.IGNORECASE)
+_OCR_MIXED_SPOT_RE = re.compile(
+    r"\b(?:ocr\s+(?:search|screen|scan|text)|djvu\.txt)\b",
+    re.IGNORECASE,
+)
+_SECONDARY_ONLY_GRADES = frozenset({"secondary_compiled", "member_tree"})
+
+
+def _source_page_locator_key(src: dict) -> str:
+    """Return a page-specific locator key (never matching bare book URLs) or empty string."""
+    blob = " ".join(str(src.get(k) or "") for k in ("url", "path", "citation", "notes"))
+    m = _NS_REC_ID_RE.search(blob)
+    if m:
+        return f"ns:{m.group(1).lower()}:{m.group(2)}"
+    m = _IA_ITEM_PAGE_RE.search(blob)
+    if m:
+        page = (m.group(2) or m.group(3) or "").lower().lstrip("0") or "0"
+        return f"ia:{m.group(1).lower()}:{page}"
+    m = _FS_ARK_IMG_RE.search(blob)
+    if m:
+        return f"fs:{m.group(1)}"
+    return ""
+
+
+def preverify_lint(patch: dict, root: Path | None = None, *, delta_name: str = "proposed-delta.json") -> tuple[list[str], list[str]]:
+    """Deterministic pre-verifier lint catching duplicate sources, over-graded compilations, and OCR full-read overclaims.
+
+    Returns `(blocking_issues, warnings)`.
+    """
+    import hashlib as _hashlib
+
+    scan_root = Path(root) if root is not None else ROOT
+    issues: list[str] = []
+    warnings: list[str] = []
+    if not isinstance(patch, dict):
+        return issues, warnings
+
+    # Load existing sources & manifest SHA-256 index
+    sources_by_id: dict[str, dict] = {}
+    existing_by_locator: dict[str, str] = {}
+    existing_by_path: dict[str, str] = {}
+    sources_path = scan_root / "family/sources.json"
+    if sources_path.is_file():
+        try:
+            sdata = json.loads(sources_path.read_text(encoding="utf-8"))
+            for s in sdata.get("sources") or []:
+                if not isinstance(s, dict) or not s.get("id"):
+                    continue
+                sid = str(s["id"])
+                sources_by_id[sid] = s
+                loc_key = _source_page_locator_key(s)
+                if loc_key and loc_key not in existing_by_locator:
+                    existing_by_locator[loc_key] = sid
+                spath = str(s.get("path") or "").strip()
+                if spath and not spath.startswith(("http://", "https://")):
+                    existing_by_path[spath] = sid
+        except (OSError, ValueError):
+            pass
+
+    existing_sha_to_sid: dict[str, str] = {}
+    manifest_path = scan_root / "project/private-evidence-manifest.json"
+    if manifest_path.is_file() and existing_by_path:
+        try:
+            mdata = json.loads(manifest_path.read_text(encoding="utf-8"))
+            files_map = mdata.get("files") if isinstance(mdata, dict) else None
+            if isinstance(files_map, dict):
+                for rel_path, meta in files_map.items():
+                    if not isinstance(meta, dict):
+                        continue
+                    sha = str(meta.get("sha256") or "").strip().lower()
+                    sid = existing_by_path.get(rel_path)
+                    if sha and sid and sha not in existing_sha_to_sid:
+                        existing_sha_to_sid[sha] = sid
+        except (OSError, ValueError):
+            pass
+
+    # Index newly added sources by ID/alias for relationship grade validation
+    patch_sources: dict[str, dict] = {}
+    for idx, src in enumerate(patch.get("add_sources") or []):
+        if not isinstance(src, dict):
+            continue
+        for key_f in ("id", "alias"):
+            sv = str(src.get(key_f) or "").strip()
+            if sv:
+                patch_sources[sv] = src
+
+        # 1. Duplicate image SHA-256 (blocking)
+        raw_path = str(src.get("path") or "").strip()
+        if raw_path and not raw_path.startswith(("http://", "https://")):
+            p_cand = Path(raw_path) if Path(raw_path).is_absolute() else (scan_root / raw_path)
+            if p_cand.is_file():
+                try:
+                    file_sha = _hashlib.sha256(p_cand.read_bytes()).hexdigest().lower()
+                except OSError:
+                    file_sha = ""
+                if file_sha and file_sha in existing_sha_to_sid:
+                    dup_sid = existing_sha_to_sid[file_sha]
+                    issues.append(
+                        f"{delta_name}: add_sources[{idx}] image SHA-256 duplicates already-registered "
+                        f"source {dup_sid} ({raw_path}); reuse {dup_sid} instead of adding a duplicate source"
+                    )
+
+        # 2. Duplicate page-level locator (warning)
+        loc_key = _source_page_locator_key(src)
+        if loc_key and loc_key in existing_by_locator:
+            dup_sid = existing_by_locator[loc_key]
+            warnings.append(
+                f"{delta_name}: add_sources[{idx}] page locator ({loc_key}) matches existing source {dup_sid}; "
+                f"verify whether this is a distinct entry on the same page or a duplicate source"
+            )
+
+    # 3. Over-graded relationship claims supported solely by secondary_compiled / member_tree sources (blocking)
+    for op_name in ("add_relationships", "update_relationships"):
+        for idx, rel in enumerate(patch.get(op_name) or []):
+            if not isinstance(rel, dict):
+                continue
+            status = str(rel.get("status") or "").strip().lower()
+            if status not in {"documented", "verified"}:
+                continue
+            sids = [
+                str(s).strip()
+                for s in (list(rel.get("sources") or []) + list(rel.get("add_sources") or []))
+                if s
+            ]
+            if not sids:
+                continue
+            grades: list[str] = []
+            for sid in sids:
+                sobj = patch_sources.get(sid) or sources_by_id.get(sid)
+                if isinstance(sobj, dict):
+                    g = str(sobj.get("source_grade") or "").strip().lower()
+                    if g:
+                        grades.append(g)
+            if grades and len(grades) == len(sids) and all(g in _SECONDARY_ONLY_GRADES for g in grades):
+                issues.append(
+                    f"{delta_name}: {op_name}[{idx}] grades relationship '{status}' using only "
+                    f"secondary_compiled/member_tree source(s) ({', '.join(sids)}); downgrade to 'candidate'/'likely' "
+                    f"or cite a primary_original / primary_derivative source"
+                )
+
+    # 4. Full-read coverage row describing OCR/index search + spot check (warning)
+    for idx, cov in enumerate(patch.get("add_coverage") or []):
+        if not isinstance(cov, dict):
+            continue
+        ev_lvl = str(cov.get("evidence_level") or "").strip().lower()
+        if ev_lvl == "full_read":
+            blob = f"{cov.get('series') or ''} {cov.get('scope') or ''} {cov.get('notes') or ''}"
+            if _OCR_MIXED_SPOT_RE.search(blob) and not _OCR_ONLY_SCOPE_RE.search(blob):
+                warnings.append(
+                    f"{delta_name}: add_coverage[{idx}] claims evidence_level='full_read' while referencing "
+                    "OCR/djvu.txt search; ensure scope is strictly limited to visually read pages or use 'partial_band'"
+                )
+
+    return issues, warnings
+
+
+def dry_run_delta_with_advisories(delta_path, root=None):
+    """Run tree_patch dry-run and return `(error_text_or_none, proof_advisory_list)`."""
     from genealogy_harness.engine import tree_patch
 
     try:
         patch = json.loads(Path(delta_path).read_text(encoding="utf-8"))
-        tree_patch.apply_patch(patch, root=Path(root) if root is not None else ROOT, dry_run=True)
+        res = tree_patch.apply_patch(patch, root=Path(root) if root is not None else ROOT, dry_run=True)
+        advisories = list(res.get("proof_advisory") or []) if isinstance(res, dict) else []
+        return None, advisories
     except (OSError, ValueError, KeyError, TypeError) as error:
-        return str(error)
-    return None
+        return str(error), []
+
+
+def dry_run_delta(delta_path, root=None):
+    """Run the exact tree_patch validation used at integration (dry run, no claim). Return error text or None."""
+    err, _ = dry_run_delta_with_advisories(delta_path, root=root)
+    return err
 
 
 def _active_claim_tokens(root):
@@ -388,6 +556,7 @@ def inspect_contribution(run_dir, *, validate_patch=False):
         warnings.append("Missing ## New leads section (record 'None identified' if no leads arose)")
 
     local_leads = extract_local_leads(leads_section)
+    dry_proof_advisories: list[str] = []
 
     check_text = (proposed_section or "") + "\n" + (outcome_section or "")
     delta_files = [run_dir / name for name in TREE_DELTA_NAMES if (run_dir / name).exists()]
@@ -410,11 +579,19 @@ def inspect_contribution(run_dir, *, validate_patch=False):
             cov_rows = []
         for idx, cov_row in enumerate(cov_rows if isinstance(cov_rows, list) else []):
             issues.extend(coverage_row_problems(cov_row, idx, delta_path.name))
-        # Already-integrated deltas would collide with their own canonical rows; only dry-run pending ones.
+        # Already-integrated deltas would collide with their own canonical rows; only dry-run & lint pending ones.
         if validate_patch and receipt_status(run_dir, delta_path) != "matched":
-            dry_err = dry_run_delta(delta_path)
+            lint_issues, lint_warnings = preverify_lint(delta_obj, root=ROOT, delta_name=delta_path.name)
+            issues.extend(lint_issues)
+            warnings.extend(lint_warnings)
+            dry_err, dry_advisories = dry_run_delta_with_advisories(delta_path)
             if dry_err:
                 issues.append(f"{delta_path.name}: tree_patch dry run failed: {dry_err}")
+            for adv in dry_advisories:
+                if isinstance(adv, str) and adv.strip():
+                    dry_proof_advisories.append(adv.strip())
+                elif isinstance(adv, dict):
+                    dry_proof_advisories.append(str(adv.get("message") or adv))
     if not delta_files:
         proposes_consequential |= any(p.search(check_text) for p in CONSEQUENTIAL_PATTERNS)
     has_companion_second_reading = second_reading_file.is_file() and len(companion_second_text.strip()) >= 40
@@ -450,8 +627,8 @@ def inspect_contribution(run_dir, *, validate_patch=False):
     )
     cited_paths = sorted(set(re.findall(r"(?:documents|research|notes|archive|dna)/[^\s\)\]`\"'>]+", text)))
 
-    # RFC-006 non-blocking proof-audit advisory: surface quote readiness & detached blank reviews
-    proof_advisory = []
+    # RFC-006 non-blocking proof-audit advisory: surface quote readiness, detached blank reviews, and dry-run advisories
+    proof_advisory = list(dry_proof_advisories)
     if has_companion_second_reading:
         # Cross-model independence check: warn when author provider (from run_dir/run_id) matches Reviewer: provider
         if proposes_consequential:
