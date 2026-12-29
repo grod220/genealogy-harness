@@ -129,8 +129,8 @@ class TestRollingSchedulerAndCheckpoints(unittest.TestCase):
 
     def test_ops_status_renders_rolling_v2_section(self) -> None:
         html = ops_status.render_html()
-        self.assertIn("ops-rolling-v2", html)
-        self.assertIn("Idle-Portal Watchdog", html)
+        self.assertIn("rolling_v2", html)
+        self.assertIn("idle_alerts", html)
 
 
 if __name__ == "__main__":

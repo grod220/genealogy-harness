@@ -379,20 +379,28 @@ def _infer_world_for_bio_line(line: dict[str, Any], arch_cfg: dict[str, Any]) ->
 
 
 def _match_line_id(note: dict[str, Any], all_lines: list[dict[str, Any]]) -> str | None:
+    """Attribute a run note to a family line only on an explicit id, full line name or whole-word surname.
+
+    Given names and generic words ("Anna" inside "Hannah") must never decide the line.
+    """
     if note.get("line_id"):
         return str(note["line_id"])
-    hay = f"{note.get('line', '')} {note.get('anchor', '')} {note.get('text', '')}".lower()
+    hay = f"{note.get('line', '')} {note.get('anchor', '')} {note.get('text', '')}"
     if not hay.strip():
         return None
+
+    def _has(word: str) -> bool:
+        return bool(word) and re.search(rf"(?<!\w){re.escape(word)}(?!\w)", hay) is not None
+
     for ln in all_lines:
         lid = str(ln.get("id") or "")
-        short = str(ln.get("short_name") or ln.get("name") or "").lower()
-        tokens = [t for t in re.split(r"[^a-z0-9]+", short) if len(t) >= 4]
-        if lid and lid.lower() in hay:
+        if _has(lid) or _has(str(ln.get("name") or "")) or _has(str(ln.get("short_name") or "")):
             return lid
-        for tok in reversed(tokens):
-            if tok in hay:
-                return lid
+    for ln in all_lines:
+        # Descriptive labels such as "Unknown parent (theory)" end in a lowercase or bracketed word, so they have no surname.
+        surname = str(ln.get("short_name") or ln.get("name") or "").split(" ")[-1]
+        if len(surname) >= 4 and surname[:1].isupper() and _has(surname):
+            return str(ln.get("id") or "")
     return None
 
 
@@ -820,7 +828,8 @@ def build_viz_payload(
     exp_d = _parse_subscription_expiry(local_cfg, "archion") if isinstance(arch_sub, dict) else None
     today_d = now.date()
     arch_pol = portal_status.get_rate_policy("archion.de") or {}
-    arch_daily_cap = int(arch_pol.get("max_queries_per_day") or 1500)
+    # None means no daily limit: never invent one here, it reads as a rule on the page.
+    arch_daily_cap = int(arch_pol.get("max_queries_per_day") or 0) or None
     arch_hourly_cap = int(arch_pol.get("max_queries_per_hour") or 180)
     runway_days: list[dict[str, Any]] = []
     start_d = today_d - timedelta(days=6)
@@ -847,12 +856,9 @@ def build_viz_payload(
 
     days_left_incl_today = max(0, (exp_d - today_d).days + 1) if exp_d else 0
     today_used = int(archion_by_day.get(today_d.isoformat(), 0))
-    avg_daily = round(sum(past_used) / len(past_used)) if past_used else int(arch_daily_cap * 0.75)
+    avg_daily = round(sum(past_used) / len(past_used)) if past_used else 0
     remaining_full_days = max(0, (exp_d - today_d).days) if exp_d else 0
-    rem_today_max = max(0, arch_daily_cap - today_used)
-    rem_today_avg = max(0, avg_daily - today_used)
-    est_loads_high = rem_today_max + remaining_full_days * arch_daily_cap if exp_d and exp_d >= today_d else 0
-    est_loads_low = rem_today_avg + remaining_full_days * avg_daily if exp_d and exp_d >= today_d else 0
+    est_loads_at_pace = max(0, avg_daily - today_used) + remaining_full_days * avg_daily if exp_d and exp_d >= today_d else 0
 
     # Derive open biological & priority leaves dynamically (no hardcoded archive line names)
     open_bio_total = sum(int(ln.get("open_leaves") or 0) for ln in bio_lines)
@@ -873,8 +879,7 @@ def build_viz_payload(
         "hourly_cap": arch_hourly_cap,
         "avg_recent_daily": avg_daily,
         "today_used": today_used,
-        "est_loads_low": est_loads_low,
-        "est_loads_high": est_loads_high,
+        "est_loads_at_pace": est_loads_at_pace,
         "open_bio_leaves": open_bio_total,
         "open_priority_leaves": open_prio_total,
         "days": runway_days,

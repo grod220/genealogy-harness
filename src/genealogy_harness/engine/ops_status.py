@@ -961,6 +961,11 @@ class OpsStatusCollector:
                 bb_paths=bb_paths,
                 viz_version=viz_ver,
             )
+            anchors = (payload.get("lineage") or {}).get("adoptive_legal_anchors") or []
+            if anchors:
+                self._person_resolver.ensure_fresh(arch_cfg)
+                for anchor in anchors:
+                    anchor["name"] = self._person_resolver.resolve(anchor.get("id")).get("person_name", "")
             with self._lock:
                 self._viz_cache = (viz_ver, payload)
             return payload

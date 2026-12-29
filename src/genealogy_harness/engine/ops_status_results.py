@@ -266,6 +266,7 @@ def _scan_integrated_deltas(
     *,
     since_date: str,
     since_ts: float,
+    until_ts: float | None = None,
     max_deltas: int = 250,
     max_delta_reads: int = 120,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], set[str], dict[str, str]]:
@@ -277,26 +278,24 @@ def _scan_integrated_deltas(
     if not croot.is_dir():
         return [], [], [], set(), {}
 
-    # Safety buffer: 36 hours before baseline capture to never miss TZ-shifted integrated_date
-    min_mtime = max(0.0, since_ts - 36 * 3600.0) if since_ts > 0 else 0.0
+    # Exact timestamp filter (with small tolerance for filesystem clock granularity).
+    min_mtime = max(0.0, since_ts - 5.0) if since_ts > 0 else 0.0
     candidates: list[tuple[float, Path]] = []
     try:
         for entry in os.scandir(croot):
             if not entry.is_dir() or entry.name.startswith("."):
                 continue
-            try:
-                st = entry.stat()
-            except OSError:
-                continue
-            if min_mtime and st.st_mtime < min_mtime:
-                continue
             int_path = Path(entry.path) / ".integrated.json"
             if int_path.is_file():
                 try:
                     ist = int_path.stat()
-                    candidates.append((ist.st_mtime, int_path))
                 except OSError:
                     continue
+                if min_mtime and ist.st_mtime < min_mtime:
+                    continue
+                if until_ts is not None and ist.st_mtime > until_ts:
+                    continue
+                candidates.append((ist.st_mtime, int_path))
     except OSError:
         return [], [], [], set(), {}
 
@@ -316,6 +315,12 @@ def _scan_integrated_deltas(
             continue
         int_date = str(data.get("integrated_date") or "").strip()
         if since_date and int_date and int_date < since_date:
+            continue
+        int_dt = _parse_iso(data.get("integrated_utc") or data.get("ts_utc"))
+        eff_ts = int_dt.timestamp() if int_dt is not None else mtime
+        if since_ts > 0 and eff_ts < (since_ts - 5.0):
+            continue
+        if until_ts is not None and eff_ts > until_ts:
             continue
         contrib_id = int_path.parent.name
         op_counts = data.get("operation_counts") if isinstance(data.get("operation_counts"), dict) else {}
@@ -581,11 +586,14 @@ def build_results_payload(
     base_dt = _parse_iso((base_data or {}).get("captured_utc")) or _parse_iso(hb.get("started_utc"))
     since_date = base_dt.strftime("%Y-%m-%d") if base_dt else now_dt.strftime("%Y-%m-%d")
     since_ts = base_dt.timestamp() if base_dt else (now_dt.timestamp() - 24 * 3600.0)
+    end_dt = _parse_iso((sum_cur or {}).get("captured_utc")) if sum_data else None
+    until_ts = (end_dt.timestamp() + 60.0) if end_dt is not None else None
 
     merged_deltas, proof_upgrades, ceilings_advanced, added_src_ids, person_to_contrib = _scan_integrated_deltas(
         root,
         since_date=since_date,
         since_ts=since_ts,
+        until_ts=until_ts,
     )
 
     # Exact new people added since baseline snapshot_ids
@@ -593,9 +601,11 @@ def build_results_payload(
     base_people_ids = {str(x) for x in (snap_ids.get("people") or []) if x}
     new_people_raw: list[dict[str, Any]] = []
     if base_people_ids:
-        for pid, p in people_by_id.items():
-            if pid not in base_people_ids:
-                new_people_raw.append(p)
+        new_people_raw = [p for pid, p in people_by_id.items() if pid not in base_people_ids]
+        run_people = sum_deltas.get("people")
+        if until_ts is not None and run_people is not None and len(new_people_raw) > int(run_people):
+            # The tree has grown since this run closed: keep only people merged inside its own window.
+            new_people_raw = [p for p in new_people_raw if str(p["id"]) in person_to_contrib]
     else:
         # Fallback when no baseline snapshot_ids exist: use added_people from today's .integrated.json
         seen: set[str] = set()
@@ -664,6 +674,12 @@ def build_results_payload(
     people_added = len(new_people_raw) if base_people_ids else (
         (len(people_by_id) - int(base_people_cnt)) if base_people_cnt is not None else len(new_people_raw)
     )
+    finished = until_ts is not None
+    if finished and sum_deltas.get("people") is not None:
+        people_added = int(sum_deltas["people"])
+    people_now = (sum_cur or {}).get("people_count") if finished else None
+    if people_now is None:
+        people_now = len(people_by_id)
     priority_lines = _build_priority_lines(base_data, sum_cur)
     bio_rows = [r for r in priority_lines if r["kind"] == "biological"]
     inlaw_rows = [r for r in priority_lines if r["kind"] == "priority_inlaw"]
@@ -688,6 +704,10 @@ def build_results_payload(
         if (live_portraits_count is not None and base_port_cnt is not None)
         else sum_deltas.get("portraits")
     )
+    portraits_now = live_portraits_count
+    if finished and sum_deltas.get("portraits") is not None:
+        portraits_added = sum_deltas["portraits"]
+        portraits_now = (sum_cur or {}).get("portraits_count", live_portraits_count)
 
     sources_added = len(added_src_ids)
     combined_before = (base_data or {}).get("combined_closed_pct")
@@ -724,7 +744,7 @@ def build_results_payload(
         "available_runs": avail_runs,
         "headline": {
             "people_before": base_people_cnt,
-            "people_now": len(people_by_id),
+            "people_now": people_now,
             "people_added": people_added,
             "bio_ancestors_added": bio_added,
             "bio_splits": bio_splits,
@@ -732,7 +752,7 @@ def build_results_payload(
             "proof_upgrades_count": len(proof_upgrades),
             "sources_now": live_sources_count,
             "sources_added": sources_added,
-            "portraits_now": live_portraits_count,
+            "portraits_now": portraits_now,
             "portraits_added": portraits_added,
             "deltas_merged": len(merged_deltas),
             "combined_closed_pct_before": combined_before,

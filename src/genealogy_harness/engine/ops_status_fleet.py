@@ -860,6 +860,7 @@ def collect_live_fleet(
                     "started_utc": sess.get("started_utc"),
                     "elapsed_minutes": sess.get("age_minutes"),
                     "expires_in_minutes": exp_in,
+                    "planned_queries": planned,
                     "signal": "Portal lock",
                 }
             )
@@ -881,7 +882,14 @@ def collect_live_fleet(
             return "RB"
         if "eastview" in low:
             return "EV"
+        if "newspapers" in low:
+            return "NEWS"
         return ""
+
+    def _absorb_tag_for_arch(arch_str: str) -> str:
+        """Portal tag used only to pair a lease with its live lock (accepts `ancestry:unit` style ids)."""
+        site_prefix = re.split(r"[:/]", arch_str, maxsplit=1)[0]
+        return _portal_tag_for_arch(arch_str) or (_portal_tag_for_origin(site_prefix) if site_prefix != arch_str else "")
 
     def _portal_tag_for_arch(arch_str: str) -> str:
         low = arch_str.lower()
@@ -936,9 +944,10 @@ def collect_live_fleet(
             # Absorb at most one matching browser lease into its live portal lock when both
             # canonical portal AND run/owner identity match (never collapsing two distinct runs).
             absorbed = False
-            if arch_tag:
+            absorb_tag = _absorb_tag_for_arch(arch)
+            if absorb_tag:
                 for idx_lock, (ptag, lock_owner, lock_thr) in enumerate(unmatched_portal_locks):
-                    if ptag == arch_tag and (
+                    if ptag == absorb_tag and (
                         not lease_run
                         or not lock_owner
                         or lease_run in lock_owner
@@ -948,6 +957,10 @@ def collect_live_fleet(
                         if task_parts:
                             lock_thr["task"] = f"{lock_thr['task']} · {' · '.join(task_parts)}"
                         lock_thr["signal"] = "Portal lock · Blackboard lease"
+                        # Carry the lease's subject over so the single merged row still names person and line.
+                        lock_thr["unit"] = arch
+                        lock_thr["person_id"] = str(l_row.get("person_id") or "")
+                        lock_thr.update(_enrich(lock_thr))
                         unmatched_portal_locks.pop(idx_lock)
                         absorbed = True
                         break
@@ -965,6 +978,7 @@ def collect_live_fleet(
                     "task": " · ".join(task_parts) if task_parts else "Assigned archival unit",
                     "person_id": str(l_row.get("person_id") or ""),
                     "portal": "",
+                    "unit": arch,
                     "run_id": lease_run,
                     "pid": None,
                     "started_utc": l_row.get("leased_utc"),

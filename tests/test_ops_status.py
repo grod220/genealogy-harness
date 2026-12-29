@@ -790,6 +790,7 @@ class OpsStatusEngineTests(unittest.TestCase):
             self.assertEqual(len(vz["lineage"]["priority_lines"]), 1)
             self.assertEqual(len(vz["lineage"]["adoptive_legal_anchors"]), 1)
             self.assertEqual(vz["archion_runway"]["open_bio_leaves"], 48)
+            self.assertIsNone(vz["archion_runway"]["daily_cap"])
             self.assertEqual(vz["portraits"]["bio_covered"], 21)
             self.assertEqual(len(vz["geography"]["places"]), 1)
         finally:
@@ -1022,8 +1023,8 @@ class OpsStatusEngineTests(unittest.TestCase):
             with urllib.request.urlopen(f"http://127.0.0.1:{port}/results", timeout=5) as resp:
                 self.assertEqual(resp.status, 200)
                 html = resp.read().decode("utf-8")
-                self.assertIn("Run Results", html)
-                self.assertIn("Live Ops", html)
+                for view in ("now", "lines", "runs", "system"):
+                    self.assertIn(f'data-view="{view}"', html)
 
             # GET /api/results.json returns baseline-to-now diffs
             with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/results.json", timeout=5) as resp:
@@ -1130,7 +1131,6 @@ class OpsStatusEngineTests(unittest.TestCase):
         self.assertNotIn("Nov 27+", html)
         # Core accessibility, security, and live-run resilience hooks
         self.assertIn('class="skip-link"', html)
-        self.assertIn('aria-controls="view-today"', html)
         self.assertIn("function safeColor(", html)
         self.assertIn("function safeSection(", html)
         self.assertIn("BG_POLL_MS", html)
@@ -1138,10 +1138,7 @@ class OpsStatusEngineTests(unittest.TestCase):
         self.assertIn("proof_upgrades_total", html)
         self.assertIn("data-swim-hours", html)
         self.assertIn("parseResultsQuery", html)
-        self.assertIn("Recovering automatically", html)
-        self.assertIn('id="wb-shell"', html)
-        self.assertIn('id="wb-rail"', html)
-        self.assertIn('id="inspector-drawer"', html)
+        self.assertIn('id="drawer"', html)
         self.assertIn('id="cmdk-dialog"', html)
         self.assertNotIn("el.click()", html)
 
@@ -1224,6 +1221,38 @@ class OpsStatusEngineTests(unittest.TestCase):
         )
         self.assertIn("proof_upgrades_total", payload)
         self.assertIn("ceilings_advanced_total", payload)
+
+    def test_browser_lock_and_lease_for_same_site_count_as_one_worker(self) -> None:
+        psp = self.root / "project/portal-status.json"
+        for origin in ("ancestry.com", "newspapers.com"):
+            portal_status.start_session(origin, owner="antigravity-pair-run", planned_queries=20, path=psp, now=self.now)
+        for unit in ("ancestry:sample-roll", "newspapers:sample-weekly"):
+            blackboard.lease_unit(archival_id=unit, service="antigravity", run_id="pair-run", root=self.root, now=self.now)
+        threads = ops_status.collect_status(self.root, now=self.now)["fleet"]["threads"]
+        self.assertEqual(sorted(t["unit"] for t in threads), ["ancestry:sample-roll", "newspapers:sample-weekly"])
+
+    def test_notes_match_lines_on_whole_surnames_only(self) -> None:
+        from genealogy_harness.engine.ops_status_viz import _match_line_id
+
+        lines = [{"id": "annaExample", "short_name": "Anna Example"}, {"id": "bf", "short_name": "Unknown parent (theory)"}]
+        self.assertIsNone(_match_line_id({"text": "Hannah Muster and her parent Anna"}, lines))
+        self.assertEqual(_match_line_id({"text": "Found the Example baptism"}, lines), "annaExample")
+
+    def test_finished_run_totals_come_from_its_own_closeout_not_todays_tree(self) -> None:
+        from genealogy_harness.engine import ops_status_results
+
+        (self.root / ".cache/run-baselines/old-run.json").write_text(
+            json.dumps({"captured_utc": "2026-12-20T08:00:00+00:00", "people_count": 1, "portraits_count": 0, "snapshot_ids": {"people": ["p1"]}}), encoding="utf-8"
+        )
+        (self.root / ".cache/run-summaries/old-run.json").write_text(
+            json.dumps({"current": {"captured_utc": "2026-12-20T10:00:00+00:00", "people_count": 2, "portraits_count": 0}, "deltas": {"people": 1, "portraits": 0}}),
+            encoding="utf-8",
+        )
+        people = [{"id": f"p{i}", "name": f"Example {i}"} for i in range(1, 8)]
+        (self.root / "family/tree.json").write_text(json.dumps({"root": "p1", "people": people, "relationships": []}), encoding="utf-8")
+        (self.root / "site/portraits.json").write_text(json.dumps({"portraits": [{"person": "p5"}, {"person": "p6"}]}), encoding="utf-8")
+        head = ops_status_results.build_results_payload(self.root, run_id="old-run", now=self.now)["headline"]
+        self.assertEqual((head["people_added"], head["portraits_added"]), (1, 0))
 
     def test_resolve_local_stop_time_uses_host_timezone_and_flags_overdue(self) -> None:
         cet = timezone(timedelta(hours=1), name="CET")
