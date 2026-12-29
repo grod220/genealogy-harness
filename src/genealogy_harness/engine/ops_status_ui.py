@@ -1569,8 +1569,70 @@ function renderOperations(st, vz) {
   const leases = list(ag.active_leases);
   const recent = list(ag.recent_contributions).slice(0, 6);
 
+  const rv2 = obj(st.rolling_v2);
+  const rv2Panel = (() => {
+    if (!rv2 || rv2.warming) {
+      return h`<section data-key="ops-rolling-v2">
+        <div class="sec-head"><h2>Harness v2 · Record-First Dockets &amp; 4-Queue Engine</h2><span class="finding">Compiling interval ledger &amp; standing portal dockets…</span></div>
+      </section>`;
+    }
+    if (rv2.error) {
+      return h`<section data-key="ops-rolling-v2">
+        <div class="sec-head"><h2>Harness v2 · Record-First Dockets</h2><span class="finding t-amber">${rv2.error}</span></div>
+      </section>`;
+    }
+    const ds = obj(rv2.docket_summary);
+    const qs = obj(rv2.queues);
+    const q1 = obj(qs.acquire), q2 = obj(qs.extract), q3 = obj(qs.verify), q4 = obj(qs.commit);
+    const c7 = obj(q1.concurrency_7d);
+    const alerts = list(q1.idle_alerts);
+    const evL = obj(q2.event_ledger);
+    const gov = obj(rv2.capacity_governor);
+    const govPortals = list(gov.portals);
+    const govLocal = obj(gov.local_capacity);
+    const archTop = list(rv2.top_archion_dockets).slice(0, 6);
+    const p7 = obj(q4.progress_7d);
+    return h`<section data-key="ops-rolling-v2">
+      <div class="sec-head">
+        <h2>Harness v2 · Record-First Dockets &amp; Adaptive Governor</h2>
+        <span class="finding">7d 4-portal concurrency ${c7.pct_4_portal_concurrency ?? 0}% · ${int(ds.total_dockets || 0)} dockets covering ${int(ds.total_online_leaves || 0)} open/proof leaves (${int(ds.multi_leaf_dockets || 0)} shared)</span>
+      </div>
+      <div class="panel" style="display:grid;gap:12px;">
+        <div class="tags">
+          ${tag(`Ready-to-Close: ${int(q3.ready_to_close_count || 0)} (0 loads)`, (q3.ready_to_close_count || 0) > 0 ? 'sage' : 'line')}
+          ${tag(`Pending Claim Clusters: ${int(q3.pending_claim_clusters || 0)}`, (q3.pending_claim_clusters || 0) > 0 ? 'brass' : 'line')}
+          ${tag(`Town-Book Dockets: ${int(q2.public_domain_town_dockets || 0)} (${int(q2.public_domain_leaves || 0)}L)`, 'line')}
+          ${evL && evL.events !== undefined && tag(`Event Ledger: ${int(evL.events)} events · ${int(evL.scan_index ?? evL.scans ?? 0)} scans`, 'sage')}
+          ${govLocal.recommended_local_lanes && tag(`M4 Local Lanes: ${int(govLocal.recommended_local_lanes)} (${int(govLocal.cpu_count || 0)}c/${govLocal.total_ram_gb || '?'}GB)`, 'line')}
+          ${tag(`Ceilings: ${int(q4.ceilings_full_read || 0)} full_read / ${int(q4.ceilings_legacy || 0)} legacy`, 'line')}
+          ${p7.people_delta !== undefined && tag(`7d Net: ${p7.people_delta >= 0 ? '+' : ''}${int(p7.people_delta)} ppl · ${p7.closed_pct ?? p7.clement_closed_pct ?? '?'}% bio`, 'line')}
+        </div>
+        ${govPortals.length > 0 && h`<div style="display:flex;flex-wrap:wrap;gap:6px;align-items:center;font-size:12px;">
+          <span class="muted">Adaptive Governor:</span>
+          ${govPortals.map(gp => {
+            const epCd = Object.entries(obj(gp.endpoints)).filter(([, v]) => v && v.cooling_down).map(([k]) => k);
+            const label = `${gp.origin} [${gp.mode} ${gp.governor_scale}x${gp.ewma_ms ? ` · ${Math.round(gp.ewma_ms)}ms` : ''}${epCd.length ? ` · cd:${epCd.join(',')}` : ''}]`;
+            return tag(label, gp.status === 'ok' ? 'sage' : (gp.status === 'rate_limited' ? 'brass' : 'line'));
+          })}
+        </div>`}
+        ${alerts.length > 0 && h`<div style="padding:8px 10px;border:1px solid var(--amber);border-radius:6px;font-size:13px;">
+          <strong class="t-amber">Idle-Portal Watchdog (${alerts.length}):</strong>
+          <ul style="margin:4px 0 0 16px;">${alerts.map(a => h`<li><strong>${a.portal}</strong> idle ${dur(a.idle_minutes)} → ${a.action}</li>`)}</ul>
+        </div>`}
+        ${archTop.length > 0 && h`<div>
+          <div class="small muted" style="margin-bottom:6px;">Top Archion Pre-Jan-3 Volume Dockets (ranked by questions / 100 loads)</div>
+          <ul style="display:grid;gap:4px;">${archTop.map(d => h`<li style="display:flex;justify-content:space-between;gap:10px;font-size:13px;padding:4px 0;border-top:1px solid var(--line);">
+            <span><code>${d.volume_or_town}</code> · <strong>${int(d.leaf_count)}L</strong> (${int(d.bio_leaves)} bio / ${int(d.step_inlaw_leaves)} step) · min G${int(d.min_gen)}</span>
+            <span class="num muted">Q/100L ${d.questions_per_100_loads} · unread ${list(d.unread_years).slice(0,2).map(iv => `${iv[0]}-${iv[1]}`).join(', ') || 'check'}</span>
+          </li>`)}</ul>
+        </div>`}
+      </div>
+    </section>`;
+  })();
+
   return h`
     ${renderLiveFleet(st.fleet, { showDaemons: true })}
+    ${rv2Panel}
     <section data-key="ops-swim-sec">
       <div class="sec-head">
         <h2>Live 12-hour operational pulse</h2>

@@ -1546,54 +1546,109 @@ def extract_html_links(
 _POLITE_UA = "GenealogyHarnessOpenAdapter/1.0 (polite genealogical research; <=1 req/s)"
 
 
-def _ratelimit_state_path() -> Path:
+def _ratelimit_state_path(host: str = "") -> Path:
+    safe_host = re.sub(r"[^a-z0-9._-]+", "_", (host or "global").strip().lower()).strip("_") or "global"
+    fname = f"open_archives_rl_{safe_host[:64]}.json" if host else "open_archives_ratelimit.json"
     try:
         root = resolve_archive_root()
         cache_dir = root / ".cache"
         cache_dir.mkdir(parents=True, exist_ok=True)
-        return cache_dir / "open_archives_ratelimit.json"
+        return cache_dir / fname
     except Exception:
-        return Path(tempfile.gettempdir()) / "genealogy_harness_open_archives_ratelimit.json"
+        return Path(tempfile.gettempdir()) / f"genealogy_harness_{fname}"
 
 
 def _polite_fetch_text(url: str, *, min_interval_sec: float = 1.05, timeout: int = 25) -> str:
-    """Fetch an open HTTP endpoint at <= 1 req/s across concurrent processes. Never retries 403/429 challenges."""
+    """Fetch an open HTTP endpoint with per-host non-blocking slot reservation & latency-first pacing.
+
+    Holds the per-host lock ONLY long enough to compute/reserve the next slot timestamp and releases
+    it BEFORE network I/O, so independent open-archive hosts run in full parallel and slow responses
+    on one host never stall another. Never retries 403/429 challenges.
+    """
     import time
     import urllib.error
+    import urllib.parse
     import urllib.request
     from genealogy_harness.filelock import exclusive_lock
 
-    state_file = _ratelimit_state_path()
+    host = (urllib.parse.urlparse(url).hostname or "global").lower()
+    state_file = _ratelimit_state_path(host)
     lock_file = state_file.with_suffix(".lock")
+
+    # Reserve our per-host slot under lock, then release BEFORE sleeping or doing network I/O.
+    sleep_for = 0.0
     with exclusive_lock(lock_file):
-        last_ts = 0.0
+        st: dict[str, Any] = {}
         if state_file.is_file():
             try:
-                last_ts = float(json.loads(state_file.read_text(encoding="utf-8")).get("last_ts", 0.0))
+                loaded = json.loads(state_file.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    st = loaded
             except (OSError, ValueError):
-                last_ts = 0.0
-        wait = min_interval_sec - (time.time() - last_ts)
-        if wait > 0:
-            time.sleep(min(wait, 5.0))
-        req = urllib.request.Request(
-            url,
-            headers={"User-Agent": _POLITE_UA, "Accept": "application/json, text/html;q=0.9,*/*;q=0.8"},
-        )
+                st = {}
+        now_s = time.time()
+        adaptive_scale = float(st.get("scale", 1.0) or 1.0)
+        eff_interval = max(0.35, min(6.0, float(min_interval_sec) / max(0.35, adaptive_scale)))
+        next_slot = max(now_s, float(st.get("next_slot_ts", st.get("last_ts", 0.0)) or 0.0))
+        sleep_for = max(0.0, next_slot - now_s)
+        st["next_slot_ts"] = next_slot + eff_interval
+        st["last_ts"] = next_slot
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
-                raw = resp.read()
-                content_type = resp.headers.get("Content-Type", "")
-                chal = detect_http200_challenge(content_type=content_type, payload=raw, expected_kind="any")
-                if chal["is_challenge"]:
-                    state_file.write_text(json.dumps({"last_ts": time.time()}), encoding="utf-8")
-                    raise RuntimeError(f"{chal['reason']} ({url})")
-                charset = resp.headers.get_content_charset() or "utf-8"
-                text = raw.decode(charset, errors="replace")
-        except urllib.error.HTTPError as exc:
-            state_file.write_text(json.dumps({"last_ts": time.time()}), encoding="utf-8")
-            raise RuntimeError(f"HTTP {exc.code} from {url} (stopped immediately with 0 retries)") from exc
-        state_file.write_text(json.dumps({"last_ts": time.time()}), encoding="utf-8")
-        return text
+            state_file.write_text(json.dumps(st), encoding="utf-8")
+        except OSError:
+            pass
+
+    if sleep_for > 0:
+        time.sleep(min(sleep_for, 5.0))
+
+    req = urllib.request.Request(
+        url,
+        headers={"User-Agent": _POLITE_UA, "Accept": "application/json, text/html;q=0.9,*/*;q=0.8"},
+    )
+    t0 = time.monotonic()
+    refused = False
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read()
+            content_type = resp.headers.get("Content-Type", "")
+            chal = detect_http200_challenge(content_type=content_type, payload=raw, expected_kind="any")
+            if chal["is_challenge"]:
+                refused = True
+                raise RuntimeError(f"{chal['reason']} ({url})")
+            charset = resp.headers.get_content_charset() or "utf-8"
+            text = raw.decode(charset, errors="replace")
+    except urllib.error.HTTPError as exc:
+        if exc.code in (403, 429, 503):
+            refused = True
+        raise RuntimeError(f"HTTP {exc.code} from {url} (stopped immediately with 0 retries)") from exc
+    finally:
+        latency_ms = (time.monotonic() - t0) * 1000.0
+        try:
+            from genealogy_harness.engine import capacity_governor as _cg
+
+            with exclusive_lock(lock_file):
+                st2: dict[str, Any] = {}
+                if state_file.is_file():
+                    try:
+                        loaded = json.loads(state_file.read_text(encoding="utf-8"))
+                        if isinstance(loaded, dict):
+                            st2 = loaded
+                    except (OSError, ValueError):
+                        st2 = {}
+                gov = _cg.update_probing_state(
+                    st2.get("governor"),
+                    origin=host,
+                    queries=1,
+                    latency_ms=latency_ms,
+                    refused=refused,
+                )
+                st2["governor"] = gov
+                st2["scale"] = gov["scale"]
+                st2["last_ts"] = time.time()
+                state_file.write_text(json.dumps(st2), encoding="utf-8")
+        except Exception:
+            pass
+    return text
 
 
 def query_ia_fulltext(query: str, *, limit: int = 10, fetch_fn=None) -> dict[str, Any]:

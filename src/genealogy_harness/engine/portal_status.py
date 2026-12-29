@@ -131,11 +131,11 @@ RATE_POLICIES: dict[str, dict] = {
     },
     "ancestry.com": {
         "max_concurrent": 1,
-        "max_queries_per_session": 50,
-        "max_queries_per_hour": 300,
-        "max_queries_per_day": 2500,
-        "min_delay_seconds": 1.5,
-        "recommended_jitter_seconds": "1.5-3.5",
+        "max_queries_per_session": 100,
+        "max_queries_per_hour": 400,
+        "max_queries_per_day": 3500,
+        "min_delay_seconds": 1.0,
+        "recommended_jitter_seconds": "1.0-2.5",
         "session_cooldown_minutes": 0,
         "cooldown_after_429_hours": 1,
         "cooldown_after_429_minutes": [10, 30, 120, 360],
@@ -221,12 +221,12 @@ RATE_POLICIES: dict[str, dict] = {
     },
     "data.matricula-online.eu": {
         "max_concurrent": 1,
-        "max_queries_per_session": 50,
-        "max_queries_per_hour": 150,
-        "max_queries_per_day": 450,
-        "min_delay_seconds": 1.5,
-        "recommended_jitter_seconds": "1.5-3.0",
-        "session_cooldown_minutes": 1,
+        "max_queries_per_session": 120,
+        "max_queries_per_hour": 300,
+        "max_queries_per_day": 1200,
+        "min_delay_seconds": 1.0,
+        "recommended_jitter_seconds": "1.0-2.0",
+        "session_cooldown_minutes": 0,
         "cooldown_after_429_hours": 2,
         "cooldown_after_429_minutes": [15, 45, 180, 360],
         "cooldown_after_turnstile_hours": 4,
@@ -1280,15 +1280,22 @@ def evaluate_budget(
     client: str = "browser",
     owner: str = "",
     force_owner: bool = False,
+    endpoint_class: str = "default",
 ) -> dict:
     """Check whether a portal session is permitted right now under status, lock, cooldown, and rolling caps."""
+    from genealogy_harness.engine import capacity_governor as cg
+
     if client not in VALID_CLIENTS:
         raise ValueError(f"Invalid client '{client}' (allowed: {', '.join(sorted(VALID_CLIENTS))})")
     now = now or datetime.now(timezone.utc)
     origin = normalize_origin(origin_or_url)
+    ec = cg.normalize_endpoint_class(endpoint_class)
+    gov_mode = cg.governor_mode(origin)
     data = load_status(path)
     rec = data.get("portals", {}).get(origin, {})
     local_cfg = _local_portals_for_status_path(path)
+    local_prefs = (local_cfg.get("preferences") or {}) if isinstance(local_cfg, dict) else {}
+    cooperative_handoff = bool(local_prefs.get("cooperative_browser_handoff", False))
     expected_browser_owner = configured_browser_owner(origin, local_cfg) if client == "browser" else None
     policy = get_rate_policy(origin) or {
         "max_concurrent": 1,
@@ -1303,17 +1310,25 @@ def evaluate_budget(
         "forbidden_patterns": [],
     }
 
+    active = rec.get("active_session")
+    active_dt = _parse_iso(active.get("expires_utc")) if isinstance(active, dict) else None
+    active_held = isinstance(active, dict) and active_dt is not None and active_dt > now
+
     reasons: list[str] = []
     if client == "browser" and expected_browser_owner and not force_owner and (owner or "").strip():
         req_family = canonical_browser_family(owner)
         if req_family != expected_browser_owner:
-            req_label = req_family or "unrecognized"
-            reasons.append(
-                f"browser_owner_mismatch: '{origin}' browser session is owned by '{expected_browser_owner}' "
-                f"(requested by '{req_label}' via owner='{owner}'); refusing cross-browser or unrecognized "
-                "owner login to prevent session invalidation (use cli_open, prefix owner with the owning "
-                "service, or pass --force-owner to intentionally transfer)"
-            )
+            # Cooperative lease-based handoff (opt-in via portals.json): when no active session
+            # is held by the primary browser owner, allow another recognized browser service
+            # to take a clean exclusive lease instead of stranding the portal idle.
+            if not (cooperative_handoff and req_family and not active_held):
+                req_label = req_family or "unrecognized"
+                reasons.append(
+                    f"browser_owner_mismatch: '{origin}' browser session is owned by '{expected_browser_owner}' "
+                    f"(requested by '{req_label}' via owner='{owner}'); refusing cross-browser or unrecognized "
+                    "owner login to prevent session invalidation (use cli_open, prefix owner with the owning "
+                    "service, or pass --force-owner to intentionally transfer)"
+                )
     cooldown_dt = _parse_iso(rec.get("cooldown_until_utc"))
     raw_status = rec.get("status", "unknown")
     if raw_status == "turnstile":
@@ -1325,20 +1340,23 @@ def evaluate_budget(
         if eff_down_cd is not None:
             cooldown_dt = eff_down_cd
     status = _effective_status(rec, now, cooldown_dt, origin=origin, overnight=overnight)
+    ep_iso = cg.evaluate_endpoint_isolation(rec, origin, ec, now)
     if client == "cli" and rec.get("cli_status") == "blocked":
         reasons.append(
             f"cli/non-browser HTTP access is blocked on this origin ({rec.get('cli_note', 'use browser_portal')})"
         )
-    if status in BLOCKING_STATUSES and not (reauth and status == "auth_expired"):
+    if ep_iso["endpoint_blocked"]:
+        reasons.append(
+            f"endpoint '{ec}' in cooldown until {ep_iso['endpoint_cooldown_until_utc']} "
+            f"(other endpoint classes such as 'viewer' remain independently evaluable)"
+        )
+    if status in BLOCKING_STATUSES and not (reauth and status == "auth_expired") and not ep_iso["isolated_override"]:
         reasons.append(f"portal status is '{status}' ({rec.get('note', 'no note')})")
     if overnight and (
         not policy.get("overnight_allowed", True) or (reauth and origin in OVERNIGHT_SKIP_ORIGINS)
     ):
         reasons.append("portal is disallowed during unattended overnight waves")
 
-    active = rec.get("active_session")
-    active_dt = _parse_iso(active.get("expires_utc")) if isinstance(active, dict) else None
-    active_held = isinstance(active, dict) and active_dt is not None and active_dt > now
     if active_held:
         reasons.append(
             f"active session lock held by '{active.get('owner', 'unknown')}' until {active.get('expires_utc')}"
@@ -1369,7 +1387,7 @@ def evaluate_budget(
                     f"(fairness yield for waiting peer '{peer['owner']}'; FRIC-379)"
                 )
 
-    if cooldown_dt is not None and cooldown_dt > now:
+    if cooldown_dt is not None and cooldown_dt > now and not ep_iso["isolated_override"]:
         remaining_min = int((cooldown_dt - now).total_seconds() // 60) + 1
         cd_iso = cooldown_dt.isoformat(timespec="seconds")
         reasons.append(f"in cooldown until {cd_iso} (~{remaining_min} min remaining)")
@@ -1377,16 +1395,23 @@ def evaluate_budget(
     usage_log = rec.get("usage_log", []) if isinstance(rec.get("usage_log"), list) else []
     last_hour, last_24h = _usage_totals(usage_log, now)
     aimd_scale = _aimd_scale(rec)
-    eff_hour_cap = max(1, int(round(int(policy["max_queries_per_hour"]) * aimd_scale)))
-    eff_session_cap = max(1, int(round(int(policy["max_queries_per_session"]) * aimd_scale)))
+    gov_rec = rec.get("governor") if isinstance(rec.get("governor"), dict) else {}
+    gov_scale = float(gov_rec.get("scale", aimd_scale) or aimd_scale)
+    eff_scale = gov_scale if gov_mode == "probing" else min(aimd_scale, float(ep_iso.get("endpoint_scale", 1.0) or 1.0))
+    eff_hour_cap = max(1, int(round(int(policy["max_queries_per_hour"]) * eff_scale)))
+    eff_session_cap = max(1, int(round(int(policy["max_queries_per_session"]) * eff_scale)))
     rem_hour = max(0, eff_hour_cap - last_hour)
     rem_day = max(0, int(policy["max_queries_per_day"]) - last_24h)
     max_session = eff_session_cap
     allowed_queries = min(max_session, rem_hour, rem_day)
 
     eff_policy = dict(policy)
-    if aimd_scale < 1.0:
-        eff_policy["min_delay_seconds"] = round(min(12.0, float(policy["min_delay_seconds"]) / aimd_scale), 1)
+    if eff_scale < 1.0:
+        eff_policy["min_delay_seconds"] = round(min(12.0, float(policy["min_delay_seconds"]) / eff_scale), 1)
+        eff_policy["max_queries_per_session"] = eff_session_cap
+        eff_policy["max_queries_per_hour"] = eff_hour_cap
+    elif eff_scale > 1.0 and gov_mode == "probing":
+        eff_policy["min_delay_seconds"] = round(max(0.4, float(policy["min_delay_seconds"]) / eff_scale), 2)
         eff_policy["max_queries_per_session"] = eff_session_cap
         eff_policy["max_queries_per_hour"] = eff_hour_cap
 
@@ -1452,6 +1477,10 @@ def evaluate_budget(
         "remaining_hour": rem_hour,
         "remaining_24h": rem_day,
         "aimd_scale": aimd_scale,
+        "governor_mode": gov_mode,
+        "governor_scale": round(eff_scale, 2),
+        "endpoint_class": ec,
+        "endpoint_isolated": bool(ep_iso["isolated_override"]),
         "browser_owner": expected_browser_owner,
         "next_allowed_utc": next_allowed_dt.isoformat(timespec="seconds") if next_allowed_dt else None,
         "reasons": reasons,
@@ -1473,6 +1502,7 @@ def start_session(
     reauth: bool = False,
     client: str = "browser",
     force_owner: bool = False,
+    endpoint_class: str = "default",
 ) -> dict:
     """Acquire a metered portal slot with FairPortalScheduler anti-chaining yield (RFC-021 / FRIC-379)."""
     now = now or datetime.now(timezone.utc)
@@ -1490,6 +1520,7 @@ def start_session(
             client=client,
             owner=owner,
             force_owner=force_owner,
+            endpoint_class=endpoint_class,
         )
         if not check["allowed"]:
             # If blocked by an active session or anti-chain yield (and NOT a browser-owner mismatch),
@@ -1555,6 +1586,8 @@ def start_session(
             "started_utc": now.isoformat(timespec="seconds"),
             "expires_utc": expires.isoformat(timespec="seconds"),
             "planned_queries": eff_planned,
+            "endpoint_class": check.get("endpoint_class", "default"),
+            "logged_loads": 0,
         }
         save_status(data, path)
         check["active_session"] = rec["active_session"]
@@ -1580,6 +1613,94 @@ def cancel_session(origin, owner, session_id, path=DEFAULT_PATH):
         return False
 
 
+def record_load(
+    origin_or_url: str,
+    owner: str = "",
+    *,
+    session_id: str = "",
+    count: int = 1,
+    endpoint_class: str = "default",
+    latency_ms: float | None = None,
+    ttl_minutes: int = 45,
+    path: Path = DEFAULT_PATH,
+    now: datetime | None = None,
+    client: str = "browser",
+) -> dict:
+    """Stream per-load timestamp into usage_log, renew active_session lease, and feed latency governor.
+
+    Eliminates end-of-session burst-accounting dead zones (where 160 loads all stamped at minute 89
+    artificially block the next hour) and prevents mid-session lease expiry during long register sweeps.
+    """
+    from genealogy_harness.engine import capacity_governor as cg
+
+    if count < 0:
+        raise ValueError("count must be >= 0")
+    now = now or datetime.now(timezone.utc)
+    origin = normalize_origin(origin_or_url)
+    ec = cg.normalize_endpoint_class(endpoint_class)
+    with _portal_status_lock(path):
+        data = load_status(path)
+        rec = data.setdefault("portals", {}).setdefault(
+            origin,
+            {
+                "status": "ok",
+                "auth_required": True,
+                "ttl_hours": 12.0,
+                "checked_utc": now.isoformat(timespec="seconds"),
+                "note": "",
+            },
+        )
+        usage_log = _prune_usage_log(
+            rec.get("usage_log", []) if isinstance(rec.get("usage_log"), list) else [],
+            now,
+        )
+        active = rec.get("active_session") or {}
+        lease_renewed = False
+        if active:
+            sid_ok = (not session_id) or (session_id == active.get("session_id", ""))
+            owner_ok = (not owner) or (owner == active.get("owner", ""))
+            if sid_ok and owner_ok:
+                active["expires_utc"] = (now + timedelta(minutes=max(5, ttl_minutes))).isoformat(timespec="seconds")
+                active["logged_loads"] = int(active.get("logged_loads", 0) or 0) + count
+                active["last_load_utc"] = now.isoformat(timespec="seconds")
+                lease_renewed = True
+        if count > 0:
+            entry: dict[str, Any] = {
+                "ts_utc": now.isoformat(timespec="seconds"),
+                "queries": count,
+                "owner": owner or active.get("owner", ""),
+                "status": "ok",
+                "client": client,
+                "endpoint_class": ec,
+                "streamed": True,
+            }
+            if latency_ms is not None:
+                entry["latency_ms"] = round(float(latency_ms), 1)
+            usage_log.append(entry)
+        rec["usage_log"] = usage_log
+        rec["governor"] = cg.update_probing_state(
+            rec.get("governor"),
+            origin=origin,
+            queries=count,
+            latency_ms=latency_ms,
+            refused=False,
+            now=now,
+        )
+        save_status(data, path)
+        last_hour, last_24h = _usage_totals(usage_log, now)
+        return {
+            "origin": origin,
+            "logged_count": count,
+            "endpoint_class": ec,
+            "lease_renewed": lease_renewed,
+            "session_logged_total": int(active.get("logged_loads", 0) or 0) if lease_renewed else count,
+            "expires_utc": active.get("expires_utc") if lease_renewed else None,
+            "usage_last_hour": last_hour,
+            "usage_last_24h": last_24h,
+            "governor": rec["governor"],
+        }
+
+
 def record_usage(
     origin_or_url: str,
     queries: int,
@@ -1591,6 +1712,8 @@ def record_usage(
     site_wide: bool = False,
     client: str = "browser",
     session_id: str = "",
+    endpoint_class: str = "default",
+    latency_ms: float | None = None,
 ) -> dict:
     """Log query count, release active_session lock, and apply mandatory session or 429 cooldown."""
     with _portal_status_lock(path):
@@ -1605,6 +1728,8 @@ def record_usage(
             site_wide=site_wide,
             client=client,
             session_id=session_id,
+            endpoint_class=endpoint_class,
+            latency_ms=latency_ms,
         )
     if pending_notify is not None:
         notif_origin, notif_note, notif_now = pending_notify
@@ -1632,7 +1757,12 @@ def _record_usage_unlocked(
     site_wide: bool = False,
     client: str = "browser",
     session_id: str = "",
+    endpoint_class: str = "default",
+    latency_ms: float | None = None,
 ) -> tuple[dict, tuple[str, str, datetime] | None]:
+    from genealogy_harness.engine import capacity_governor as cg
+
+    ec = cg.normalize_endpoint_class(endpoint_class)
     if status not in VALID_STATUSES:
         raise ValueError(f"Invalid portal status '{status}' (allowed: {', '.join(sorted(VALID_STATUSES))})")
     if client not in VALID_CLIENTS:
@@ -1775,26 +1905,52 @@ def _record_usage_unlocked(
             "note": rec.get("private_browser_note", ""),
         }, None
 
-    if queries > 0 or status != "ok":
+    # Avoid double-counting loads already streamed via record_load() during this active session
+    already_streamed = 0
+    if active and not stale:
+        already_streamed = max(0, int(active.get("logged_loads", 0) or 0))
+    net_queries = max(0, queries - already_streamed)
+
+    if net_queries > 0 or status != "ok":
         usage_log.append(
             {
                 "ts_utc": now.isoformat(timespec="seconds"),
-                "queries": queries,
+                "queries": net_queries,
                 "owner": owner,
                 "status": status,
                 "client": client,
+                "endpoint_class": ec,
                 "note": note,
             }
         )
     rec["usage_log"] = usage_log
-    rec["status"] = status
+    rec["governor"] = cg.update_probing_state(
+        rec.get("governor"),
+        origin=origin,
+        queries=net_queries,
+        latency_ms=latency_ms,
+        refused=(status in ("rate_limited", "turnstile", "blocked")),
+        now=now,
+    )
+    eff_status = status
+    if status == "blocked" and not site_wide:
+        hits_403 = int(rec.get("consecutive_403_hits", 0) or 0) + 1
+        rec["consecutive_403_hits"] = hits_403
+        cls_403 = cg.classify_403_backoff(origin, hits_403, note=note, site_wide=site_wide)
+        eff_status = cls_403["status"]
+        rec["aimd_scale"] = max(AIMD_MIN_SCALE, min(_aimd_scale(rec), float(cls_403["probe_scale"])))
+        rec["cooldown_until_utc"] = (now + timedelta(minutes=int(cls_403["cooldown_minutes"]))).isoformat(timespec="seconds")
+        rec["last_403_classification"] = cls_403["reason"]
+        if not note:
+            note = cls_403["reason"]
+    rec["status"] = eff_status
     rec["checked_utc"] = now.isoformat(timespec="seconds")
-    if status == "ok" and client == "browser":
+    if eff_status == "ok" and client == "browser":
         rec["last_browser_ok_utc"] = now.isoformat(timespec="seconds")
         rec.pop("auth_alert_sent_utc", None)
-    if note or status == "turnstile":
+    if note or eff_status == "turnstile":
         rec["note"] = note or "Security challenge reported during the portal session."
-    elif previous_status == "turnstile" and status == "ok":
+    elif previous_status == "turnstile" and eff_status == "ok":
         rec.pop("note", None)
     prev_active = None if stale else rec.pop("active_session", None)
     lock_released = prev_active is not None
@@ -1815,7 +1971,17 @@ def _record_usage_unlocked(
         rec["consecutive_429_hits"] = hits_429
         rec["aimd_scale"] = max(AIMD_MIN_SCALE, round(_aimd_scale(rec) * AIMD_DECREASE_FACTOR, 2))
         cd_minutes = _rate_limit_cooldown_minutes(policy, hits_429)
-        rec["cooldown_until_utc"] = (now + timedelta(minutes=cd_minutes)).isoformat(timespec="seconds")
+        cd_iso = (now + timedelta(minutes=cd_minutes)).isoformat(timespec="seconds")
+        rec["cooldown_until_utc"] = cd_iso
+        # Endpoint-class isolation metadata (guarded portals): initial 10m site-wide safety pause,
+        # while the offending endpoint class holds the full exponential cooldown.
+        rec["last_429_endpoint_class"] = ec
+        rec["site_pause_until_utc"] = (now + timedelta(minutes=min(10, cd_minutes))).isoformat(timespec="seconds")
+        eps = rec.setdefault("endpoints", {})
+        ep_rec = eps.setdefault(ec, {})
+        ep_rec["scale"] = rec["aimd_scale"]
+        ep_rec["cooldown_until_utc"] = cd_iso
+        ep_rec["consecutive_429_hits"] = int(ep_rec.get("consecutive_429_hits", 0) or 0) + 1
     elif status == "turnstile":
         prev_hits = int(rec.get("consecutive_turnstile_hits", 0) or 0)
         hits = prev_hits + 1
@@ -1830,15 +1996,21 @@ def _record_usage_unlocked(
         cd_hours = _down_cooldown_hours(down_hits)
         rec["cooldown_until_utc"] = (now + timedelta(hours=cd_hours)).isoformat(timespec="seconds")
     elif status == "blocked":
-        # Manual unblock required; also set a long floor cooldown.
-        rec["cooldown_until_utc"] = (now + timedelta(hours=72)).isoformat(timespec="seconds")
+        if site_wide:
+            rec["cooldown_until_utc"] = (now + timedelta(hours=72)).isoformat(timespec="seconds")
     else:
         if status == "ok":
             rec["consecutive_turnstile_hits"] = 0
             rec["consecutive_down_hits"] = 0
             rec["consecutive_429_hits"] = 0
+            rec["consecutive_403_hits"] = 0
+            rec.pop("last_403_classification", None)
             if queries > 0:
                 rec["aimd_scale"] = min(1.0, round(_aimd_scale(rec) + AIMD_INCREASE_STEP, 2))
+            if ec != "default" and isinstance(rec.get("endpoints"), dict) and ec in rec["endpoints"]:
+                rec["endpoints"][ec]["scale"] = min(1.0, round(float(rec["endpoints"][ec].get("scale", 0.65) or 0.65) + AIMD_INCREASE_STEP, 2))
+                rec["endpoints"][ec]["consecutive_429_hits"] = 0
+                rec["endpoints"][ec].pop("cooldown_until_utc", None)
             if client == "cli":
                 rec.pop("cli_status", None)
                 rec.pop("cli_note", None)
@@ -1948,10 +2120,15 @@ def evaluate_portals(
             if eff_down_cd is not None:
                 cooldown_dt = eff_down_cd
         status = _effective_status(rec, now, cooldown_dt, origin=origin, overnight=overnight)
+        auth_required = rec.get("auth_required", True)
         ttl_h = float(rec.get("ttl_hours", 6))
         checked_raw = rec.get("checked_utc")
         expired = True
-        if checked_raw:
+        if auth_required is False and status == "ok":
+            # Public no-login portals (e.g. data.matricula-online.eu) never expire on an auth-check TTL;
+            # they still honor rate_limited / down / turnstile / blocked / cooldown states above.
+            expired = False
+        elif checked_raw:
             checked_dt = _parse_iso(checked_raw)
             if checked_dt is not None:
                 expired = (now - checked_dt) > timedelta(hours=ttl_h)
@@ -2101,6 +2278,7 @@ def main(argv: list[str] | None = None) -> int:
     bg.add_argument("--overnight", action="store_true")
     bg.add_argument("--force-owner", action="store_true", help="Override single-browser-owner guardrail for intentional transfer")
     bg.add_argument("--client", choices=sorted(VALID_CLIENTS), default="browser")
+    bg.add_argument("--endpoint-class", default="default", help="Endpoint class: default, viewer, search, fts, catalog, download, api")
     bg.add_argument("--path", type=Path, default=DEFAULT_PATH)
     bg.add_argument("--quiet-banner", action="store_true", help="Emit 1-line compact rate-limit summary instead of full banner")
     bg.add_argument("--json", action="store_true")
@@ -2121,6 +2299,7 @@ def main(argv: list[str] | None = None) -> int:
     ss.add_argument("--reauth", action="store_true", help="Reserve a sign-in-only slot, even when login has expired")
     ss.add_argument("--force-owner", action="store_true", help="Override single-browser-owner guardrail for intentional transfer")
     ss.add_argument("--client", choices=sorted(VALID_CLIENTS), default="browser")
+    ss.add_argument("--endpoint-class", default="default", help="Endpoint class: default, viewer, search, fts, catalog, download, api")
     ss.add_argument("--path", type=Path, default=DEFAULT_PATH)
     ss.add_argument("--quiet-banner", action="store_true", help="Emit 1-line compact rate-limit summary instead of full banner")
     ss.add_argument("--json", action="store_true")
@@ -2136,8 +2315,22 @@ def main(argv: list[str] | None = None) -> int:
                     help="Confirm a site-wide block on FamilySearch/Ancestry (otherwise a film-level note)")
     ru.add_argument("--client", choices=sorted(VALID_CLIENTS), default="browser",
                     help="Client context: browser (Hub signed-in), cli (curl/Python), or private_browser (isolated)")
+    ru.add_argument("--endpoint-class", default="default", help="Endpoint class: default, viewer, search, fts, catalog, download, api")
+    ru.add_argument("--latency-ms", type=float, default=None, help="Optional median/observed request latency in ms")
     ru.add_argument("--path", type=Path, default=DEFAULT_PATH)
     ru.add_argument("--json", action="store_true")
+
+    rl = sub.add_parser("record-load", help="Stream a per-load timestamp into usage_log & renew active session lease")
+    rl.add_argument("origin")
+    rl.add_argument("--owner", default="")
+    rl.add_argument("--session-id", default="")
+    rl.add_argument("--count", type=int, default=1)
+    rl.add_argument("--endpoint-class", default="default")
+    rl.add_argument("--latency-ms", type=float, default=None)
+    rl.add_argument("--ttl-minutes", type=int, default=45)
+    rl.add_argument("--client", choices=sorted(VALID_CLIENTS), default="browser")
+    rl.add_argument("--path", type=Path, default=DEFAULT_PATH)
+    rl.add_argument("--json", action="store_true")
 
     cc = sub.add_parser("clear-cooldown", help="Clear portal cooldown/block after user confirms unblock")
     cc.add_argument("origin")
@@ -2365,6 +2558,7 @@ def main(argv: list[str] | None = None) -> int:
             client=args.client,
             owner=args.owner,
             force_owner=args.force_owner,
+            endpoint_class=args.endpoint_class,
         )
         if args.json:
             print(json.dumps(res, indent=2))
@@ -2410,6 +2604,7 @@ def main(argv: list[str] | None = None) -> int:
             reauth=args.reauth,
             client=args.client,
             force_owner=args.force_owner,
+            endpoint_class=args.endpoint_class,
         )
         if args.json:
             print(json.dumps(res, indent=2))
@@ -2445,6 +2640,28 @@ def main(argv: list[str] | None = None) -> int:
                     print("\n" + res["prompt_guardrail"])
         return 0 if res["allowed"] else 2
 
+    if args.command == "record-load":
+        res = record_load(
+            args.origin,
+            owner=args.owner,
+            session_id=args.session_id,
+            count=args.count,
+            endpoint_class=args.endpoint_class,
+            latency_ms=args.latency_ms,
+            ttl_minutes=args.ttl_minutes,
+            path=args.path,
+            client=args.client,
+        )
+        if args.json:
+            print(json.dumps(res, indent=2))
+        else:
+            print(
+                f"Streamed {res['logged_count']} load(s) on {res['origin']} "
+                f"[endpoint={res['endpoint_class']}, lease_renewed={res['lease_renewed']}, "
+                f"session_logged={res['session_logged_total']}, 1h={res['usage_last_hour']}, 24h={res['usage_last_24h']}]"
+            )
+        return 0
+
     if args.command == "record-usage":
         res = record_usage(
             args.origin,
@@ -2456,6 +2673,8 @@ def main(argv: list[str] | None = None) -> int:
             path=args.path,
             site_wide=args.site_wide,
             client=args.client,
+            endpoint_class=args.endpoint_class,
+            latency_ms=args.latency_ms,
         )
         if args.json:
             print(json.dumps(res, indent=2))

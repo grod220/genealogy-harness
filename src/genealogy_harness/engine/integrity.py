@@ -124,8 +124,8 @@ def consequential(delta, report=""):
 
 _PROVIDER_PATTERNS = (
     ("opencode", r"(?:opencode|deepseek|qwen)"),
-    ("codex", r"(?:codex|openai|gpt-[0-9]+)"),
-    ("claude", r"(?:claude|anthropic|opus|sonnet|haiku|fable)"),
+    ("codex", r"(?:codex|openai|gpt-[0-9]+|cx)"),
+    ("claude", r"(?:claude|anthropic|opus|sonnet|haiku|fable|cl)"),
     ("gemini", r"(?:gemini|gem|agy|antigravity|neon|carbon|helium|hydrogen)"),
 )
 

@@ -430,6 +430,8 @@ class OpsStatusCollector:
         self._vel_cache: tuple[tuple[int, int] | None, dict[str, Any]] = (None, {})
         self._summary_index_cache: tuple[tuple[int, int, int], dict[str, Path], list[dict[str, Any]]] = ((0, 0, 0), {}, [])
         self._viz_cache: tuple[str, dict[str, Any]] = ("", {})
+        self._rolling_v2_lock = threading.Lock()
+        self._rolling_v2_cache: tuple[float, dict[str, Any]] = (0.0, {})
         self._person_resolver = ops_status_fleet.PersonLineResolver(self.archive_root)
         self._proc_cache: tuple[float, tuple[list[dict[str, Any]], list[dict[str, Any]]]] = (0.0, ([], []))
 
@@ -762,6 +764,35 @@ class OpsStatusCollector:
         with self._lock:
             self._proc_cache = (now_ts, res)
         return res
+
+    def _get_rolling_v2(self, now_ts: float, ttl_sec: float = 60.0) -> dict[str, Any]:
+        """Stale-while-revalidate cache for Harness v2 rolling scheduler & docket snapshot."""
+        with self._lock:
+            ts, cached = self._rolling_v2_cache
+        if cached and (now_ts - ts) < ttl_sec:
+            return cached
+
+        def _refresh() -> None:
+            with self._rolling_v2_lock:
+                try:
+                    from genealogy_harness.engine import capacity_governor as cg
+                    from genealogy_harness.engine import portal_status as ps
+                    from genealogy_harness.engine import rolling_scheduler as rs
+
+                    snap = rs.build_rolling_snapshot(self.archive_root, include_blackboard=False)
+                    ps_path = self.archive_root / "project/portal-status.json"
+                    snap["capacity_governor"] = cg.summarize_governor(ps.load_status(ps_path))
+                except Exception as exc:
+                    snap = {"error": str(exc)[:160]}
+                with self._lock:
+                    self._rolling_v2_cache = (time.time(), snap)
+
+        if cached:
+            self._trigger_bg_refresh("rolling_v2", _refresh)
+            return cached
+        # Never block initial /api/status render: kick off bg build and return warming stub
+        self._trigger_bg_refresh("rolling_v2", _refresh)
+        return {"warming": True}
 
     def collect_viz(self, *, now: datetime | None = None) -> dict[str, Any]:
         """Return the mtime-cached read-only JSON payload for `/api/viz`."""
@@ -1424,6 +1455,7 @@ class OpsStatusCollector:
             "viz_version": viz_ver,
             "archive_title": arch_title,
             "fleet": fleet_out,
+            "rolling_v2": self._get_rolling_v2(now_ts),
             "banner": {
                 "state": banner_state,
                 "headline": banner_headline,
@@ -1730,7 +1762,24 @@ def stop_server(archive_root: Path | None = None) -> dict[str, Any]:
             ident = session_guard._process_identity(pid)
             rec_lstart = str(raw.get("lstart") or "").strip()
             rec_comm = str(raw.get("comm") or "").strip().lower()
-            if ident is not None and (not rec_lstart or ident[0] == rec_lstart) and (not rec_comm or ident[1] == rec_comm):
+            rec_host = str(raw.get("host") or DEFAULT_HOST).strip().lower()
+            rec_port = int(raw.get("port") or 0)
+            posix_ok = (
+                ident is not None
+                and (not rec_lstart or ident[0] == rec_lstart)
+                and (not rec_comm or ident[1] == rec_comm)
+            )
+            # On Windows (where POSIX `ps` is unavailable so _process_identity returns None),
+            # confirm the recorded loopback health endpoint is still serving before terminating.
+            win_ok = (
+                os.name == "nt"
+                and ident is None
+                and not rec_lstart
+                and not rec_comm
+                and rec_port > 0
+                and _health_ok(rec_host, rec_port, timeout=0.5)
+            )
+            if posix_ok or win_ok:
                 try:
                     os.kill(pid, signal.SIGTERM)
                     terminated = True

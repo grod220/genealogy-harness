@@ -457,6 +457,16 @@ class SessionGuardUnitTests(unittest.TestCase):
 
 class PortalOwnerAndWaveCloseHardeningTests(unittest.TestCase):
     def setUp(self) -> None:
+        # This fixture enables all three channels. Keep every delivery inside the test.
+        self.send_macos = self.enterContext(
+            mock.patch.object(session_guard, "_send_macos_notification", return_value=(True, "ok"))
+        )
+        self.send_imessage = self.enterContext(
+            mock.patch.object(session_guard, "_send_imessage", return_value=(True, "ok"))
+        )
+        self.send_ntfy = self.enterContext(
+            mock.patch.object(session_guard, "_send_ntfy", return_value=(True, "ok"))
+        )
         self.tmp = tempfile.TemporaryDirectory()
         self.archive_root = Path(self.tmp.name)
         (self.archive_root / "project").mkdir(parents=True)
@@ -481,7 +491,7 @@ class PortalOwnerAndWaveCloseHardeningTests(unittest.TestCase):
                             "enabled": True,
                             "macos": True,
                             "imessage_to": "+15551234567",
-                            "ntfy_url": "https://ntfy.sh/private-topic-token",
+                            "ntfy_url": "https://ntfy.invalid/private-topic-token",
                         },
                     },
                 }
@@ -514,18 +524,18 @@ class PortalOwnerAndWaveCloseHardeningTests(unittest.TestCase):
         self.assertIn("ancestry.com", [x["origin"] for x in apf["deferred"]])
 
     def test_first_ever_auth_expired_notifies_and_configure_redacts_secrets(self) -> None:
-        with mock.patch.object(session_guard, "_send_macos_notification", return_value=(True, "ok")) as mocked:
-            # Brand-new portal entry (not previously in portal-status.json) immediately expires -> MUST notify
-            res = portal_status.record_usage(
-                "familysearch.org",
-                queries=0,
-                owner="agy-first",
-                status="auth_expired",
-                client="browser",
-                path=self.psp,
-                now=self.now,
-            )
-        self.assertEqual(mocked.call_count, 1)
+        res = portal_status.record_usage(
+            "familysearch.org",
+            queries=0,
+            owner="agy-first",
+            status="auth_expired",
+            client="browser",
+            path=self.psp,
+            now=self.now,
+        )
+        self.send_macos.assert_called_once()
+        self.send_imessage.assert_called_once_with("+15551234567", mock.ANY)
+        self.send_ntfy.assert_called_once_with("https://ntfy.invalid/private-topic-token", mock.ANY, mock.ANY)
         self.assertTrue(res["notification"]["sent"])
 
         # configure --json must redact imessage_to and ntfy_url

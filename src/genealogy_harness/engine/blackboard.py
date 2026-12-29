@@ -433,6 +433,28 @@ def append_event(event: dict[str, Any], root: Path = ROOT) -> BlackboardState:
         return load_state(root)
 
 
+def _interval_overlap_match(
+    archival_id: str,
+    band: str,
+    other_archival_id: str,
+    other_band: str,
+) -> list[tuple[int, int]]:
+    """Return overlapping year intervals when two bands target the same canonical volume."""
+    if not archival_id or not other_archival_id or not band or not other_band:
+        return []
+    from genealogy_harness.engine import interval_ledger as il
+
+    v1 = il.canonical_volume_id(archival_id)
+    v2 = il.canonical_volume_id(other_archival_id)
+    if v1 != v2 or v1.endswith(":unscoped"):
+        return []
+    iv1 = il.parse_year_intervals(band)
+    iv2 = il.parse_year_intervals(other_band)
+    if not iv1 or not iv2:
+        return []
+    return il.intervals_overlap(iv1, iv2)
+
+
 def check_collision(
     *,
     archival_id: str = "",
@@ -466,6 +488,29 @@ def check_collision(
                 "unit_id": uid,
                 "holder": holder,
             }
+    if archival_id and band:
+        for nb in state.negative_bands.values():
+            ov = _interval_overlap_match(archival_id, band, str(nb.get("archival_id") or ""), str(nb.get("band") or ""))
+            if ov:
+                return {
+                    "collision": True,
+                    "reason": "negative_band_interval_overlap",
+                    "unit_id": nb.get("unit_id", uid),
+                    "overlap": [list(x) for x in ov],
+                    "holder": nb,
+                }
+        for holder in active.values():
+            if run_id and holder.get("run_id") == run_id:
+                continue
+            ov = _interval_overlap_match(archival_id, band, str(holder.get("archival_id") or ""), str(holder.get("band") or ""))
+            if ov:
+                return {
+                    "collision": True,
+                    "reason": "active_interval_lease_overlap",
+                    "unit_id": holder.get("unit_id", ""),
+                    "overlap": [list(x) for x in ov],
+                    "holder": holder,
+                }
     if person_id:
         for holder in active.values():
             if holder.get("person_id") == person_id:
@@ -520,6 +565,27 @@ def lease_unit(
         for held in active.values():
             if person_id and held.get("person_id") == person_id and (held.get("run_id"), held.get("service")) != (run_id, service):
                 return {"granted": False, "reason": "active_person_lease", "unit_id": uid, "holder": held}
+            if archival_id and band and (held.get("run_id"), held.get("service")) != (run_id, service):
+                ov = _interval_overlap_match(archival_id, band, str(held.get("archival_id") or ""), str(held.get("band") or ""))
+                if ov:
+                    return {
+                        "granted": False,
+                        "reason": "active_interval_lease_overlap",
+                        "unit_id": held.get("unit_id", uid),
+                        "overlap": [list(x) for x in ov],
+                        "holder": held,
+                    }
+        if archival_id and band:
+            for nb in state.negative_bands.values():
+                ov = _interval_overlap_match(archival_id, band, str(nb.get("archival_id") or ""), str(nb.get("band") or ""))
+                if ov:
+                    return {
+                        "granted": False,
+                        "reason": "negative_band_interval_overlap",
+                        "unit_id": nb.get("unit_id", uid),
+                        "overlap": [list(x) for x in ov],
+                        "holder": nb,
+                    }
         next_clk = state.version_epoch + 1
         effective_ttl = min(MAX_LEASE_TTL_MINUTES, max(5, int(ttl_minutes)))
         expires = (now + timedelta(minutes=effective_ttl)).isoformat(timespec="seconds")
