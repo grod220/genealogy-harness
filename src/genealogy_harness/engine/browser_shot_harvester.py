@@ -485,6 +485,8 @@ def collect_shots(
 
     wanted = set(filenames) if filenames else None
     candidates: dict[str, tuple[str, Path]] = {}
+    rejected_paths: set[Path] = set()
+    manifest_run_dirs: set[Path] = set()
 
     # 1. Harvested copies (oldest to newest so newest wins, verified against manifest SHA-256)
     for mp in reversed(_iter_manifests(harvest_root, run_id=run_id)):
@@ -492,6 +494,7 @@ def collect_shots(
             data = json.loads(mp.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
             continue
+        manifest_run_dirs.add(mp.parent.resolve())
         for rec in data.get("shots", {}).values():
             if not isinstance(rec, dict) or rec.get("conv_id") != conv_id:
                 continue
@@ -512,8 +515,36 @@ def collect_shots(
                 except OSError:
                     continue
                 if actual_sha != expected_sha:
+                    rejected_paths.add(hpath.resolve())
                     continue
             candidates[name] = ("harvested_fallback", hpath)
+
+    # 1b. Direct disk fallback across harvested run subdirs that lack a manifest.json
+    # (never bypasses manifest SHA-256 verification for tampered files).
+    if harvest_root.is_dir():
+        run_dirs = [harvest_root / run_id] if run_id else sorted(
+            (p for p in harvest_root.iterdir() if p.is_dir()),
+            key=lambda p: p.stat().st_mtime if p.exists() else 0.0,
+        )
+        for rdir in run_dirs:
+            if rdir.resolve() in manifest_run_dirs:
+                continue
+            cdir = rdir / conv_id
+            if not cdir.is_dir():
+                continue
+            for entry in sorted(os.scandir(cdir), key=lambda e: e.name):
+                if entry.name in candidates:
+                    continue
+                epath = Path(entry.path)
+                if epath.resolve() in rejected_paths:
+                    continue
+                allow_name = (
+                    is_intentional_capture(entry.name)
+                    or include_step_files
+                    or (wanted is not None and entry.name in wanted)
+                )
+                if allow_name and is_complete_image(epath):
+                    candidates[entry.name] = ("harvested_disk_fallback", epath)
 
     # 2. Live sandbox copies (prefer live if present; allow explicit --files or --include-step-files)
     live_dir = brain_dir / conv_id / "browser_sandbox" / "screenshots"

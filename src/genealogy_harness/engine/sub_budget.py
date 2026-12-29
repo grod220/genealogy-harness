@@ -360,10 +360,283 @@ class OpencodeCliAdapter(ManualOrCliAdapter):
         return super().probe(pstate, offline=offline, now_ts=now_ts, stale_hours=stale_hours, **kwargs)
 
 
+def probe_agy_usage(
+    agy_bin: str = "agy",
+    *,
+    now_ts: float | None = None,
+    timeout_sec: float = 8.0,
+) -> tuple[dict[str, Any] | None, str]:
+    """Read live Antigravity/Gemini account quota via official `agy usage --json` (0 tokens)."""
+    if os.environ.get("GENEALOGY_DISABLE_LIVE_QUOTA_PROBES") == "1":
+        return None, "live quota probes disabled"
+    resolved = shutil.which(agy_bin)
+    if not resolved:
+        return None, f"{agy_bin} CLI not found on PATH"
+    now = _now_ts() if now_ts is None else float(now_ts)
+    try:
+        proc = subprocess.run(
+            [resolved, "usage", "--json"],
+            capture_output=True,
+            text=True,
+            timeout=timeout_sec,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return None, f"agy usage failed: {exc}"
+    if proc.returncode != 0 or not proc.stdout.strip():
+        return None, f"agy usage exited {proc.returncode}"
+    try:
+        payload = json.loads(proc.stdout)
+    except ValueError as exc:
+        return None, f"agy usage JSON parse error: {exc}"
+    groups = (((payload.get("command") or {}).get("data") or {}).get("groups")) or []
+    target_group = None
+    for grp in groups:
+        if isinstance(grp, dict) and "gemini" in str(grp.get("name") or "").lower():
+            target_group = grp
+            break
+    if target_group is None and groups and isinstance(groups[0], dict):
+        target_group = groups[0]
+    if not isinstance(target_group, dict):
+        return None, "agy usage returned no quota groups"
+    windows: list[dict[str, Any]] = []
+    for b in target_group.get("buckets") or []:
+        if not isinstance(b, dict):
+            continue
+        rem = _parse_float(b.get("remaining_fraction"))
+        if rem is None:
+            continue
+        used_pct = round(max(0.0, min(100.0, (1.0 - rem) * 100.0)), 1)
+        win_tag = str(b.get("window") or "").strip().lower()
+        win_min = 300 if "5h" in win_tag else (10080 if "week" in win_tag else None)
+        resets_ts = _parse_iso_ts(b.get("reset_time"))
+        windows.append({
+            "id": str(b.get("id") or win_tag or "bucket"),
+            "window": win_tag,
+            "used_percent": used_pct,
+            "remaining_percent": round(max(0.0, min(100.0, rem * 100.0)), 1),
+            "resets_at": resets_ts,
+            "window_minutes": win_min,
+        })
+    if not windows:
+        return None, "agy usage returned no numeric buckets"
+    controlling = max(windows, key=lambda w: float(w["used_percent"]))
+    return (
+        {
+            "source": "agy_usage_cli",
+            "observed_ts": now,
+            "used_percent": controlling["used_percent"],
+            "resets_at": controlling["resets_at"],
+            "window_minutes": controlling["window_minutes"],
+            "controlling_window": controlling["id"],
+            "windows": windows,
+        },
+        "ok",
+    )
+
+
+def probe_claude_rate_limits(
+    claude_bin: str = "claude",
+    *,
+    now_ts: float | None = None,
+    timeout_sec: float = 15.0,
+) -> tuple[dict[str, Any] | None, str]:
+    """Read live Claude subscription rate limits via official CLI `rate_limit_event` stream-json."""
+    if os.environ.get("GENEALOGY_DISABLE_LIVE_QUOTA_PROBES") == "1":
+        return None, "live quota probes disabled"
+    resolved = shutil.which(claude_bin)
+    if not resolved:
+        return None, f"{claude_bin} CLI not found on PATH"
+    now = _now_ts() if now_ts is None else float(now_ts)
+    try:
+        proc = subprocess.run(
+            [
+                resolved,
+                "-p",
+                "--model",
+                "haiku",
+                "--output-format",
+                "stream-json",
+                "--verbose",
+                "--no-session-persistence",
+                "ok",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=timeout_sec,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return None, f"claude probe failed: {exc}"
+    info: dict[str, Any] | None = None
+    for line in (proc.stdout or "").splitlines():
+        line = line.strip()
+        if not line or "rate_limit_event" not in line:
+            continue
+        try:
+            obj = json.loads(line)
+        except ValueError:
+            continue
+        if obj.get("type") == "rate_limit_event" and isinstance(obj.get("rate_limit_info"), dict):
+            info = obj["rate_limit_info"]
+    if not isinstance(info, dict):
+        return None, "claude stream-json returned no rate_limit_event"
+    windows: list[dict[str, Any]] = []
+    unified = info.get("unifiedWindows")
+    if isinstance(unified, dict):
+        for wname, wobj in unified.items():
+            if not isinstance(wobj, dict):
+                continue
+            util = _parse_float(wobj.get("utilization"))
+            if util is None:
+                continue
+            used_pct = round(max(0.0, min(100.0, util * 100.0 if util <= 1.05 else util)), 1)
+            resets_ts = _parse_iso_ts(wobj.get("resetsAt") or wobj.get("resets_at"))
+            wlow = str(wname).lower()
+            win_min = 300 if ("five" in wlow or "5h" in wlow) else (10080 if ("seven" in wlow or "week" in wlow) else None)
+            windows.append({
+                "id": str(wname),
+                "window": wlow,
+                "used_percent": used_pct,
+                "resets_at": resets_ts,
+                "window_minutes": win_min,
+                "status": str(wobj.get("status") or ""),
+            })
+    if not windows:
+        return None, "claude rate_limit_event had no numeric unifiedWindows"
+    controlling = max(windows, key=lambda w: float(w["used_percent"]))
+    return (
+        {
+            "source": "claude_stream_json",
+            "observed_ts": now,
+            "used_percent": controlling["used_percent"],
+            "resets_at": controlling["resets_at"],
+            "window_minutes": controlling["window_minutes"],
+            "controlling_window": controlling["id"],
+            "is_using_overage": bool(info.get("isUsingOverage", False)),
+            "overage_status": str(info.get("overageStatus") or ""),
+            "status": str(info.get("status") or ""),
+            "windows": windows,
+        },
+        "ok",
+    )
+
+
+class GeminiAgyUsageAdapter(ManualOrCliAdapter):
+    """Live quota adapter for Gemini/Antigravity via official `agy usage --json` (0 tokens, 5m cache)."""
+
+    LIVE_CACHE_TTL_SEC = 300.0
+
+    def __init__(self) -> None:
+        super().__init__("gemini", cli_bin=None)
+
+    def probe(
+        self,
+        pstate: dict[str, Any],
+        *,
+        offline: bool,
+        now_ts: float,
+        stale_hours: float,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        base = super().probe(pstate, offline=offline, now_ts=now_ts, stale_hours=stale_hours, **kwargs)
+        if base.get("telemetry_source") == "manual_state":
+            return base
+        snap = pstate.get("last_snapshot") if isinstance(pstate.get("last_snapshot"), dict) else None
+        obs_ts = _parse_float((snap or {}).get("observed_ts"))
+        resets_at = _parse_float((snap or {}).get("resets_at"))
+        snap_expired = bool(resets_at is not None and resets_at <= now_ts)
+        snap_fresh_for_live = bool(
+            snap is not None
+            and not snap_expired
+            and obs_ts is not None
+            and (now_ts - obs_ts) <= self.LIVE_CACHE_TTL_SEC
+        )
+        if not offline and not snap_fresh_for_live:
+            live_snap, _msg = probe_agy_usage(now_ts=now_ts)
+            if isinstance(live_snap, dict):
+                snap = live_snap
+                pstate["last_snapshot"] = live_snap
+                obs_ts = _parse_float(live_snap.get("observed_ts"))
+                resets_at = _parse_float(live_snap.get("resets_at"))
+                snap_expired = bool(resets_at is not None and resets_at <= now_ts)
+        if isinstance(snap, dict) and _parse_float(snap.get("used_percent")) is not None and not snap_expired:
+            age_h = ((now_ts - obs_ts) / 3600.0) if obs_ts is not None else 0.0
+            if age_h <= stale_hours:
+                used = float(snap["used_percent"])
+                return {
+                    **base,
+                    "used_percent": used,
+                    "resets_at": resets_at,
+                    "credit_wall": used >= 100.0,
+                    "telemetry_source": str(snap.get("source") or "agy_usage_cli"),
+                    "telemetry_stale": False,
+                    "snapshot": snap,
+                    "reasons": [],
+                }
+        return base
+
+
+class ClaudeRateLimitAdapter(ManualOrCliAdapter):
+    """Live quota adapter for Claude Code via official CLI `rate_limit_event` (15m cached)."""
+
+    LIVE_CACHE_TTL_SEC = 900.0
+
+    def __init__(self) -> None:
+        super().__init__("claude", cli_bin="claude")
+
+    def probe(
+        self,
+        pstate: dict[str, Any],
+        *,
+        offline: bool,
+        now_ts: float,
+        stale_hours: float,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        base = super().probe(pstate, offline=offline, now_ts=now_ts, stale_hours=stale_hours, **kwargs)
+        if not base.get("cli_ready") or base.get("telemetry_source") == "manual_state":
+            return base
+        snap = pstate.get("last_snapshot") if isinstance(pstate.get("last_snapshot"), dict) else None
+        obs_ts = _parse_float((snap or {}).get("observed_ts"))
+        resets_at = _parse_float((snap or {}).get("resets_at"))
+        snap_expired = bool(resets_at is not None and resets_at <= now_ts)
+        snap_fresh_for_live = bool(
+            snap is not None
+            and not snap_expired
+            and obs_ts is not None
+            and (now_ts - obs_ts) <= self.LIVE_CACHE_TTL_SEC
+        )
+        if not offline and not snap_fresh_for_live and kwargs.get("cli_available_override") is None:
+            live_snap, _msg = probe_claude_rate_limits(now_ts=now_ts)
+            if isinstance(live_snap, dict):
+                snap = live_snap
+                pstate["last_snapshot"] = live_snap
+                obs_ts = _parse_float(live_snap.get("observed_ts"))
+                resets_at = _parse_float(live_snap.get("resets_at"))
+                snap_expired = bool(resets_at is not None and resets_at <= now_ts)
+        if isinstance(snap, dict) and _parse_float(snap.get("used_percent")) is not None and not snap_expired:
+            age_h = ((now_ts - obs_ts) / 3600.0) if obs_ts is not None else 0.0
+            if age_h <= stale_hours:
+                used = float(snap["used_percent"])
+                overage = bool(snap.get("is_using_overage")) or str(snap.get("status") or "").lower() == "rejected"
+                return {
+                    **base,
+                    "used_percent": used,
+                    "resets_at": resets_at,
+                    "credit_wall": overage or used >= 100.0,
+                    "telemetry_source": str(snap.get("source") or "claude_stream_json"),
+                    "telemetry_stale": False,
+                    "snapshot": snap,
+                    "reasons": (["claude overage/rejected rate limit active"] if overage else []),
+                }
+        return base
+
+
 PROVIDER_ADAPTERS: dict[str, ProviderAdapter] = {
-    "gemini": ManualOrCliAdapter("gemini", cli_bin=None),
+    "gemini": GeminiAgyUsageAdapter(),
     "codex": CodexAppServerAdapter(),
-    "claude": ManualOrCliAdapter("claude", cli_bin="claude"),
+    "claude": ClaudeRateLimitAdapter(),
     "opencode": OpencodeCliAdapter(),
 }
 

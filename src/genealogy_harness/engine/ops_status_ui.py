@@ -1517,11 +1517,16 @@ function renderStatusRibbon(st, vz) {
   const overBp = q.over_backpressure === true || (qAct !== null && qAct >= actLim);
   const ar = obj(vz && vz.archion_runway);
 
+  const endLabel = r.planned_end_local_label ? String(r.planned_end_local_label) : '';
   const runParts = [
     wave !== null && wave > 0 ? 'Wave ' + int(wave) : cap(phase),
     r.active ? 'Running' : cap(phase),
     r.elapsed_minutes != null ? dur(r.elapsed_minutes) + ' elapsed' : '',
-    r.clock_mode === 'timed' && rem !== null ? (rem < 0 ? 'Overdue ' + dur(rem) : dur(rem) + ' left') : '',
+    r.clock_mode === 'timed' && rem !== null
+      ? (rem < 0
+          ? 'Overdue ' + dur(rem) + (endLabel ? ' (target ' + endLabel + ')' : '')
+          : dur(rem) + ' left' + (endLabel ? ' (ends ' + endLabel + ')' : ''))
+      : '',
     actAge !== null ? 'activity ' + dur(actAge) + ' ago' : ''
   ].filter(Boolean);
 

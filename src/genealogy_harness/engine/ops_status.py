@@ -64,6 +64,111 @@ VALID_PHASES = frozenset({
 _SAFE_RUN_ID_RE = re.compile(r"[^A-Za-z0-9._-]+")
 _STOP_REASON_RE = re.compile(r"stop:\s*(.+?)\)(?:\*\*|:|\s*$)", re.I)
 _WAVES_RE = re.compile(r"(\d+)\s+waves?\b", re.I)
+_LOCAL_TIME_RE = re.compile(
+    r"^(?:(?P<day>today|tomorrow)\s+|(?P<ymd>\d{4}-\d{2}-\d{2})(?:[T\s]+))?"
+    r"(?P<hour>\d{1,2})(?::(?P<minute>\d{2}))?(?::(?P<second>\d{2}))?\s*(?P<ampm>a\.?m\.?|p\.?m\.?)?$",
+    re.I,
+)
+
+
+def _format_local_clock_label(dt_local: datetime) -> str:
+    """Format a timezone-aware local datetime as a short human label like '5:00 PM CET'."""
+    hour12 = dt_local.hour % 12 or 12
+    ampm = "AM" if dt_local.hour < 12 else "PM"
+    tz_label = dt_local.tzname() or dt_local.strftime("%z") or "local"
+    return f"{hour12}:{dt_local.minute:02d} {ampm} {tz_label}"
+
+
+def resolve_local_stop_time(
+    spec: str,
+    *,
+    now: datetime | None = None,
+    closeout_lead_minutes: int = 20,
+) -> dict[str, Any]:
+    """Resolve a human wall-clock stop time strictly against the host OS local timezone.
+
+    Never relies on external/LLM prompt timezone metadata. Accepts forms such as
+    '17:00', '5pm', '5:00 PM', '2026-12-29 17:00', 'tomorrow 8:00 AM', or full
+    ISO-8601 timestamps with an explicit offset.
+    """
+    raw = str(spec or "").strip()
+    if not raw:
+        raise ValueError("Stop time specification cannot be empty")
+    local_now = now.astimezone() if (now is not None and now.tzinfo is not None) else (
+        now.replace(tzinfo=datetime.now().astimezone().tzinfo) if now is not None else datetime.now().astimezone()
+    )
+    local_tz = local_now.tzinfo or timezone.utc
+
+    target_local: datetime | None = None
+    # 1. Explicit ISO-8601 with timezone offset / Z
+    if "T" in raw and (raw.endswith("Z") or re.search(r"[+-]\d{2}:?\d{2}$", raw)):
+        parsed = _parse_iso(raw)
+        if parsed is not None:
+            target_local = parsed.astimezone(local_tz)
+
+    # 2. Local wall-clock specification resolved in the host OS timezone
+    if target_local is None:
+        m = _LOCAL_TIME_RE.match(raw)
+        if not m:
+            raise ValueError(
+                f"Could not parse local stop time {raw!r}; expected e.g. '17:00', '5:00 PM', "
+                "'tomorrow 8am', or '2026-12-29 17:00'"
+            )
+        hour = int(m.group("hour"))
+        minute = int(m.group("minute") or 0)
+        second = int(m.group("second") or 0)
+        ampm = (m.group("ampm") or "").replace(".", "").lower()
+        if ampm:
+            if not (1 <= hour <= 12):
+                raise ValueError(f"Invalid 12-hour value {hour} in {raw!r}")
+            if ampm == "am":
+                hour = 0 if hour == 12 else hour
+            else:
+                hour = 12 if hour == 12 else hour + 12
+        else:
+            if not (0 <= hour <= 23):
+                raise ValueError(f"Invalid 24-hour value {hour} in {raw!r}")
+        if not (0 <= minute <= 59 and 0 <= second <= 59):
+            raise ValueError(f"Invalid minute/second in {raw!r}")
+
+        day_kw = (m.group("day") or "").lower()
+        ymd = m.group("ymd")
+        if ymd:
+            base_date = date.fromisoformat(ymd)
+        elif day_kw == "tomorrow":
+            base_date = local_now.date() + timedelta(days=1)
+        else:
+            base_date = local_now.date()
+        target_local = datetime(
+            base_date.year,
+            base_date.month,
+            base_date.day,
+            hour,
+            minute,
+            second,
+            tzinfo=local_tz,
+        )
+
+    target_utc = target_local.astimezone(timezone.utc)
+    delta_sec = int(round((target_utc - local_now.astimezone(timezone.utc)).total_seconds()))
+    lead_sec = max(0, int(closeout_lead_minutes) * 60)
+    alarm_sec = max(0, delta_sec - lead_sec) if delta_sec > 0 else 0
+    off_str = local_now.strftime("%z")
+    if len(off_str) == 5:
+        off_str = f"{off_str[:3]}:{off_str[3:]}"
+    return {
+        "spec": raw,
+        "host_tz_name": local_now.tzname() or off_str or "local",
+        "host_utc_offset": off_str or "+00:00",
+        "host_now_local": local_now.isoformat(timespec="seconds"),
+        "planned_end_local": target_local.isoformat(timespec="seconds"),
+        "planned_end_local_label": _format_local_clock_label(target_local),
+        "planned_end_utc": target_utc.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "seconds_until_end": delta_sec,
+        "closeout_lead_minutes": int(closeout_lead_minutes),
+        "closeout_alarm_seconds": alarm_sec,
+        "already_past": delta_sec <= 0,
+    }
 
 
 def _safe_run_id(run_id: str | None) -> str:
@@ -1332,6 +1437,25 @@ class OpsStatusCollector:
         planned_dt = _parse_iso(timed_end_utc)
         rem_min = round((planned_dt - now_dt).total_seconds() / 60.0, 1) if planned_dt else None
         elapsed_min = round(max(0.0, (now_dt - started_dt).total_seconds()) / 60.0, 1) if started_dt else None
+        host_local_now = now_dt.astimezone()
+        host_tz_name = host_local_now.tzname() or host_local_now.strftime("%z") or "local"
+        host_off_raw = host_local_now.strftime("%z")
+        host_utc_offset = f"{host_off_raw[:3]}:{host_off_raw[3:]}" if len(host_off_raw) == 5 else (host_off_raw or "+00:00")
+        planned_local_dt = planned_dt.astimezone(host_local_now.tzinfo) if planned_dt else None
+        planned_end_local_label = _format_local_clock_label(planned_local_dt) if planned_local_dt else None
+        if run_active and rem_min is not None and rem_min < 0 and phase not in {"closeout", "completed", "idle"}:
+            over_m = int(round(abs(rem_min)))
+            banner_items.append(
+                {
+                    "kind": "past_planned_end",
+                    "severity": "warning",
+                    "title": f"Past planned stop time ({planned_end_local_label or timed_end_utc})",
+                    "detail": f"Run is {over_m}m past its target stop time in host local timezone ({host_tz_name}); wrap up active waves and close out.",
+                    "url": "",
+                    "owner": "",
+                    "age_label": f"{over_m}m",
+                }
+            )
 
         # Baseline deltas (separate bio_portraits vs total_portraits_inventory)
         live_counts = self._get_live_counts()
@@ -1609,7 +1733,11 @@ class OpsStatusCollector:
                 "next_step": hb.get("next_step"),
                 "waiting_on_user": hb.get("waiting_on_user"),
                 "clock_mode": "timed" if timed_end_utc else "open_ended",
+                "host_tz_name": host_tz_name,
+                "host_utc_offset": host_utc_offset,
                 "planned_end_utc": timed_end_utc,
+                "planned_end_local": planned_local_dt.isoformat(timespec="seconds") if planned_local_dt else None,
+                "planned_end_local_label": planned_end_local_label,
                 "remaining_minutes": rem_min,
                 "deltas": deltas_out,
                 "velocity": vel_out,
@@ -2033,6 +2161,12 @@ def main(argv: list[str] | None = None) -> int:
     hb.add_argument("--phase", choices=sorted(VALID_PHASES), default=None)
     hb.add_argument("--wave", type=int, default=None)
     hb.add_argument("--planned-end", default=None)
+    hb.add_argument(
+        "--until-local",
+        default=None,
+        help="Resolve a wall-clock stop time (e.g. '17:00', '5:00 PM', 'tomorrow 8am') strictly in the host OS local timezone.",
+    )
+    hb.add_argument("--closeout-lead-minutes", type=int, default=20)
     hb.add_argument("--waiting", default=None)
     hb.add_argument("--clear-waiting", action="store_true")
     hb.add_argument("--next-step", default=None)
@@ -2040,6 +2174,11 @@ def main(argv: list[str] | None = None) -> int:
     hb.add_argument("--updated-by", default="cli")
     hb.add_argument("--root", type=Path, default=None)
     hb.add_argument("--json", action="store_true")
+
+    ls = sub.add_parser("local-stop", help="Resolve a wall-clock stop time strictly against the host Mac/OS local timezone")
+    ls.add_argument("spec", help="Local wall-clock time such as '5:00 PM', '17:00', or 'tomorrow 8am'")
+    ls.add_argument("--closeout-lead-minutes", type=int, default=20)
+    ls.add_argument("--json", action="store_true")
 
     wk = sub.add_parser("worker", help="Register, update, finish, or list live worker threads in `.cache/ops-workers.json`")
     wk.add_argument("action", choices=["start", "update", "end", "list"])
@@ -2102,25 +2241,53 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(rec, indent=2, ensure_ascii=False) if args.json else f"Worker finished: {args.worker_id} ({args.status})")
         return 0
 
+    if args.command == "local-stop":
+        info = resolve_local_stop_time(args.spec, closeout_lead_minutes=args.closeout_lead_minutes)
+        if args.json:
+            print(json.dumps(info, indent=2, ensure_ascii=False))
+        else:
+            print(
+                f"Host local clock: {info['host_now_local']} ({info['host_tz_name']} {info['host_utc_offset']})\n"
+                f"Target stop:      {info['planned_end_local_label']} -> {info['planned_end_utc']} "
+                f"(in {info['seconds_until_end']}s; closeout alarm in {info['closeout_alarm_seconds']}s)"
+            )
+        return 0
+
     if args.command == "heartbeat":
+        resolved_local: dict[str, Any] | None = None
+        planned_end_arg = args.planned_end
+        if args.until_local:
+            resolved_local = resolve_local_stop_time(
+                args.until_local,
+                closeout_lead_minutes=args.closeout_lead_minutes,
+            )
+            planned_end_arg = resolved_local["planned_end_utc"]
         state = write_heartbeat(
             archive_root=args.root,
             run_id=args.run_id,
             phase=args.phase,
             wave=args.wave,
-            planned_end_utc=args.planned_end,
+            planned_end_utc=planned_end_arg,
             waiting_on_user=args.waiting,
             clear_waiting=args.clear_waiting,
             next_step=args.next_step,
             note=args.note,
             updated_by=args.updated_by,
         )
+        if resolved_local is not None:
+            state["resolved_local_stop"] = resolved_local
         if args.json:
             print(json.dumps(state, indent=2, ensure_ascii=False))
         else:
+            extra = (
+                f" stop={resolved_local['planned_end_local_label']} ({resolved_local['planned_end_utc']}, "
+                f"alarm={resolved_local['closeout_alarm_seconds']}s)"
+                if resolved_local
+                else ""
+            )
             print(
                 f"Heartbeat updated: run={state.get('run_id') or '-'} "
-                f"phase={state.get('phase')} wave={state.get('wave')} ts={state.get('heartbeat_utc')}"
+                f"phase={state.get('phase')} wave={state.get('wave')} ts={state.get('heartbeat_utc')}{extra}"
             )
         return 0
 

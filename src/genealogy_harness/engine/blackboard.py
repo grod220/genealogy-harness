@@ -688,6 +688,56 @@ def release_unit(
     return {"released": True, "unit_id": resolved_uid, "lease": ev}
 
 
+def release_by_run(
+    run_id: str,
+    *,
+    service: str = "",
+    root: Path = ROOT,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """Release all active CRDT leases held by `run_id` (optionally filtered by `service`)."""
+    target_run = (run_id or "").strip()
+    if not target_run:
+        return {"released_count": 0, "released_units": []}
+    now = now or datetime.now(timezone.utc)
+    events_path, lock_path = blackboard_paths(root)
+    released_units: list[str] = []
+    with _blackboard_lock(lock_path):
+        state = load_state(root)
+        active = state.active_leases(now=now)
+        matches = [
+            (uid, rec)
+            for uid, rec in active.items()
+            if not rec.get("released")
+            and str(rec.get("run_id") or "").strip() == target_run
+            and (not service or str(rec.get("service") or "").strip() == service.strip())
+        ]
+        if not matches:
+            return {"released_count": 0, "released_units": []}
+        events_path.parent.mkdir(parents=True, exist_ok=True)
+        next_clk = state.version_epoch
+        with events_path.open("a", encoding="utf-8") as fh:
+            for uid, cur in matches:
+                next_clk += 1
+                eff_service = service or cur.get("service", "")
+                ev = {
+                    "kind": "lease",
+                    "unit_id": uid,
+                    "service": eff_service,
+                    "run_id": target_run,
+                    "person_id": cur.get("person_id", ""),
+                    "archival_id": cur.get("archival_id", ""),
+                    "band": cur.get("band", ""),
+                    "released": True,
+                    "expires_utc": now.isoformat(timespec="seconds"),
+                    "ts_utc": now.isoformat(timespec="seconds"),
+                    "clock": [next_clk, target_run],
+                }
+                fh.write(json.dumps(ev, ensure_ascii=False, sort_keys=True) + "\n")
+                released_units.append(uid)
+    return {"released_count": len(released_units), "released_units": released_units}
+
+
 def record_negative_band(
     *,
     archival_id: str,

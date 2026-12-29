@@ -14,6 +14,7 @@ from datetime import datetime, timezone
 import json
 from pathlib import Path
 import re
+import subprocess
 import sys
 from typing import Any
 
@@ -679,6 +680,206 @@ def main_wave_close(argv: list[str] | None = None) -> int:
             print(f"  next_session: allowed={res['next_session']['allowed']} session_id={res['next_session'].get('session_id')} | {res['next_session']['contract']}")
         if res["next_lease"]:
             print(f"  next_lease  : granted={res['next_lease']['granted']} unit={res['next_lease'].get('unit_id')} generation={res['next_lease'].get('lease', {}).get('generation')}")
+    return 0 if res["ok"] else 1
+
+
+def occ_drain(
+    root: Path | str | None = None,
+    *,
+    owner: str = "occ-drain",
+    max_deltas: int = 16,
+    dry_run: bool = False,
+    run_refresh: bool = True,
+    recover_stale: bool = True,
+) -> dict[str, Any]:
+    """Atomically drain verified conflict-free OCC singletons on main using the exclusive integration claim.
+
+    Inspects every conflict-free singleton from `blackboard.build_live_occ_plan`, keeps only
+    strictly verified deltas (`check_contribution.ok` and `not needs_second_reading`), acquires
+    the exclusive `integration` claim, applies each delta with `--auto-ids --mark-integrated`,
+    runs `refresh.py --fast` + `check_project.py --fast`, and always releases the claim in `finally`.
+    """
+    archive_root = resolve_archive_root(root)
+    occ_plan = blackboard.build_live_occ_plan(archive_root)
+    singletons = list(occ_plan.get("conflict_free_singletons") or [])
+
+    ready: list[dict[str, Any]] = []
+    skipped: list[dict[str, str]] = []
+    prev_root = check_contribution.ROOT
+    try:
+        check_contribution.ROOT = archive_root
+        for item in singletons:
+            if isinstance(item, str):
+                raw_ref = item.strip()
+                if not raw_ref:
+                    continue
+                cdir = Path(raw_ref) if Path(raw_ref).is_absolute() else (
+                    (archive_root / raw_ref) if "/" in raw_ref else (archive_root / "research" / "contributions" / raw_ref)
+                )
+            elif isinstance(item, dict):
+                rel_dir = str(item.get("contrib_dir") or item.get("dir") or item.get("path") or item.get("run_id") or "").strip()
+                if not rel_dir:
+                    continue
+                cdir = Path(rel_dir) if Path(rel_dir).is_absolute() else (
+                    (archive_root / rel_dir) if "/" in rel_dir else (archive_root / "research" / "contributions" / rel_dir)
+                )
+            else:
+                continue
+            if cdir.is_file():
+                cdir = cdir.parent
+            delta_path = cdir / "proposed-delta.json"
+            if not delta_path.is_file():
+                skipped.append({"dir": str(cdir.name), "reason": "missing_delta"})
+                continue
+            chk = check_contribution.inspect_contribution(cdir)
+            if not chk.get("ok"):
+                skipped.append({"dir": str(cdir.name), "reason": "check_failed"})
+                continue
+            if chk.get("needs_second_reading"):
+                skipped.append({"dir": str(cdir.name), "reason": "needs_second_reading"})
+                continue
+            # Never auto-merge a contribution whose existing blind review marked it qualified/rejected
+            sr_path = cdir / "second-reading.md"
+            if sr_path.is_file():
+                sr_txt = sr_path.read_text(encoding="utf-8", errors="ignore")
+                disp_m = re.search(r"Integration\s+disposition\s*:\s*([A-Za-z_-]+)", sr_txt, re.I)
+                if disp_m and disp_m.group(1).strip().lower() not in {"verified", "approved", "pass", "ok"}:
+                    skipped.append({"dir": str(cdir.name), "reason": f"review_disposition_{disp_m.group(1).strip().lower()}"})
+                    continue
+            ready.append({"name": cdir.name, "dir": cdir, "delta_path": delta_path})
+            if len(ready) >= max(1, int(max_deltas)):
+                break
+    finally:
+        check_contribution.ROOT = prev_root
+
+    result: dict[str, Any] = {
+        "ok": True,
+        "dry_run": dry_run,
+        "scanned_singletons": len(singletons),
+        "ready_count": len(ready),
+        "ready": [r["name"] for r in ready],
+        "merged": [],
+        "failed": [],
+        "skipped": skipped,
+        "refreshed": False,
+        "checked": False,
+        "skipped_reason": None,
+    }
+    if not ready or dry_run:
+        return result
+
+    tc_tool = archive_root / "tools/task_claim.py"
+    tp_tool = archive_root / "tools/tree_patch.py"
+    rf_tool = archive_root / "tools/refresh.py"
+    cp_tool = archive_root / "tools/check_project.py"
+
+    claim_cmd = [sys.executable, str(tc_tool), "claim", "integration", "--owner", owner, "--json"]
+    if recover_stale:
+        claim_cmd.append("--recover-stale")
+    claim_proc = subprocess.run(claim_cmd, cwd=archive_root, capture_output=True, text=True, check=False)
+    if claim_proc.returncode != 0:
+        result["ok"] = False
+        result["skipped_reason"] = (claim_proc.stderr or claim_proc.stdout or "integration_claim_busy").strip()[:240]
+        return result
+    try:
+        claim_payload = json.loads(claim_proc.stdout)
+        token = str(claim_payload.get("token") or (claim_payload.get("claim") or {}).get("token") or "").strip()
+    except ValueError:
+        token = ""
+    if not token:
+        result["ok"] = False
+        result["skipped_reason"] = "missing_integration_token"
+        return result
+
+    try:
+        for item in ready:
+            tp_proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(tp_tool),
+                    str(item["delta_path"]),
+                    "--token",
+                    token,
+                    "--auto-ids",
+                    "--mark-integrated",
+                ],
+                cwd=archive_root,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if tp_proc.returncode == 0:
+                result["merged"].append(item["name"])
+            else:
+                result["failed"].append({
+                    "dir": item["name"],
+                    "error": (tp_proc.stderr or tp_proc.stdout or f"exit {tp_proc.returncode}").strip()[:240],
+                })
+        if result["merged"] and run_refresh:
+            if rf_tool.is_file():
+                rf_proc = subprocess.run(
+                    [sys.executable, str(rf_tool), "--fast"],
+                    cwd=archive_root,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                result["refreshed"] = rf_proc.returncode == 0
+            if cp_tool.is_file():
+                cp_proc = subprocess.run(
+                    [sys.executable, str(cp_tool), "--fast"],
+                    cwd=archive_root,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                result["checked"] = cp_proc.returncode == 0
+        if result["failed"]:
+            result["ok"] = False
+    finally:
+        subprocess.run(
+            [sys.executable, str(tc_tool), "release", "integration", "--token", token],
+            cwd=archive_root,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    return result
+
+
+def main_occ_drain(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Atomically drain verified conflict-free OCC singletons on main and run fast refresh."
+    )
+    parser.add_argument("--archive", "--root", dest="root", default=None, help="Archive root directory")
+    parser.add_argument("--owner", default="occ-drain", help="Owner handle for the temporary integration claim")
+    parser.add_argument("--max-deltas", type=int, default=16, help="Max conflict-free deltas to merge per pass")
+    parser.add_argument("--dry-run", action="store_true", help="Inspect ready singletons without merging")
+    parser.add_argument("--no-refresh", action="store_true", help="Skip refresh.py --fast and check_project.py --fast")
+    parser.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output")
+    args = parser.parse_args(argv)
+    res = occ_drain(
+        root=args.root,
+        owner=args.owner,
+        max_deltas=args.max_deltas,
+        dry_run=args.dry_run,
+        run_refresh=not args.no_refresh,
+    )
+    if args.as_json:
+        print(json.dumps(res, indent=2, ensure_ascii=False))
+    else:
+        tag = "OK" if res["ok"] else "WARN"
+        print(
+            f"OCC Drain [{tag}]: scanned={res['scanned_singletons']} ready={res['ready_count']} "
+            f"merged={len(res['merged'])} failed={len(res['failed'])} skipped={len(res['skipped'])} "
+            f"refreshed={res['refreshed']} checked={res['checked']}"
+        )
+        if res.get("skipped_reason"):
+            print(f"  skipped_reason: {res['skipped_reason']}")
+        for m in res["merged"]:
+            print(f"  + merged: {m}")
+        for f in res["failed"]:
+            print(f"  ! failed: {f['dir']}: {f['error']}")
     return 0 if res["ok"] else 1
 
 

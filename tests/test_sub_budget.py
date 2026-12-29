@@ -70,6 +70,9 @@ class SubBudgetTests(unittest.TestCase):
         clock = patch.object(sub_budget, "_now_ts", return_value=self.now)
         clock.start()
         self.addCleanup(clock.stop)
+        no_live = patch.dict("os.environ", {"GENEALOGY_DISABLE_LIVE_QUOTA_PROBES": "1"})
+        no_live.start()
+        self.addCleanup(no_live.stop)
         self.future_reset = int(self.now + 86400 * 3)
 
     def test_worker_capacity_and_hosts_shared_between_processes(self) -> None:

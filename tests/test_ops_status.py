@@ -1225,6 +1225,37 @@ class OpsStatusEngineTests(unittest.TestCase):
         self.assertIn("proof_upgrades_total", payload)
         self.assertIn("ceilings_advanced_total", payload)
 
+    def test_resolve_local_stop_time_uses_host_timezone_and_flags_overdue(self) -> None:
+        cet = timezone(timedelta(hours=1), name="CET")
+        now_cet = datetime(2026, 12, 29, 13, 0, 0, tzinfo=cet)
+        info = ops_status.resolve_local_stop_time("5:00 PM", now=now_cet, closeout_lead_minutes=20)
+        # Note: resolve_local_stop_time converts `now` into host OS tz via .astimezone(),
+        # so verify consistency between local target, UTC target, and delta seconds.
+        parsed_local = datetime.fromisoformat(info["planned_end_local"])
+        parsed_utc = datetime.fromisoformat(info["planned_end_utc"].replace("Z", "+00:00"))
+        self.assertEqual(parsed_local.hour, 17)
+        self.assertEqual(parsed_local.minute, 0)
+        self.assertEqual(parsed_local.astimezone(timezone.utc), parsed_utc)
+        self.assertIn(":00 PM ", info["planned_end_local_label"])
+        self.assertEqual(info["closeout_alarm_seconds"], max(0, info["seconds_until_end"] - 1200))
+
+        # Active research run past planned_end_utc emits an overdue warning banner
+        past_end = (self.now - timedelta(minutes=45)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        ops_status.write_heartbeat(
+            archive_root=self.root,
+            run_id="timed-overdue-run",
+            phase="research",
+            wave=3,
+            planned_end_utc=past_end,
+            now=self.now - timedelta(minutes=2),
+        )
+        snap = ops_status.collect_status(self.root, now=self.now)
+        self.assertTrue(snap["run"]["planned_end_local_label"])
+        self.assertLess(snap["run"]["remaining_minutes"], 0)
+        overdue = [i for i in snap["banner"]["items"] if i["kind"] == "past_planned_end"]
+        self.assertEqual(len(overdue), 1)
+        self.assertEqual(overdue[0]["severity"], "warning")
+
 
 if __name__ == "__main__":
     unittest.main()

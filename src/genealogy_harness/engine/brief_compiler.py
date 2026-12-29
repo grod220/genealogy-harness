@@ -566,26 +566,33 @@ def compile_brief(
                         f"`{holder.get('archival_id', '')}` band `{holder.get('band', '')}` — do not duplicate; pivot or choose a disjoint unit."
                     )
             # Build a lightweight token set of archival units already closed in search-coverage.json
-            # for this person so stale peer clues ("Vol. 1343 remains unread") never cause re-sweeps.
+            # for this person OR target locality so stale peer clues ("KB999-01-X unread",
+            # "Archival Unit B unread", "Vol. 9999 remains unread") never cause duplicate browser sweeps.
             closed_cov_blob = ""
             cov_file = bb_root / "project/search-coverage.json"
             if cov_file.is_file():
                 try:
                     closed_parts = []
+                    loc_low = (locality or "").strip().lower()
                     for crow in json.loads(cov_file.read_text(encoding="utf-8")).get("entries", []):
                         cst = str(crow.get("status") or "").lower()
                         if cst not in {"exhausted_negative", "exhausted_with_hits", "gap_confirmed"}:
                             continue
                         cpids = set(crow.get("people") or crow.get("person_ids") or [])
-                        if person_id in cpids:
+                        cloc = str(crow.get("locality") or "").lower()
+                        if person_id in cpids or (loc_low and len(loc_low) >= 4 and loc_low in cloc):
                             closed_parts.append(
-                                f"{crow.get('series', '')} {crow.get('scope', '')} {crow.get('notes', '')}"
+                                f"{crow.get('archival_id', '')} {crow.get('series', '')} "
+                                f"{crow.get('scope', '')} {crow.get('notes', '')}"
                             )
                     closed_cov_blob = " ".join(closed_parts).lower()
                 except (OSError, ValueError):
                     closed_cov_blob = ""
 
-            _unit_tok_re = re.compile(r"\b(?:anc-[\w-]+|dgs\s*\d+|fhl\s*\d+|vol\.?\s*\d+)\b", re.I)
+            _unit_tok_re = re.compile(
+                r"\b(?:anc-[\w-]+|dgs\s*\d+|fhl\s*\d+|vol\.?\s*\d+|kb\d+-\d+-[a-z]+|uid\s*\d{5,7}|archion-\d+)\b",
+                re.I,
+            )
             for clue in bb_state.clues.values():
                 if clue.get("person_id") == person_id:
                     summary = str(clue.get("summary") or "")

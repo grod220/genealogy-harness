@@ -240,6 +240,38 @@ class TestBrowserShotHarvester(unittest.TestCase):
         parsed = bsh._build_parser().parse_args(["watch", "--run-id", "demo-run"])
         self.assertEqual(parsed.max_runtime_seconds, bsh.DEFAULT_MAX_RUNTIME_SECONDS)
 
+    def test_collect_auto_scans_all_run_subdirs_without_run_id_or_manifest(self) -> None:
+        png_a = _make_minimal_png(rgb=(1, 2, 3))
+        png_b = _make_minimal_png(rgb=(4, 5, 6))
+        # File A sits in run-alpha with no manifest entry (simulates unflushed/disk-only mirror)
+        dir_a = self.harvest_root / "run-alpha" / "conv-scan"
+        dir_a.mkdir(parents=True)
+        (dir_a / "step_12_shot_1.png").write_bytes(png_a)
+        # File B sits in run-beta with a valid manifest
+        sdir = self._sandbox("conv-scan")
+        (sdir / "step_34_shot_1.png").write_bytes(png_b)
+        bsh.harvest_once(
+            run_id="run-beta",
+            brain_dir=self.brain,
+            harvest_root=self.harvest_root,
+            min_mtime=time.time() - 60,
+        )
+        # Evict live sandbox file so collect must pull from both run-alpha and run-beta
+        (sdir / "step_34_shot_1.png").unlink()
+        dest = self.root / "collected"
+        res = bsh.collect_shots(
+            "conv-scan",
+            dest,
+            brain_dir=self.brain,
+            harvest_root=self.harvest_root,
+            run_id=None,
+        )
+        self.assertEqual(res["copied_count"], 2)
+        self.assertEqual(res["missing"], [])
+        self.assertEqual({f["filename"] for f in res["files"]}, {"step_12_shot_1.png", "step_34_shot_1.png"})
+        self.assertTrue((dest / "step_12_shot_1.png").is_file())
+        self.assertTrue((dest / "step_34_shot_1.png").is_file())
+
 
 if __name__ == "__main__":
     unittest.main()
