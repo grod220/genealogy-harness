@@ -115,7 +115,7 @@ RATE_POLICIES: dict[str, dict] = {
         "max_concurrent": 1,
         "max_queries_per_session": 60,
         "max_queries_per_hour": 300,
-        "max_queries_per_day": 3000,
+        "max_queries_per_day": None,
         "min_delay_seconds": 1.0,
         "recommended_jitter_seconds": "1-2.5",
         "session_cooldown_minutes": 0,
@@ -133,7 +133,7 @@ RATE_POLICIES: dict[str, dict] = {
         "max_concurrent": 1,
         "max_queries_per_session": 100,
         "max_queries_per_hour": 400,
-        "max_queries_per_day": 3500,
+        "max_queries_per_day": None,
         "min_delay_seconds": 1.0,
         "recommended_jitter_seconds": "1.0-2.5",
         "session_cooldown_minutes": 0,
@@ -152,13 +152,14 @@ RATE_POLICIES: dict[str, dict] = {
         "max_concurrent": 1,
         "max_queries_per_session": 25,
         "max_queries_per_hour": 100,
-        "max_queries_per_day": 600,
+        "max_queries_per_day": None,
         "min_delay_seconds": 2.5,
         "recommended_jitter_seconds": "2.5-5",
         "session_cooldown_minutes": 1,
         "cooldown_after_429_hours": 2,
         "cooldown_after_429_minutes": [15, 45, 180, 360],
-        "cooldown_after_turnstile_hours": 6,
+        "cooldown_after_turnstile_hours": 1,
+        "cooldown_after_turnstile_minutes": [15, 60, 240, 720],
         "overnight_allowed": False,
         "forbidden_patterns": [
             "Turnstile bypass or unattended overnight runs",
@@ -166,7 +167,8 @@ RATE_POLICIES: dict[str, dict] = {
     },
     "archion.de": {
         "max_concurrent": 1,
-        # Equal to the hourly cap, so only the hour bounds one session.
+        # Equal to the hourly cap, so only the hour and algorithmic AIMD / reactive
+        # 429/403/Turnstile cooldowns bound pace (no artificial local daily cap).
         # Per-host pacing is a deployment choice: read each host's own terms and
         # set these from them, not from whether a request was refused. Some
         # hosts restrict automated retrieval by contract rather than by rate
@@ -174,7 +176,7 @@ RATE_POLICIES: dict[str, dict] = {
         # below cannot detect one. Treat these numbers as operator policy.
         "max_queries_per_session": 180,
         "max_queries_per_hour": 180,
-        "max_queries_per_day": 1500,
+        "max_queries_per_day": None,
         "min_delay_seconds": 1.5,
         "recommended_jitter_seconds": "1.5-3.5",
         "session_cooldown_minutes": 1,
@@ -191,13 +193,14 @@ RATE_POLICIES: dict[str, dict] = {
         "max_concurrent": 1,
         "max_queries_per_session": 25,
         "max_queries_per_hour": 100,
-        "max_queries_per_day": 500,
+        "max_queries_per_day": None,
         "min_delay_seconds": 2.5,
         "recommended_jitter_seconds": "2.5-5",
         "session_cooldown_minutes": 1,
         "cooldown_after_429_hours": 2,
         "cooldown_after_429_minutes": [15, 45, 180, 360],
-        "cooldown_after_turnstile_hours": 6,
+        "cooldown_after_turnstile_hours": 2,
+        "cooldown_after_turnstile_minutes": [30, 120, 720, 4320],
         "overnight_allowed": True,
         "forbidden_patterns": [
             "cookie-replay or private endpoint scraping",
@@ -223,13 +226,14 @@ RATE_POLICIES: dict[str, dict] = {
         "max_concurrent": 1,
         "max_queries_per_session": 120,
         "max_queries_per_hour": 300,
-        "max_queries_per_day": 1200,
+        "max_queries_per_day": None,
         "min_delay_seconds": 1.0,
         "recommended_jitter_seconds": "1.0-2.0",
         "session_cooldown_minutes": 0,
         "cooldown_after_429_hours": 2,
         "cooldown_after_429_minutes": [15, 45, 180, 360],
-        "cooldown_after_turnstile_hours": 4,
+        "cooldown_after_turnstile_hours": 2,
+        "cooldown_after_turnstile_minutes": [30, 120, 720, 4320],
         "overnight_allowed": True,
         "forbidden_patterns": [
             "parallel tile scraping",
@@ -239,13 +243,14 @@ RATE_POLICIES: dict[str, dict] = {
         "max_concurrent": 1,
         "max_queries_per_session": 50,
         "max_queries_per_hour": 150,
-        "max_queries_per_day": 450,
+        "max_queries_per_day": None,
         "min_delay_seconds": 1.5,
         "recommended_jitter_seconds": "1.5-3.0",
         "session_cooldown_minutes": 1,
         "cooldown_after_429_hours": 2,
         "cooldown_after_429_minutes": [15, 45, 180, 360],
-        "cooldown_after_turnstile_hours": 4,
+        "cooldown_after_turnstile_hours": 2,
+        "cooldown_after_turnstile_minutes": [30, 120, 720, 4320],
         "overnight_allowed": True,
         "forbidden_patterns": [
             "automated non-browser scraping (Incapsula on www host)",
@@ -1165,6 +1170,7 @@ CANONICAL_RECHECK_URLS: dict[str, str] = {
     "ancestry.com": "https://www.ancestry.com/search/",
     "familysearch.org": "https://www.familysearch.org/en/search/",
     "archion.de": "https://www.archion.de/en/",
+    "newspapers.com": "https://www.newspapers.com/search/",
 }
 
 _CHALLENGE_NOTE_RE = re.compile(
@@ -1226,14 +1232,14 @@ def _turnstile_cooldown_hours(origin: str, consecutive_hits: int) -> float:
     return _turnstile_cooldown_minutes(origin, consecutive_hits) / 60.0
 
 
+DOWN_COOLDOWN_MINUTES = (5.0, 15.0, 45.0, 120.0)
+
+
 def _down_cooldown_hours(consecutive_hits: int) -> float:
-    """Progressive server-outage backoff: 1st hit -> 1h, 2nd -> 6h, 3rd+ -> 24h."""
+    """Progressive server-outage (HTTP 503/504) backoff: 5m -> 15m -> 45m -> 120m."""
     hits = max(1, int(consecutive_hits or 1))
-    if hits == 1:
-        return 1.0
-    if hits == 2:
-        return 6.0
-    return 24.0
+    idx = min(hits - 1, len(DOWN_COOLDOWN_MINUTES) - 1)
+    return DOWN_COOLDOWN_MINUTES[idx] / 60.0
 
 
 def _turnstile_effective_cooldown(record: dict, cooldown: datetime | None, origin: str = "") -> datetime | None:
@@ -1421,9 +1427,15 @@ def evaluate_budget(
     eff_hour_cap = max(1, int(round(int(policy["max_queries_per_hour"]) * eff_scale)))
     eff_session_cap = max(1, int(round(int(policy["max_queries_per_session"]) * eff_scale)))
     rem_hour = max(0, eff_hour_cap - last_hour)
-    rem_day = max(0, int(policy["max_queries_per_day"]) - last_24h)
-    max_session = eff_session_cap
-    allowed_queries = min(max_session, rem_hour, rem_day)
+    raw_day_cap = policy.get("max_queries_per_day")
+    if raw_day_cap is not None and int(raw_day_cap) > 0:
+        rem_day: int | None = max(0, int(raw_day_cap) - last_24h)
+        max_session = eff_session_cap
+        allowed_queries = min(max_session, rem_hour, rem_day)
+    else:
+        rem_day = None
+        max_session = eff_session_cap
+        allowed_queries = min(max_session, rem_hour)
 
     eff_policy = dict(policy)
     if eff_scale < 1.0:
@@ -1437,12 +1449,13 @@ def evaluate_budget(
 
     if rem_hour <= 0:
         reasons.append(f"hourly query budget exhausted ({last_hour}/{eff_hour_cap}, aimd_scale={aimd_scale:.2f})")
-    if rem_day <= 0:
+    if rem_day is not None and rem_day <= 0:
         reasons.append(f"daily 24h query budget exhausted ({last_24h}/{policy['max_queries_per_day']})")
     if requested_queries > allowed_queries and allowed_queries > 0:
+        rem_day_str = str(rem_day) if rem_day is not None else "AIMD"
         reasons.append(
             f"requested {requested_queries} queries exceeds current allowed cap ({allowed_queries}; "
-            f"session<={max_session}, rem_hour={rem_hour}, rem_day={rem_day}, aimd_scale={aimd_scale:.2f})"
+            f"session<={max_session}, rem_hour={rem_hour}, rem_day={rem_day_str}, aimd_scale={aimd_scale:.2f})"
         )
 
     allowed = (len(reasons) == 0) and (allowed_queries >= max(1, requested_queries))
@@ -1751,6 +1764,18 @@ def record_usage(
             endpoint_class=endpoint_class,
             latency_ms=latency_ms,
         )
+    if out_rec.get("lock_released") and out_rec.get("_released_owner"):
+        rel_owner = str(out_rec.pop("_released_owner") or "").strip()
+        try:
+            from genealogy_harness.engine import blackboard as _bb
+
+            bb_res = _bb.release_by_run(rel_owner, root=_archive_root_for_status_path(path), now=now)
+            if bb_res.get("released_count"):
+                out_rec["blackboard_released"] = int(bb_res["released_count"])
+        except Exception:
+            pass
+    else:
+        out_rec.pop("_released_owner", None)
     if pending_notify is not None:
         notif_origin, notif_note, notif_now = pending_notify
         notif_res = _maybe_notify_auth_expired(notif_origin, note=notif_note, path=path, now=notif_now)
@@ -1783,6 +1808,10 @@ def _record_usage_unlocked(
     from genealogy_harness.engine import capacity_governor as cg
 
     ec = cg.normalize_endpoint_class(endpoint_class)
+    if ec == "default" and status == "rate_limited" and re.search(
+        r"(?:/personas|/search/|full[- ]?text|\bfts\b|search\s+api)", note or "", re.I
+    ):
+        ec = "search"
     if status not in VALID_STATUSES:
         raise ValueError(f"Invalid portal status '{status}' (allowed: {', '.join(sorted(VALID_STATUSES))})")
     if client not in VALID_CLIENTS:
@@ -1939,17 +1968,43 @@ def _record_usage_unlocked(
     net_queries = max(0, queries - already_streamed)
 
     if net_queries > 0 or status != "ok":
-        usage_log.append(
-            {
-                "ts_utc": now.isoformat(timespec="seconds"),
-                "queries": net_queries,
-                "owner": owner,
-                "status": status,
-                "client": client,
-                "endpoint_class": ec,
-                "note": note,
-            }
-        )
+        started_dt = _parse_iso(active.get("started_utc")) if (active and not stale) else None
+        elapsed_sec = (now - started_dt).total_seconds() if started_dt is not None else 0.0
+        # Spread unstreamed multi-minute session loads evenly across [started_utc, now]
+        # so rolling 1h counters decay smoothly in real time instead of creating 60m burst dead zones.
+        if net_queries >= 4 and started_dt is not None and elapsed_sec >= 120.0:
+            n_buckets = max(2, min(12, int(elapsed_sec // 300) + 1, net_queries))
+            base_q, rem_q = divmod(net_queries, n_buckets)
+            for idx in range(n_buckets):
+                q_part = base_q + (1 if idx >= n_buckets - rem_q else 0)
+                if q_part <= 0:
+                    continue
+                is_last = idx == n_buckets - 1
+                ts_dt = now if is_last else (started_dt + timedelta(seconds=(elapsed_sec * idx) / (n_buckets - 1)))
+                bucket_entry: dict[str, Any] = {
+                    "ts_utc": ts_dt.isoformat(timespec="seconds"),
+                    "queries": q_part,
+                    "owner": owner,
+                    "status": status if is_last else "ok",
+                    "client": client,
+                    "endpoint_class": ec,
+                    "note": note if is_last else "",
+                }
+                if not is_last:
+                    bucket_entry["distributed"] = True
+                usage_log.append(bucket_entry)
+        else:
+            usage_log.append(
+                {
+                    "ts_utc": now.isoformat(timespec="seconds"),
+                    "queries": net_queries,
+                    "owner": owner,
+                    "status": status,
+                    "client": client,
+                    "endpoint_class": ec,
+                    "note": note,
+                }
+            )
     rec["usage_log"] = usage_log
     rec["governor"] = cg.update_probing_state(
         rec.get("governor"),
@@ -2062,6 +2117,7 @@ def _record_usage_unlocked(
         "status": rec["status"],
         "stale": stale,
         "lock_released": lock_released,
+        "_released_owner": eff_owner if lock_released else "",
         "recorded_queries": queries,
         "usage_last_hour": last_hour,
         "usage_last_24h": last_24h,
@@ -2164,6 +2220,8 @@ def evaluate_portals(
             checked_dt = _parse_iso(checked_raw)
             if checked_dt is not None:
                 expired = (now - checked_dt) > timedelta(hours=ttl_h)
+        last_ok_dt = _parse_iso(rec.get("last_browser_ok_utc"))
+        fresh_browser_ok = last_ok_dt is not None and (now - last_ok_dt) <= timedelta(hours=ttl_h)
         if overnight and origin in OVERNIGHT_SKIP_ORIGINS:
             needs_user.append({"origin": origin, "status": "turnstile_overnight_skip", "note": rec.get("note", "")})
             continue
@@ -2201,7 +2259,12 @@ def evaluate_portals(
         elif status in {"down_recheck", "auth_recheck"}:
             recheck_due.append({"origin": origin, "kind": status})
             stale.append(origin)
-        elif expired or status == "cooldown_expired":
+        elif status == "cooldown_expired":
+            if fresh_browser_ok:
+                ready.append(origin)
+            else:
+                stale.append(origin)
+        elif expired:
             stale.append(origin)
         else:
             ready.append(origin)
@@ -2254,6 +2317,8 @@ def set_portal(
             rec["consecutive_turnstile_hits"] = 0
             rec["consecutive_down_hits"] = 0
             rec.pop("cooldown_until_utc", None)
+            rec.pop("user_signed_in_utc", None)
+            rec.pop("auth_alert_sent_utc", None)
         data["portals"][canon] = rec
         save_status(data, path)
     if status == "auth_expired" and (prev.get("status") != "auth_expired" or not prev.get("auth_alert_sent_utc")):
@@ -2266,6 +2331,33 @@ def set_portal(
                     r2["auth_alert_sent_utc"] = now_dt.isoformat(timespec="seconds")
                     save_status(data2, path)
     return rec
+
+
+def ack_signin(
+    origin: str,
+    *,
+    path: Path = DEFAULT_PATH,
+    now: datetime | None = None,
+) -> dict:
+    """Record user-reported sign-in so the ops banner clears immediately pending live verification."""
+    canon = normalize_origin(origin)
+    if not canon:
+        raise ValueError(f"Invalid portal origin: {origin!r}")
+    now_dt = now or datetime.now(timezone.utc)
+    now_iso = now_dt.isoformat(timespec="seconds")
+    with _portal_status_lock(path):
+        data = load_status(path)
+        portals = data.setdefault("portals", {})
+        prev = portals.get(canon, {}) if isinstance(portals.get(canon), dict) else {}
+        rec = dict(prev)
+        rec["status"] = "auth_recheck"
+        rec["user_signed_in_utc"] = now_iso
+        rec["checked_utc"] = now_iso
+        rec.pop("auth_alert_sent_utc", None)
+        rec["note"] = "User reported sign-in via Research Ops; verifying live on next wave."
+        portals[canon] = rec
+        save_status(data, path)
+    return {"origin": canon, "status": "auth_recheck", "user_signed_in_utc": now_iso}
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -2596,11 +2688,12 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(res, indent=2))
         else:
             verdict = "ALLOWED" if res["allowed"] else "DENIED"
+            day_cap_lbl = res["policy"].get("max_queries_per_day") or "AIMD"
             print(
                 f"Portal Budget [{verdict}] {res['origin']}: allowed_queries={res['allowed_queries']} "
                 f"(max_concurrent={res['policy']['max_concurrent']}, "
                 f"last_1h={res['usage_last_hour']}/{res['policy']['max_queries_per_hour']}, "
-                f"last_24h={res['usage_last_24h']}/{res['policy']['max_queries_per_day']}, "
+                f"last_24h={res['usage_last_24h']}/{day_cap_lbl}, "
                 f"min_delay={res['policy']['min_delay_seconds']}s)"
             )
             for reason in res["reasons"]:

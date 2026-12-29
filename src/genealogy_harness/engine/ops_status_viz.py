@@ -89,8 +89,14 @@ def normalize_service(raw: str | None) -> str:
 
 
 def compute_viz_version(archive_root: Path, bb_paths: list[Path]) -> str:
-    """Fast stat()-only fingerprint covering every source read by `/api/viz`."""
+    """Fast stat()-only fingerprint covering every source read by `/api/viz`.
+
+    Includes a 5-minute UTC time bucket so time-relative projections (12h swimlane
+    window, Archion `is_today` / `days_remaining`) refresh even when files are quiet.
+    """
+    time_bucket = int(datetime.now(timezone.utc).timestamp() // 300)
     parts: list[Any] = [
+        time_bucket,
         _dir_sig(archive_root / ".cache/run-summaries", ".json"),
         _dir_sig(archive_root / ".cache/run-notes", ".jsonl"),
         _file_sig(archive_root / "project/progress-history.jsonl"),

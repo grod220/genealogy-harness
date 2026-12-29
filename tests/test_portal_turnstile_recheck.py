@@ -47,8 +47,14 @@ class PortalTurnstileRecheckTests(unittest.TestCase):
                 self.assertEqual(b["status"], "turnstile_recheck")
                 self.assertIn(canon, b["prompt_guardrail"])
 
-    def test_strict_portals_keep_long_turnstile_cooldowns(self) -> None:
-        for origin, hours in (("newspapers.com", 6), ("gedmatch.com", 12), ("example-anubis.de", 6)):
+    def test_newspapers_uses_progressive_turnstile_ladder_and_strict_portals_keep_long_cooldowns(self) -> None:
+        r_news = portal_status.record_usage(
+            "newspapers.com", queries=1, owner="w1", status="turnstile", path=self.psp, now=self.now,
+        )
+        self.assertEqual(r_news["cooldown_until_utc"], (self.now + timedelta(minutes=15)).isoformat(timespec="seconds"))
+        self.assertEqual(r_news["canonical_recheck_url"], "https://www.newspapers.com/search/")
+
+        for origin, hours in (("gedmatch.com", 12), ("example-anubis.de", 6)):
             rec = portal_status.record_usage(
                 origin, queries=1, owner="w1", status="turnstile", path=self.psp, now=self.now,
             )

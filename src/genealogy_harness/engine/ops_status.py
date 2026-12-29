@@ -35,7 +35,7 @@ from genealogy_harness.config import (
     parse_subscription_expiry as _parse_subscription_expiry,
     resolve_archive_root as _resolve_archive_root,
 )
-from genealogy_harness.engine import blackboard, check_contribution, ops_status_fleet, ops_status_viz, portal_status, session_guard
+from genealogy_harness.engine import blackboard, check_contribution, ops_status_fleet, ops_status_results, ops_status_viz, portal_status, session_guard
 
 register_worker = ops_status_fleet.register_worker
 update_worker = ops_status_fleet.update_worker
@@ -85,6 +85,20 @@ def _parse_iso(raw: str | None) -> datetime | None:
         return dt
     except ValueError:
         return None
+
+
+def format_browser_owner(raw: str | None) -> str:
+    """Return a clear, user-facing browser owner label for sign-in prompts and portal cards."""
+    s = (raw or "").strip().lower()
+    if s in {"antigravity", "agy", "antigravity_browser", "built-in", "builtin"}:
+        return "Antigravity browser pane (separate cookies from desktop Chrome)"
+    if s in {"codex", "codex_chrome", "codex chrome", "codex-chrome"}:
+        return "Codex Chrome"
+    if s in {"desktop", "chrome", "desktop_chrome", "desktop chrome", "desktop-chrome"}:
+        return "Desktop Chrome"
+    if not s:
+        return "browser"
+    return s.replace("_", " ").replace("-", " ").title()
 
 
 def _format_age(seconds: float | None) -> str:
@@ -434,6 +448,11 @@ class OpsStatusCollector:
         self._rolling_v2_cache: tuple[float, dict[str, Any]] = (0.0, {})
         self._person_resolver = ops_status_fleet.PersonLineResolver(self.archive_root)
         self._proc_cache: tuple[float, tuple[list[dict[str, Any]], list[dict[str, Any]]]] = (0.0, ([], []))
+        self._results_cache = ops_status_results.RunResultsCache(self.archive_root, ttl_sec=15.0)
+
+    def collect_results(self, *, run_id: str | None = None, now: datetime | None = None) -> dict[str, Any]:
+        """Return the mtime- and TTL-cached read-only JSON payload for `/api/results.json`."""
+        return self._results_cache.get(run_id=run_id, now=now)
 
     def _trigger_bg_refresh(self, key: str, fn: Any) -> None:
         with self._lock:
@@ -961,9 +980,12 @@ class OpsStatusCollector:
                 "blocked": "Access blocked",
             }
             browser_owner = portal_status.configured_browser_owner(origin, local_cfg)
+            browser_owner_label = format_browser_owner(browser_owner)
             aimd_scale = portal_status._aimd_scale(rec)
             raw_hr_cap = pol.get("max_queries_per_hour")
             eff_hr_cap = max(1, int(round(int(raw_hr_cap) * aimd_scale))) if raw_hr_cap else None
+            user_signed_in_utc = str(rec.get("user_signed_in_utc") or "").strip() or None
+            turnstile_hits = int(rec.get("consecutive_turnstile_hits") or 0)
             portals_out.append(
                 {
                     "origin": origin,
@@ -971,11 +993,14 @@ class OpsStatusCollector:
                     "status": eff_status,
                     "status_label": status_labels.get(eff_status, eff_status),
                     "browser_owner": browser_owner,
+                    "browser_owner_label": browser_owner_label,
                     "login_url": login_url,
                     "checked_age_label": _format_age(checked_age_sec),
                     "cooldown_until_utc": cd_dt.isoformat(timespec="seconds") if (cd_dt and cd_dt > now_dt) else None,
                     "cooldown_remaining_min": cd_rem_min,
                     "keepalive_due": origin in keepalive_origins,
+                    "user_signed_in_utc": user_signed_in_utc,
+                    "consecutive_turnstile_hits": turnstile_hits,
                     "active_session": active_out,
                     "usage_last_hour": last_h,
                     "max_queries_per_hour": eff_hr_cap,
@@ -984,26 +1009,94 @@ class OpsStatusCollector:
                     "max_queries_per_day": pol.get("max_queries_per_day"),
                 }
             )
+            auto_retry_tag = (
+                f"No action needed · Auto-retry in {int(round(cd_rem_min))}m"
+                if cd_rem_min and cd_rem_min > 0
+                else "No action needed · Auto-retry ready"
+            )
+            if eff_status in {"down", "down_recheck"}:
+                banner_items.append(
+                    {
+                        "kind": eff_status,
+                        "origin": origin,
+                        "severity": "info",
+                        "badge": auto_retry_tag,
+                        "title": f"{label} temporarily paused (upstream error)",
+                        "detail": "Transient upstream error (HTTP 503/504). The harness will retry automatically.",
+                        "url": "",
+                        "owner": browser_owner,
+                        "owner_label": browser_owner_label,
+                        "age_label": _format_age(checked_age_sec),
+                    }
+                )
+            elif eff_status == "rate_limited":
+                banner_items.append(
+                    {
+                        "kind": eff_status,
+                        "origin": origin,
+                        "severity": "info",
+                        "badge": auto_retry_tag,
+                        "title": f"{label} cooling down (rate limit)",
+                        "detail": "Automatic exponential cool-off after HTTP 429; resumes automatically.",
+                        "url": "",
+                        "owner": browser_owner,
+                        "owner_label": browser_owner_label,
+                        "age_label": _format_age(checked_age_sec),
+                    }
+                )
+            elif eff_status == "turnstile" and turnstile_hits <= 1:
+                banner_items.append(
+                    {
+                        "kind": eff_status,
+                        "origin": origin,
+                        "severity": "info",
+                        "badge": auto_retry_tag,
+                        "title": f"{label} cooling down (security check)",
+                        "detail": "First-hit security verification cooldown; harness will recheck automatically.",
+                        "url": "",
+                        "owner": browser_owner,
+                        "owner_label": browser_owner_label,
+                        "age_label": _format_age(checked_age_sec),
+                    }
+                )
+            elif eff_status == "auth_recheck" and user_signed_in_utc:
+                banner_items.append(
+                    {
+                        "kind": "signin_reported",
+                        "origin": origin,
+                        "severity": "info",
+                        "badge": "Sign-in reported",
+                        "title": f"{label}: Sign-in reported — verifying live on next wave",
+                        "detail": f"Reported in {browser_owner_label}; agents will verify live automatically.",
+                        "url": "",
+                        "owner": browser_owner,
+                        "owner_label": browser_owner_label,
+                        "age_label": _format_age(checked_age_sec),
+                    }
+                )
 
         # Confirmed priority login/block actions -> Top Action Banner
         for row in apf.get("action_required") or []:
             orig = str(row.get("origin") or "")
             row_st = str(row.get("status") or "auth_expired")
             owner_fam = portal_status.configured_browser_owner(orig, local_cfg) or str(local_prefs.get("browser_mode") or "browser")
+            owner_lbl = format_browser_owner(owner_fam)
             if row_st == "blocked":
                 title_s = f"{row.get('label') or orig} access blocked"
-                detail_s = f"Check access state in {owner_fam} browser; other lanes continue automatically."
+                detail_s = f"Check access state in the {owner_lbl}; other lanes continue automatically."
             else:
                 title_s = f"{row.get('label') or orig} sign-in needed"
-                detail_s = f"Sign in inside {owner_fam} browser. Other lanes continue running automatically."
+                detail_s = f"Sign in inside the {owner_lbl}. Other lanes continue running automatically."
             banner_items.append(
                 {
                     "kind": row_st,
+                    "origin": orig,
                     "severity": "action",
                     "title": title_s,
                     "detail": detail_s,
                     "url": str(row.get("login_url") or ""),
                     "owner": owner_fam,
+                    "owner_label": owner_lbl,
                     "age_label": f"{row.get('checked_age_hours')}h ago" if row.get("checked_age_hours") is not None else "",
                 }
             )
@@ -1011,15 +1104,21 @@ class OpsStatusCollector:
         auth_verify_rows = [r for r in verify_live_rows if str(r.get("status") or "") in {"auth_expired", "auth_recheck"}]
         for row in auth_verify_rows:
             orig = str(row.get("origin") or "")
+            rec_v = raw_portals.get(orig) or {}
+            if str(row.get("status") or "") == "auth_recheck" and rec_v.get("user_signed_in_utc"):
+                continue
             owner_fam = portal_status.configured_browser_owner(orig, local_cfg) or str(local_prefs.get("browser_mode") or "browser")
+            owner_lbl = format_browser_owner(owner_fam)
             banner_items.append(
                 {
                     "kind": "auth_recheck",
+                    "origin": orig,
                     "severity": "action",
                     "title": f"{row.get('label') or orig} sign-in unverified",
-                    "detail": f"Previously signed out ({row.get('checked_age_hours')}h ago); verify or sign in inside {owner_fam} browser.",
+                    "detail": f"Previously signed out ({row.get('checked_age_hours')}h ago); sign in inside the {owner_lbl}.",
                     "url": str(row.get("login_url") or ""),
                     "owner": owner_fam,
+                    "owner_label": owner_lbl,
                     "age_label": f"{row.get('checked_age_hours')}h ago" if row.get("checked_age_hours") is not None else "",
                 }
             )
@@ -1136,16 +1235,40 @@ class OpsStatusCollector:
             rid = active_run_id.strip().lower()
             return bool(t and (t == rid or t.startswith(rid) or rid in t))
 
+        # Check sleep guard early so active awake_guard protects against false "completed" banners
+        sg_status = session_guard.awake_status(
+            state_dir=self.archive_root / ".cache/session-guard", now=now_dt, prune=False
+        )
+        sg_run_id = str(sg_status.get("run_id") or "").strip()
+        sg_active_for_run = bool(
+            sg_status.get("active")
+            and (not active_run_id or not sg_run_id or _belongs_to_run(sg_run_id))
+        )
+
         matching_active_portal = any(
             p["active_session"] is not None and _belongs_to_run(p["active_session"].get("owner", ""))
             for p in portals_out
         )
         matching_leases = [l for l in active_leases_out if _belongs_to_run(l.get("run_id", ""))]
-        run_active = phase not in {"completed", "idle"} and (
-            matching_active_portal
-            or bool(matching_leases)
-            or any_active_portal
-            or (hb_age_min is not None and hb_age_min < 60.0)
+        run_active = (
+            any_active_portal
+            or bool(active_leases_out)
+            or sg_active_for_run
+            or (
+                phase not in {"completed", "idle"}
+                and (
+                    matching_active_portal
+                    or bool(matching_leases)
+                    or (hb_age_min is not None and hb_age_min < 60.0)
+                )
+            )
+        )
+        run_finished = bool(
+            not run_active
+            and phase in {"completed", "idle"}
+            and not any_active_portal
+            and not active_leases_out
+            and not sg_active_for_run
         )
 
         # Multi-signal liveness: newest observed timestamp across coordinator, active portal sessions, and active leases
@@ -1239,10 +1362,7 @@ class OpsStatusCollector:
         sources_meta.append(queue_src)
         vel_out = self._get_velocity()
 
-        # 5. Sleep guard (strictly non-mutating prune=False), cached power, downtime, and cached providers
-        sg_status = session_guard.awake_status(
-            state_dir=self.archive_root / ".cache/session-guard", now=now_dt, prune=False
-        )
+        # 5. Cached power, downtime, and cached providers (sleep guard already read above)
         pwr = self._get_power(now_ts)
         batt_pct = pwr.get("battery_pct")
         sg_battery_risk = bool(run_active and pwr.get("on_ac") is False and sg_status.get("active"))
@@ -1280,13 +1400,22 @@ class OpsStatusCollector:
             pinfo = sb_eval.get(pname) or {}
             b = burn_5h.get(pname) or {}
             used_val = pinfo.get("used_percent")
+            win_min = pinfo.get("window_minutes") or (pinfo.get("snapshot") or {}).get("window_minutes")
+            if win_min and float(win_min) >= 7200:
+                win_lbl = "7-day"
+            elif win_min and float(win_min) <= 360:
+                win_lbl = "5-hour"
+            elif pname == "codex":
+                win_lbl = "7-day"
+            else:
+                win_lbl = "metered" if used_val is not None else "unmetered"
             providers_out.append(
                 {
                     "name": pname,
                     "status": str(pinfo.get("status") or "unknown"),
                     "metered": used_val is not None,
                     "used_pct": used_val,
-                    "window_label": "7-day" if pname == "codex" else ("metered" if used_val is not None else "unmetered"),
+                    "window_label": win_lbl,
                     "soft_cap_pct": 80,
                     "hard_cap_pct": 90,
                     "pace_delta_pct": pinfo.get("pace_delta_pct"),
@@ -1465,6 +1594,7 @@ class OpsStatusCollector:
             "run": {
                 "run_id": active_run_id or None,
                 "active": run_active,
+                "finished": run_finished,
                 "wave": timed_wave,
                 "phase": phase,
                 "started_utc": started_dt.isoformat(timespec="seconds") if started_dt else None,
@@ -1531,6 +1661,15 @@ def collect_viz(
     now: datetime | None = None,
 ) -> dict[str, Any]:
     return OpsStatusCollector(archive_root).collect_viz(now=now)
+
+
+def collect_results(
+    archive_root: Path | None = None,
+    *,
+    run_id: str | None = None,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    return OpsStatusCollector(archive_root).collect_results(run_id=run_id, now=now)
 
 
 def render_html() -> str:
@@ -1608,8 +1747,15 @@ def make_server(
                     return
                 parsed = urlparse(self.path)
                 route = parsed.path.rstrip("/") or "/"
-                if route == "/":
+                if route in {"/", "/results"}:
                     self._send_bytes(render_html().encode("utf-8"), "text/html; charset=utf-8")
+                    return
+                if route in {"/api/results.json", "/api/results"}:
+                    qs = parse_qs(parsed.query)
+                    sel = (qs.get("run") or [""])[0].strip() or None
+                    payload = collector.collect_results(run_id=sel)
+                    raw = json.dumps(payload, ensure_ascii=False, allow_nan=False).encode("utf-8")
+                    self._send_bytes(raw, "application/json; charset=utf-8")
                     return
                 if route == "/api/status":
                     qs = parse_qs(parsed.query)
@@ -1632,6 +1778,48 @@ def make_server(
                     self._send_bytes(b'{"ok":true}', "application/json; charset=utf-8")
                     return
                 self._send_bytes(b'{"error":"not_found"}', "application/json; charset=utf-8", status=HTTPStatus.NOT_FOUND)
+            except Exception as exc:
+                err = json.dumps({"error": "internal_error", "detail": str(exc)[:160]}).encode("utf-8")
+                self._send_bytes(err, "application/json; charset=utf-8", status=HTTPStatus.INTERNAL_SERVER_ERROR)
+
+        def do_POST(self) -> None:  # noqa: N802
+            try:
+                if not self._check_access():
+                    return
+                client_ip = (self.client_address[0] if self.client_address else "").strip().lower()
+                if client_ip not in LOOPBACK_HOSTS and not client_ip.startswith("::ffff:127."):
+                    self._send_bytes(b'{"error":"loopback_only"}', "application/json; charset=utf-8", status=HTTPStatus.FORBIDDEN)
+                    return
+                parsed = urlparse(self.path)
+                route = parsed.path.rstrip("/") or "/"
+                if route != "/api/portal/ack-signin":
+                    self._send_bytes(b'{"error":"not_found"}', "application/json; charset=utf-8", status=HTTPStatus.NOT_FOUND)
+                    return
+                origin_hdr = (self.headers.get("Origin") or "").strip()
+                if origin_hdr:
+                    oh = urlparse(origin_hdr)
+                    bound_port = server_holder[0].server_address[1] if server_holder else int(port)
+                    allowed_hosts = _allowed_host_headers(norm_host, bound_port)
+                    if (oh.netloc or "").strip().lower() not in allowed_hosts:
+                        self._send_bytes(b'{"error":"cross_origin_forbidden"}', "application/json; charset=utf-8", status=HTTPStatus.FORBIDDEN)
+                        return
+                length = int(self.headers.get("Content-Length") or "0")
+                if length <= 0 or length > 4096:
+                    self._send_bytes(b'{"error":"invalid_body"}', "application/json; charset=utf-8", status=HTTPStatus.BAD_REQUEST)
+                    return
+                body = json.loads(self.rfile.read(length).decode("utf-8"))
+                raw_origin = str((body if isinstance(body, dict) else {}).get("origin") or "").strip()
+                canon = portal_status.normalize_origin(raw_origin)
+                allowed_origins = {o for o, _lbl, _url in portal_status.PRIORITY_AUTH_PORTALS}
+                if not canon or canon not in allowed_origins:
+                    self._send_bytes(b'{"error":"invalid_origin"}', "application/json; charset=utf-8", status=HTTPStatus.BAD_REQUEST)
+                    return
+                ps_path = collector.archive_root / "project/portal-status.json"
+                res = portal_status.ack_signin(canon, path=ps_path)
+                raw = json.dumps({"ok": True, **res}, ensure_ascii=False).encode("utf-8")
+                self._send_bytes(raw, "application/json; charset=utf-8")
+            except ValueError:
+                self._send_bytes(b'{"error":"invalid_json"}', "application/json; charset=utf-8", status=HTTPStatus.BAD_REQUEST)
             except Exception as exc:
                 err = json.dumps({"error": "internal_error", "detail": str(exc)[:160]}).encode("utf-8")
                 self._send_bytes(err, "application/json; charset=utf-8", status=HTTPStatus.INTERNAL_SERVER_ERROR)

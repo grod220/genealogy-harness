@@ -901,6 +901,309 @@ class OpsStatusEngineTests(unittest.TestCase):
         self.assertEqual(snap2["fleet"]["running_count"], 0)
         self.assertTrue(any(r["id"] == "claude-w1" and r["stage"] == "done" for r in snap2["fleet"]["recent_35m"]))
 
+    def test_progressive_down_backoff_and_reset(self) -> None:
+        self.assertAlmostEqual(portal_status._down_cooldown_hours(1) * 60.0, 5.0)
+        self.assertAlmostEqual(portal_status._down_cooldown_hours(2) * 60.0, 15.0)
+        self.assertAlmostEqual(portal_status._down_cooldown_hours(3) * 60.0, 45.0)
+        self.assertAlmostEqual(portal_status._down_cooldown_hours(4) * 60.0, 120.0)
+        self.assertAlmostEqual(portal_status._down_cooldown_hours(9) * 60.0, 120.0)
+
+        psp = self.root / "project/portal-status.json"
+        r1 = portal_status.set_portal("familysearch.org", "down", note="HTTP 503 blip", path=psp)
+        self.assertEqual(r1["consecutive_down_hits"], 1)
+        r2 = portal_status.set_portal("familysearch.org", "down", note="HTTP 503 again", path=psp)
+        self.assertEqual(r2["consecutive_down_hits"], 2)
+        rok = portal_status.set_portal("familysearch.org", "ok", note="Recovered", path=psp)
+        self.assertEqual(rok["consecutive_down_hits"], 0)
+        self.assertNotIn("cooldown_until_utc", rok)
+
+    def test_browser_owner_labels_and_auto_retry_info_banner(self) -> None:
+        self.assertEqual(
+            ops_status.format_browser_owner("antigravity"),
+            "Antigravity browser pane (separate cookies from desktop Chrome)",
+        )
+        self.assertEqual(ops_status.format_browser_owner("codex"), "Codex Chrome")
+        self.assertEqual(ops_status.format_browser_owner("desktop"), "Desktop Chrome")
+
+        psp = self.root / "project/portal-status.json"
+        for orig in ("archion.de", "ancestry.com", "newspapers.com", "gpa.eastview.com"):
+            portal_status.clear_cooldown(orig, path=psp, now=self.now - timedelta(minutes=5))
+        portal_status.set_portal("familysearch.org", "down", note="HTTP 503", path=psp)
+        # Re-read using a `now` right after set_portal so cooldown is active
+        now_live = datetime.now(timezone.utc)
+        snap = ops_status.collect_status(self.root, now=now_live)
+        self.assertEqual(snap["banner"]["state"], "all_clear")
+        info_items = [i for i in snap["banner"]["items"] if i["severity"] == "info"]
+        self.assertTrue(any("upstream error" in i["title"].lower() and "no action needed" in i["badge"].lower() for i in info_items))
+
+        portal_status.set_portal("familysearch.org", "auth_expired", note="Sign-in wall", path=psp)
+        snap_auth = ops_status.collect_status(self.root, now=datetime.now(timezone.utc))
+        self.assertEqual(snap_auth["banner"]["state"], "action_needed")
+        fs_action = [i for i in snap_auth["banner"]["items"] if i["severity"] == "action" and i["origin"] == "familysearch.org"]
+        self.assertEqual(len(fs_action), 1)
+        self.assertIn("Antigravity browser pane (separate cookies from desktop Chrome)", fs_action[0]["detail"])
+
+    def test_results_endpoint_and_ack_signin_loopback(self) -> None:
+        # Seed baseline + new person + run notes + integrated delta
+        run_id = "test-run-20261229"
+        (self.root / ".cache/current-run").write_text(run_id, encoding="utf-8")
+        baseline = {
+            "captured_utc": "2026-12-29T10:00:00+00:00",
+            "combined_closed_pct": 85.0,
+            "people_count": 1,
+            "direct_ancestors": 1,
+            "portraits_count": 0,
+            "perspectives": [
+                {"id": "perspA", "label": "Alpha", "closed_pct": 98.0, "direct_ancestors": 1},
+                {"id": "perspB", "label": "Beta", "closed_pct": 72.0, "direct_ancestors": 0},
+            ],
+            "inlaw_lines": [
+                {"id": "secLine1", "short_name": "SecLine", "closed_pct": 1.0, "ancestors": 10, "open_leaves": 5, "needs_proof": 2}
+            ],
+            "snapshot_ids": {"people": ["p1"], "portraits": []},
+        }
+        (self.root / f".cache/run-baselines/{run_id}.json").write_text(json.dumps(baseline), encoding="utf-8")
+        tree = {
+            "root": "p1",
+            "people": [
+                {"id": "p1", "name": "Existing Person"},
+                {
+                    "id": "p2",
+                    "name": "Johann Muster",
+                    "branch": "Musterstadt",
+                    "events": [{"type": "birth", "date": "1737", "place": "Musterstadt, Region One"}],
+                    "sources": ["S1"],
+                },
+            ],
+            "relationships": [],
+        }
+        (self.root / "family/tree.json").write_text(json.dumps(tree), encoding="utf-8")
+        (self.root / "family/sources.json").write_text(json.dumps({"sources": [{"id": "S1"}]}), encoding="utf-8")
+        (self.root / f".cache/run-notes/{run_id}.jsonl").write_text(
+            json.dumps({"id": "n1", "ts_utc": "2026-12-29T11:00:00+00:00", "kind": "breakthrough", "text": "Found Musterstadt baptism!"}) + "\n",
+            encoding="utf-8",
+        )
+        cdir = self.root / "research/contributions/demo-w1"
+        cdir.mkdir(parents=True, exist_ok=True)
+        (cdir / ".integrated.json").write_text(
+            json.dumps(
+                {
+                    "integrated_date": "2026-12-29",
+                    "reviewer": "Claude (opus)",
+                    "added_people": ["p2"],
+                    "added_sources": ["S1"],
+                    "added_coverage": [],
+                    "operation_counts": {"add_relationships": 1},
+                }
+            ),
+            encoding="utf-8",
+        )
+        (cdir / "proposed-delta.json").write_text(
+            json.dumps(
+                {
+                    "add_relationships": [
+                        {"type": "parent", "parent": "p1", "child": "p2", "status": "documented", "sources": ["S1"]}
+                    ]
+                }
+            ),
+            encoding="utf-8",
+        )
+        psp = self.root / "project/portal-status.json"
+        for orig in ("archion.de", "ancestry.com", "newspapers.com", "gpa.eastview.com"):
+            portal_status.clear_cooldown(orig, path=psp)
+        portal_status.set_portal("familysearch.org", "auth_expired", note="Needs login", path=psp)
+
+        srv = ops_status.make_server(self.root, host="127.0.0.1", port=0)
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            # GET /results returns HTML 200
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/results", timeout=5) as resp:
+                self.assertEqual(resp.status, 200)
+                html = resp.read().decode("utf-8")
+                self.assertIn("Run Results", html)
+                self.assertIn("Live Ops", html)
+
+            # GET /api/results.json returns baseline-to-now diffs
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/results.json", timeout=5) as resp:
+                self.assertEqual(resp.status, 200)
+                data = json.loads(resp.read().decode("utf-8"))
+                self.assertEqual(data["headline"]["people_added"], 1)
+                self.assertEqual(data["headline"]["sources_added"], 1)
+                self.assertEqual(data["headline"]["proof_upgrades_count"], 1)
+                self.assertEqual(data["headline"]["deltas_merged"], 1)
+                self.assertEqual(len(data["highlights"]), 1)
+                self.assertEqual(data["new_people_count"], 1)
+                self.assertEqual(data["new_people_groups"][0]["people"][0]["name"], "Johann Muster")
+
+            # Reject cross-origin POST /api/portal/ack-signin
+            req_bad_orig = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/portal/ack-signin",
+                data=json.dumps({"origin": "familysearch.org"}).encode("utf-8"),
+                headers={"Content-Type": "application/json", "Origin": "https://evil.example"},
+                method="POST",
+            )
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                urllib.request.urlopen(req_bad_orig, timeout=5)
+            self.assertEqual(ctx.exception.code, 403)
+
+            # Reject unknown portal origin
+            req_bad_portal = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/portal/ack-signin",
+                data=json.dumps({"origin": "unknown.example"}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with self.assertRaises(urllib.error.HTTPError) as ctx2:
+                urllib.request.urlopen(req_bad_portal, timeout=5)
+            self.assertEqual(ctx2.exception.code, 400)
+
+            # Valid POST /api/portal/ack-signin clears action_needed immediately
+            req_ok = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/portal/ack-signin",
+                data=json.dumps({"origin": "familysearch.org"}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req_ok, timeout=5) as resp:
+                self.assertEqual(resp.status, 200)
+                ack = json.loads(resp.read().decode("utf-8"))
+                self.assertTrue(ack["ok"])
+                self.assertEqual(ack["status"], "auth_recheck")
+                self.assertIn("user_signed_in_utc", ack)
+
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/status", timeout=5) as resp:
+                st = json.loads(resp.read().decode("utf-8"))
+                self.assertNotEqual(st["banner"]["state"], "action_needed")
+                self.assertTrue(any("Sign-in reported" in i["title"] for i in st["banner"]["items"]))
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_run_not_finished_while_portal_lease_or_sleep_guard_active(self) -> None:
+        psp = self.root / "project/portal-status.json"
+        for orig in ("archion.de", "familysearch.org", "ancestry.com", "newspapers.com", "gpa.eastview.com"):
+            portal_status.clear_cooldown(orig, path=psp, now=self.now - timedelta(minutes=5))
+        ops_status.write_heartbeat(
+            archive_root=self.root,
+            run_id="midrun-20261229",
+            phase="completed",
+            note="Mid-run checkpoint",
+            now=self.now,
+        )
+
+        # No portal lock, no lease, no sleep guard -> genuinely finished
+        s_idle = ops_status.collect_status(self.root, now=self.now)
+        self.assertFalse(s_idle["run"]["active"])
+        self.assertTrue(s_idle["run"]["finished"])
+
+        # Active sleep guard for the run -> NOT finished
+        with mock.patch.object(
+            session_guard,
+            "awake_status",
+            return_value={"active": True, "run_id": "midrun-20261229", "caffeinate_pid": 12345},
+        ):
+            s_sg = ops_status.collect_status(self.root, now=self.now)
+        self.assertTrue(s_sg["run"]["active"])
+        self.assertFalse(s_sg["run"]["finished"])
+
+        # Active blackboard lease -> NOT finished
+        blackboard.lease_unit(
+            archival_id="TEST-UNIT-1",
+            service="codex",
+            run_id="midrun-20261229",
+            root=self.root,
+            now=self.now,
+        )
+        s_lease = ops_status.collect_status(self.root, now=self.now)
+        self.assertTrue(s_lease["run"]["active"])
+        self.assertFalse(s_lease["run"]["finished"])
+
+    def test_ui_template_privacy_a11y_and_operational_contracts(self) -> None:
+        from genealogy_harness.engine import ops_status_results, ops_status_ui
+
+        html = ops_status_ui.STATUS_PAGE_HTML
+        # Archive-agnostic & privacy-clean: no hardcoded personal names or stale run counts
+        self.assertNotIn("48 Run Closeouts", html)
+        self.assertNotIn("48 archived runs", html)
+        self.assertNotIn("Nov 27+", html)
+        # Core accessibility, security, and live-run resilience hooks
+        self.assertIn('class="skip-link"', html)
+        self.assertIn('aria-controls="view-today"', html)
+        self.assertIn("function safeColor(", html)
+        self.assertIn("function safeSection(", html)
+        self.assertIn("BG_POLL_MS", html)
+        self.assertIn("state.detailsOpen", html)
+        self.assertIn("proof_upgrades_total", html)
+        self.assertNotIn("el.click()", html)
+
+        # Config-driven results grouping & perspective bio_splits
+        (self.root / "archive.config.json").write_text(
+            json.dumps(
+                {
+                    "archive": {"title": "Generic Test Archive"},
+                    "perspectives": [
+                        {"id": "pAlpha", "label": "Alpha"},
+                        {"id": "pBeta", "label": "Beta"},
+                    ],
+                    "worlds": [{"id": "region1", "short": "North Valley", "side": "pAlpha"}],
+                }
+            ),
+            encoding="utf-8",
+        )
+        (self.root / ".cache/current-run").write_text("cfg-run-1", encoding="utf-8")
+        (self.root / ".cache/run-baselines/cfg-run-1.json").write_text(
+            json.dumps(
+                {
+                    "captured_utc": "2026-12-29T08:00:00+00:00",
+                    "people_count": 1,
+                    "perspectives": [
+                        {"id": "pAlpha", "label": "Alpha", "closed_pct": 80.0, "direct_ancestors": 10},
+                        {"id": "pBeta", "label": "Beta", "closed_pct": 70.0, "direct_ancestors": 20},
+                    ],
+                    "snapshot_ids": {"people": ["p1"]},
+                }
+            ),
+            encoding="utf-8",
+        )
+        (self.root / ".cache/run-summaries/cfg-run-1.json").write_text(
+            json.dumps(
+                {
+                    "current": {
+                        "captured_utc": "2026-12-29T10:00:00+00:00",
+                        "perspectives": [
+                            {"id": "pAlpha", "label": "Alpha", "closed_pct": 82.0, "direct_ancestors": 12},
+                            {"id": "pBeta", "label": "Beta", "closed_pct": 71.0, "direct_ancestors": 21},
+                        ],
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        (self.root / "family/tree.json").write_text(
+            json.dumps(
+                {
+                    "root": "p1",
+                    "people": [
+                        {"id": "p1", "name": "Existing Root"},
+                        {"id": "p2", "name": "Anna Example", "branch": "north-valley", "events": [{"type": "birth", "date": "1810", "place": "North Valley"}]},
+                    ],
+                    "relationships": [],
+                }
+            ),
+            encoding="utf-8",
+        )
+        payload = ops_status_results.build_results_payload(self.root, run_id="cfg-run-1", now=self.now)
+        self.assertEqual(payload["archive_title"], "Generic Test Archive")
+        self.assertEqual(payload["new_people_groups"][0]["label"], "Alpha — North Valley")
+        self.assertEqual(
+            payload["headline"]["bio_splits"],
+            [{"id": "pAlpha", "label": "Alpha", "added": 2}, {"id": "pBeta", "label": "Beta", "added": 1}],
+        )
+        self.assertIn("proof_upgrades_total", payload)
+        self.assertIn("ceilings_advanced_total", payload)
+
 
 if __name__ == "__main__":
     unittest.main()
