@@ -2,15 +2,21 @@
 
 This playbook works identically across **Antigravity**, **Claude Code**, **Codex**, and **Cursor**.
 
+## 0. Match the Mode to the Request
+- **Light Mode** (single lookup, terminology question, transcription, translation, or citation): answer directly and concisely in chat with exact locator, literal text vs. interpretation, and uncertainty. Skip archive initialization, intake menus, and multi-step plans unless requested.
+- **Case Mode** (tree building, multi-source investigation, scan sweeps, proof arguments, or exports): follow the full research loop below, checking coverage and staging deltas cleanly.
+
 ## 1. Epistemic Integrity (Non-Negotiable)
 - **Read originals before promoting claims.** Never treat an index card, secondary compilation, or user-submitted online tree as primary proof.
-- **Grade every event and parent link using Epistemic Schema v2 (`status` + `basis`):**
-  - `verified` / `documented` (`basis: "original_record"`) — direct primary civil, parish, or government record inspected in full.
+- **Grade every event and parent link using Epistemic Schema v2 (`status` + `basis` + `independence_group`):**
+  - `verified` (`basis: "original_record"`) — >=2 independent documentary chains (`independence_group`, >=1 original) or 1 original + corroborating DNA/records; copies, mirrors, indexes, transcripts, and multiple readings of one scan share one `independence_group` and count once.
+  - `documented` (`basis: "original_record"` or `"parish_transcription"`) — direct primary civil, parish, or government record inspected in full, with no material conflict.
   - `strongly_supported` / `likely` (`basis: "indirect_records"` or `"family_memory"`) — strong convergence or oral history / GEDCOM intake pending primary verification.
   - `candidate` (`basis: "secondary_compilation"` or `"provisional_reading"`) — plausible hypothesis or unverified pre-1750 compilation link; kept explicitly qualified.
   - `disputed` — conflicting primary evidence recorded transparently.
-- **Separate literal reading from interpretation.** Record exact original-language text and English translation alongside uncertainties. Mark hard-to-read ink inline (`[?word]`, `[A|B]`, `[illegible]`) rather than guessing; `check-contrib` blocks promoting claims to `verified`/`documented` while unresolved uncertainty markers remain.
-- **Never collapse biological, adoptive, and legal links.** Always tag non-biological parent edges with `parent_kind: "adoptive"` or `"legal"`.
+- **Separate literal reading from interpretation.** Record exact original-language text and English translation alongside uncertainties. Mark hard-to-read ink inline (`[?word]`, `[A|B]`, `[illegible]`) rather than guessing; `check-contrib` blocks promoting claims to `verified`/`documented` while unresolved uncertainty markers remain. See [evidence-and-independence.md](references/evidence-and-independence.md) and [dating-and-age-math.md](references/dating-and-age-math.md).
+- **Never collapse biological, adoptive, guardianship, and legal links.** Always tag non-biological parent edges with `parent_kind: "adoptive"` or `"legal"`; guardianship never establishes biological parentage.
+- **Preserve historical calendar dates and age intervals.** Keep pre-1752 Old Style dual years (`1712/13`) and retain age-derived birth intervals instead of collapsing `"aged 30"` into an exact birth year.
 
 ## 2. Complete Research Loop (Zero Wasted Effort)
 1. Compile a bounded ancestor dossier:
@@ -23,7 +29,7 @@ This playbook works identically across **Antigravity**, **Claude Code**, **Codex
    genealogy disambiguate check --name "<surname>"
    genealogy hypotheses check --person <id>
    ```
-3. Search one contiguous archival band per session (never one tiny query per session). Log **both positive hits and exhausted negative bands** so future runs never repeat dead work.
+3. Search one contiguous archival band per session (never one tiny query per session). Log **both positive hits and exhausted negative bands** so future runs never repeat dead work. For unindexed films, calibrate target years (`genealogy film-map find-year`), set an explicit stop-point (`genealogy film-map set-stop`), verify downloaded scans/PDFs (`genealogy acquire verify-artifact`), use facing-page spreads (`genealogy scan-tools spread`) when witnesses sit on the right leaf, and benchmark HTR/OCR search recall (`genealogy htr-search --known`) before trusting zero hits.
 4. Stage every update in `research/contributions/<run-id>/proposed-delta.json` (inspect `genealogy patch --schema` for exact field definitions).
 5. Dry-run validate, acquire the `integration` claim (required when writing on `main` in a Git archive), apply atomically, release the claim, audit, and rebuild:
    ```bash

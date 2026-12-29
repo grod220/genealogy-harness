@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import re
 from typing import Any
+import unicodedata
 
 SCHEMA_VERSION = 2
 
@@ -145,11 +146,117 @@ CAVEAT_RE = re.compile(
 )
 
 RUBRIC_COMPACT_LINES: tuple[str, ...] = (
-    "- **Epistemic Schema v2 (`status` + optional `basis`):**",
-    "  - `verified`: >=2 independent primary records (>=1 original) or 1 original + DNA/corroboration; `documented`: >=1 original or verbatim parish transcription (>=1538), no conflict.",
+    "- **Epistemic Schema v2 (`status` + optional `basis` + `independence_group`):**",
+    "  - `verified`: >=2 independent primary chains (`independence_group`, >=1 original) or 1 original + DNA/corroboration; copies/mirrors/indexes of one record share one `independence_group`; `documented`: >=1 original or verbatim parish transcription (>=1538), no conflict.",
     "  - `strongly_supported`: ~90-98% convergence (>=2 interlocking records); `likely`: ~65-85% with gap/discrepancy or single compilation/Visitation/census (no blanket `probable`); `candidate`: unproven; `disputed`: contradicting primaries (`HYP-NNN`).",
     "  - `basis`: `original_record` (default), `parish_transcription`, `secondary_compilation`, `heraldic_visitation`, `indirect_records`, `family_memory`, `obituary`, `dna`, `estimated`, `provisional_reading`.",
 )
+
+INDEPENDENCE_PLACEHOLDERS: frozenset[str] = frozenset({
+    "",
+    "?",
+    "-",
+    "--",
+    "n/a",
+    "na",
+    "none",
+    "null",
+    "unknown",
+    "tbd",
+    "pending",
+    "unspecified",
+    "unclear",
+})
+
+_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$", re.I)
+
+
+def normalize_independence_group(value: Any) -> str | None:
+    """Normalize an `independence_group` token (Unicode NFC, case-folded, whitespace-collapsed).
+
+    Returns None when blank or a known placeholder (`?`, `unknown`, `n/a`, etc.).
+    """
+    if value is None:
+        return None
+    raw = re.sub(r"\s+", " ", unicodedata.normalize("NFC", str(value)).strip())
+    if not raw or raw.casefold() in INDEPENDENCE_PLACEHOLDERS:
+        return None
+    return raw.casefold()
+
+
+def is_placeholder_independence_group(value: Any) -> bool:
+    """Return True when a source explicitly supplied a non-empty placeholder like `?` or `unknown`."""
+    if value is None:
+        return False
+    raw = re.sub(r"\s+", " ", unicodedata.normalize("NFC", str(value)).strip())
+    return bool(raw) and raw.casefold() in INDEPENDENCE_PLACEHOLDERS
+
+
+def _normalized_sha256(src: dict) -> str | None:
+    raw = str(src.get("sha256") or "").strip().lower()
+    return raw if _SHA256_HEX_RE.fullmatch(raw) else None
+
+
+def analyze_independence_groups(
+    source_ids: list[str],
+    sources_by_id: dict[str, dict],
+) -> dict[str, Any]:
+    """Count independent documentary chains across `source_ids` (copy-chain deduplication).
+
+    Sources sharing the same normalized `independence_group` OR identical 64-hex `sha256`
+    collapse into a single documentary chain so mirrors, indexes, transcripts, and reprints
+    cannot inflate corroboration counts.
+    """
+    seen_sids: list[str] = []
+    for sid in source_ids:
+        s = str(sid or "").strip()
+        if s and s not in seen_sids:
+            seen_sids.append(s)
+
+    chains: dict[str, list[str]] = {}
+    sha_to_group: dict[str, tuple[str, str]] = {}
+    sha_conflicts: list[dict[str, Any]] = []
+    placeholders: list[str] = []
+
+    for sid in seen_sids:
+        src = sources_by_id.get(sid) or {}
+        raw_ig = src.get("independence_group")
+        if is_placeholder_independence_group(raw_ig):
+            placeholders.append(sid)
+        norm_ig = normalize_independence_group(raw_ig)
+        sha = _normalized_sha256(src)
+
+        if sha and norm_ig:
+            prev = sha_to_group.get(sha)
+            if prev is not None and prev[0] != norm_ig:
+                sha_conflicts.append({
+                    "sha256": sha,
+                    "source_a": prev[1],
+                    "group_a": prev[0],
+                    "source_b": sid,
+                    "group_b": norm_ig,
+                })
+            else:
+                sha_to_group[sha] = (norm_ig, sid)
+
+        if norm_ig:
+            chain_key = f"ig:{norm_ig}"
+        elif sha:
+            chain_key = f"sha256:{sha}"
+        else:
+            chain_key = f"src:{sid}"
+        chains.setdefault(chain_key, []).append(sid)
+
+    distinct = len(chains)
+    collapsed = len(seen_sids) >= 2 and distinct == 1
+    return {
+        "source_count": len(seen_sids),
+        "distinct_chains": distinct,
+        "chains": chains,
+        "collapsed_copies": collapsed,
+        "placeholder_sources": placeholders,
+        "sha256_conflicts": sha_conflicts,
+    }
 
 
 def _source_types(source_ids: list[str], sources_by_id: dict[str, dict]) -> list[str]:
@@ -444,6 +551,14 @@ def normalize_epistemic(
         warnings.append(
             f"Relationship marked 'verified' lacks a primary original source (sources={source_ids})"
         )
+    if status == "verified" and len(source_ids) >= 2:
+        ig_info = analyze_independence_groups(source_ids, sources_by_id)
+        if ig_info["collapsed_copies"]:
+            only_chain = next(iter(ig_info["chains"]))
+            warnings.append(
+                f"{kind.capitalize()} marked 'verified' cites {ig_info['source_count']} sources "
+                f"that collapse to 1 independent documentary chain ({only_chain}; sources={source_ids})"
+            )
     if kind == "relationship" and status == "likely" and n_orig >= 3 and not CAVEAT_RE.search(note):
         warnings.append(
             f"Relationship marked 'likely' has {n_orig} original sources and no noted caveat — check if 'strongly_supported' or 'documented'"

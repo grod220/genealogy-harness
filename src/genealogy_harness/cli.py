@@ -52,6 +52,8 @@ ENGINE_COMMANDS: dict[str, tuple[str, str]] = {
     "export-gedcom": ("export_gedcom.py", "Export canonical tree to GEDCOM 7.0 or 5.5.1 (optional --no-living)"),
     "antenati": ("antenati.py", "Fetch and register open Italian Antenati civil register scans"),
     "open-archives": ("open_archives.py", "Discover open primary archives, APIs/IIIF endpoints, and gated hosts across 30+ countries"),
+    "htr-search": ("htr_search.py", "Fuzzy multilingual HTR/OCR search across PAGE/ALTO XML, JSON, TXT with --known CSV recall canary"),
+    "scan-tools": ("scan_tools.py", "Audit scan folders for missing/corrupt frames, stitch facing-page spreads, and cut provenance-linked crops"),
     "friction": ("friction_log.py", "Log structured workflow friction for harness self-improvement"),
 }
 
@@ -67,11 +69,13 @@ _DELEGATABLE_ENGINE_MODULES = frozenset({
     "export_gedcom.py",
     "film_map.py",
     "friction_log.py",
+    "htr_search.py",
     "hypotheses.py",
     "image_broker.py",
     "portal_status.py",
     "private_evidence.py",
     "query_variants.py",
+    "scan_tools.py",
     "search_log.py",
     "site_build_lock.py",
     "sub_budget.py",

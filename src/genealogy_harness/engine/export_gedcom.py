@@ -813,6 +813,238 @@ def export_gedcom(
     return ged_text, stats
 
 
+_LIVING_YEAR_RANGE_RE = re.compile(r"\((19[2-9]\d|20[0-2]\d)\s*[-–]\s*\)")
+_GED_LOCAL_PATH_RE = re.compile(r"(?:/Users/[A-Za-z0-9._-]+/|/home/[A-Za-z0-9._-]+/|[A-Za-z]:\\Users\\[A-Za-z0-9._-]+\\)", re.I)
+_GED_URL_CREDS_RE = re.compile(
+    r"https?://[^/\s:@]{2,64}:[^/\s@]{4,128}@|https?://[^\s<>]*[?&](?:access_token|api_key|auth_token|session_?id|token|sig)=[A-Za-z0-9._~%-]{10,}",
+    re.I,
+)
+
+
+def _parse_gedcom_records(ged_text: str) -> dict[str, dict]:
+    """Parse GEDCOM into structured INDI/FAM/SOUR records with CONC/CONT joined."""
+    records: dict[str, dict] = {}
+    cur: dict | None = None
+    cur_event: dict | None = None
+    cur_text_target: tuple[dict, str] | None = None
+
+    for raw in ged_text.splitlines():
+        if not raw.strip():
+            continue
+        m = GEDCOM_LINE_RE.match(raw)
+        if not m:
+            continue
+        lvl = int(m.group(1))
+        xref = m.group(2) or ""
+        tag = m.group(3)
+        payload = m.group(4) or ""
+
+        if lvl == 0:
+            cur_event = None
+            cur_text_target = None
+            if xref and tag in {"INDI", "FAM", "SOUR"}:
+                cur = {
+                    "xref": xref,
+                    "type": tag,
+                    "names": [],
+                    "sex": "",
+                    "events": [],
+                    "notes": [],
+                    "sources": [],
+                    "call_numbers": [],
+                    "media": [],
+                    "title": "",
+                    "links": defaultdict(list),
+                }
+                records[xref] = cur
+            else:
+                cur = None
+            continue
+
+        if cur is None:
+            continue
+
+        if tag in {"CONC", "CONT"} and cur_text_target is not None:
+            holder, key = cur_text_target
+            sep = "\n" if tag == "CONT" else ""
+            if isinstance(holder[key], list) and holder[key]:
+                holder[key][-1] = holder[key][-1] + sep + payload
+            elif isinstance(holder[key], str):
+                holder[key] = holder[key] + sep + payload
+            continue
+
+        cur_text_target = None
+        if lvl == 1:
+            cur_event = None
+            if tag == "NAME":
+                cur["names"].append(payload.strip())
+            elif tag == "SEX":
+                cur["sex"] = payload.strip()
+            elif tag == "TITL":
+                cur["title"] = payload.strip()
+                cur_text_target = (cur, "title")
+            elif tag == "NOTE":
+                cur["notes"].append(payload)
+                cur_text_target = (cur, "notes")
+            elif tag == "SOUR":
+                cur["sources"].append(payload.strip())
+            elif tag in {"HUSB", "WIFE", "CHIL", "FAMC", "FAMS"}:
+                cur["links"][tag].append(payload.strip())
+            elif tag in {"OBJE", "FILE"}:
+                cur["media"].append(payload.strip())
+            elif tag in {"BIRT", "CHR", "BAPM", "DEAT", "BURI", "CREM", "MARR", "DIV", "RESI", "OCCU", "EMIG", "IMMI", "NATU", "PROB", "WILL", "CENS", "EVEN"}:
+                cur_event = {"tag": tag, "value": payload.strip(), "date": "", "place": "", "sources": []}
+                cur["events"].append(cur_event)
+        elif lvl >= 2:
+            if tag == "CALN" and payload.strip():
+                cur["call_numbers"].append(payload.strip())
+            elif tag == "FILE" and payload.strip():
+                cur["media"].append(payload.strip())
+            elif tag == "NOTE":
+                cur["notes"].append(payload)
+                cur_text_target = (cur, "notes")
+            elif cur_event is not None:
+                if tag == "DATE":
+                    cur_event["date"] = payload.strip()
+                elif tag == "PLAC":
+                    cur_event["place"] = payload.strip()
+                elif tag == "SOUR":
+                    cur_event["sources"].append(payload.strip())
+                    cur["sources"].append(payload.strip())
+            elif tag == "SOUR":
+                cur["sources"].append(payload.strip())
+    return records
+
+
+def _clean_ged_name(raw_name: str) -> str:
+    return re.sub(r"\s+", " ", raw_name.replace("/", " ").strip())
+
+
+def diff_gedcom(old_text: str, new_text: str) -> dict:
+    """Semantically diff two GEDCOM files to catch dropped facts, citations, call numbers, renumbering, or privacy leaks."""
+    old_recs = _parse_gedcom_records(old_text)
+    new_recs = _parse_gedcom_records(new_text)
+
+    findings: dict[str, list] = {
+        "added_individuals": [],
+        "removed_individuals": [],
+        "changed_names": [],
+        "changed_sex": [],
+        "lost_events": [],
+        "replaced_dates": [],
+        "replaced_places": [],
+        "lost_citations": [],
+        "lost_call_numbers": [],
+        "lost_or_truncated_notes": [],
+        "redacted_name_leaks": [],
+        "warnings": [],
+    }
+
+    old_indis = {k: v for k, v in old_recs.items() if v["type"] == "INDI"}
+    new_indis = {k: v for k, v in new_recs.items() if v["type"] == "INDI"}
+    findings["added_individuals"] = sorted(set(new_indis) - set(old_indis))
+    findings["removed_individuals"] = sorted(set(old_indis) - set(new_indis))
+
+    # Detect whole-tree XREF renumbering (same names, different XREFs)
+    if old_indis and new_indis and not (set(old_indis) & set(new_indis)):
+        old_name_set = {_clean_ged_name(v["names"][0]).lower() for v in old_indis.values() if v["names"]}
+        new_name_set = {_clean_ged_name(v["names"][0]).lower() for v in new_indis.values() if v["names"]}
+        if old_name_set & new_name_set:
+            findings["warnings"].append("All individual XREFs changed despite overlapping names (possible full renumbering)")
+
+    # Collect joined searchable text of new GEDCOM for redacted-name leak detection
+    new_joined_texts: list[tuple[str, str]] = []
+    for xref, rec in new_recs.items():
+        for n in rec["notes"]:
+            new_joined_texts.append((f"{xref}:NOTE", n))
+        for m in rec["media"]:
+            new_joined_texts.append((f"{xref}:FILE", m))
+        if rec["title"]:
+            new_joined_texts.append((f"{xref}:TITL", rec["title"]))
+
+    for xref in sorted(set(old_indis) & set(new_indis)):
+        o, n = old_indis[xref], new_indis[xref]
+        o_name = _clean_ged_name(o["names"][0]) if o["names"] else ""
+        n_name = _clean_ged_name(n["names"][0]) if n["names"] else ""
+        if o_name != n_name:
+            findings["changed_names"].append({"xref": xref, "old": o_name, "new": n_name})
+            # If newly redacted to Living/Private, verify old name doesn't still leak anywhere in new file
+            if n_name.lower() in {"living", "private", "redacted", ""} and len(o_name) >= 5 and o_name.lower() not in {"living", "private"}:
+                tokens = [o_name]
+                # Also check maiden/parenthetical surname if present
+                for extra in re.findall(r"\(([^)]+)\)", o_name):
+                    if len(extra.strip()) >= 4:
+                        tokens.append(extra.strip())
+                for loc, blob in new_joined_texts:
+                    low_blob = blob.lower()
+                    for tok in tokens:
+                        if tok.lower() in low_blob:
+                            findings["redacted_name_leaks"].append({
+                                "xref": xref,
+                                "leaked_in": loc,
+                                "token": tok,
+                            })
+                            break
+
+        if o["sex"] and n["sex"] and o["sex"] != n["sex"]:
+            findings["changed_sex"].append({"xref": xref, "old": o["sex"], "new": n["sex"]})
+
+        # Skip intentional living-redaction stripping when reporting accidental losses
+        is_redacted_now = n_name.lower() in {"living", "private", "redacted"} and o_name.lower() != n_name.lower()
+        if is_redacted_now:
+            continue
+
+        o_ev_by_tag: dict[str, list[dict]] = defaultdict(list)
+        n_ev_by_tag: dict[str, list[dict]] = defaultdict(list)
+        for ev in o["events"]:
+            o_ev_by_tag[ev["tag"]].append(ev)
+        for ev in n["events"]:
+            n_ev_by_tag[ev["tag"]].append(ev)
+
+        for tag, o_evs in o_ev_by_tag.items():
+            n_evs = n_ev_by_tag.get(tag, [])
+            if len(n_evs) < len(o_evs):
+                findings["lost_events"].append({"xref": xref, "tag": tag, "old_count": len(o_evs), "new_count": len(n_evs)})
+            for oev, nev in zip(o_evs, n_evs):
+                if oev["date"] and nev["date"] and oev["date"].upper() != nev["date"].upper():
+                    findings["replaced_dates"].append({"xref": xref, "tag": tag, "old": oev["date"], "new": nev["date"]})
+                if oev["place"] and nev["place"] and oev["place"] != nev["place"]:
+                    findings["replaced_places"].append({"xref": xref, "tag": tag, "old": oev["place"], "new": nev["place"]})
+
+        lost_s = sorted(set(o["sources"]) - set(n["sources"]))
+        if lost_s:
+            findings["lost_citations"].append({"xref": xref, "lost": lost_s})
+
+        o_note_len = sum(len(x) for x in o["notes"])
+        n_note_len = sum(len(x) for x in n["notes"])
+        if o_note_len >= 20 and n_note_len < o_note_len * 0.7:
+            findings["lost_or_truncated_notes"].append({"xref": xref, "old_chars": o_note_len, "new_chars": n_note_len})
+
+    # Source call-number loss check
+    for xref in sorted(set(old_recs) & set(new_recs)):
+        if old_recs[xref]["type"] != "SOUR":
+            continue
+        lost_caln = sorted(set(old_recs[xref]["call_numbers"]) - set(new_recs[xref]["call_numbers"]))
+        if lost_caln:
+            findings["lost_call_numbers"].append({"xref": xref, "lost": lost_caln})
+
+    loss_total = (
+        len(findings["removed_individuals"])
+        + len(findings["lost_events"])
+        + len(findings["lost_citations"])
+        + len(findings["lost_call_numbers"])
+        + len(findings["lost_or_truncated_notes"])
+        + len(findings["redacted_name_leaks"])
+    )
+    findings["summary"] = {
+        "added_individuals": len(findings["added_individuals"]),
+        "removed_individuals": len(findings["removed_individuals"]),
+        "loss_count": loss_total,
+        "redacted_name_leak_count": len(findings["redacted_name_leaks"]),
+    }
+    return findings
+
+
 def validate_gedcom(ged_text: str) -> tuple[bool, list[str], dict]:
     """Validate GEDCOM syntax, level hierarchy, HEAD/TRLR balance, and xref pointer integrity."""
     errors: list[str] = []
@@ -941,6 +1173,27 @@ def validate_gedcom(ged_text: str) -> tuple[bool, list[str], dict]:
             if ix not in (fam_links[fx]["husb"] | fam_links[fx]["wife"]):
                 errors.append(f"INDI {ix}: FAMS {fx} missing HUSB/WIFE back-link")
 
+    # Privacy & share-safety warnings (non-blocking, returned in counts["warnings"])
+    warnings: list[str] = []
+    parsed_recs = _parse_gedcom_records(ged_text)
+    for lineno, line in enumerate(raw_lines, 1):
+        if _GED_LOCAL_PATH_RE.search(line):
+            warnings.append(f"Line {lineno}: local home-folder path exposed in GEDCOM")
+        if _GED_URL_CREDS_RE.search(line):
+            warnings.append(f"Line {lineno}: URL credentials or auth token parameter exposed in GEDCOM")
+        if _LIVING_YEAR_RANGE_RE.search(line):
+            warnings.append(f"Line {lineno}: recent living-year pattern '(YYYY- )' found in GEDCOM")
+    for xref, rec in parsed_recs.items():
+        if rec["type"] != "INDI":
+            continue
+        primary_name = _clean_ged_name(rec["names"][0]).lower() if rec["names"] else ""
+        if primary_name in {"living", "private", "redacted"}:
+            if rec["events"] or rec["notes"] or rec["media"]:
+                warnings.append(
+                    f"INDI {xref}: redacted record ('{primary_name}') still carries "
+                    f"{len(rec['events'])} event(s), {len(rec['notes'])} note(s), {len(rec['media'])} media link(s)"
+                )
+
     counts = {
         "gedc_version": gedc_vers or "unknown",
         "lines": len(raw_lines),
@@ -948,6 +1201,7 @@ def validate_gedcom(ged_text: str) -> tuple[bool, list[str], dict]:
         "FAM": sum(1 for v in defined_xrefs.values() if v == "FAM"),
         "SOUR": sum(1 for v in defined_xrefs.values() if v == "SOUR"),
         "pointers_checked": len(pointer_refs),
+        "warnings": warnings,
     }
     return len(errors) == 0, errors, counts
 
@@ -963,6 +1217,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--root", default="all", help="Focal person ID or 'all' for all configured primary roots")
     parser.add_argument("--out", type=Path, default=None, help="Output .ged file path")
     parser.add_argument("--validate", nargs="?", const="__SELF__", default=None, help="Validate generated output or an existing .ged file")
+    parser.add_argument("--baseline", type=Path, default=None, help="Compare validated/exported GEDCOM against an earlier baseline .ged file")
+    parser.add_argument("--json", action="store_true", help="Emit structured JSON output for --validate / --baseline")
     args = parser.parse_args(argv)
 
     if args.validate and args.validate != "__SELF__" and args.out is None:
@@ -970,12 +1226,39 @@ def main(argv: list[str] | None = None) -> int:
         if not vpath.is_file():
             sys.stderr.write(f"GEDCOM file not found: {vpath}\n")
             return 1
-        ok, errs, counts = validate_gedcom(vpath.read_text(encoding="utf-8"))
+        ged_in = vpath.read_text(encoding="utf-8")
+        ok, errs, counts = validate_gedcom(ged_in)
+        diff_report = None
+        if args.baseline:
+            if not args.baseline.is_file():
+                sys.stderr.write(f"Baseline GEDCOM file not found: {args.baseline}\n")
+                return 1
+            diff_report = diff_gedcom(args.baseline.read_text(encoding="utf-8"), ged_in)
+        if args.json:
+            payload = {"ok": ok, "errors": errs, "counts": counts}
+            if diff_report is not None:
+                payload["baseline_diff"] = diff_report
+            print(json.dumps(payload, indent=2, ensure_ascii=False))
+            return 0 if ok else 1
         if not ok:
             for e in errs[:20]:
                 sys.stderr.write(f"ERROR: {e}\n")
             return 1
-        print(f"VALID GEDCOM ({counts['gedc_version']}): {vpath} | INDI={counts['INDI']}, FAM={counts['FAM']}, SOUR={counts['SOUR']}, ptrs={counts['pointers_checked']}")
+        print(
+            f"VALID GEDCOM ({counts['gedc_version']}): {vpath} | "
+            f"INDI={counts['INDI']}, FAM={counts['FAM']}, SOUR={counts['SOUR']}, "
+            f"ptrs={counts['pointers_checked']}, warnings={len(counts.get('warnings', []))}"
+        )
+        for w in counts.get("warnings", [])[:10]:
+            print(f"  WARN: {w}")
+        if diff_report is not None:
+            sm = diff_report["summary"]
+            print(
+                f"BASELINE DIFF vs {args.baseline}: +{sm['added_individuals']}/-{sm['removed_individuals']} INDI, "
+                f"losses={sm['loss_count']}, redacted_leaks={sm['redacted_name_leak_count']}"
+            )
+            for leak in diff_report["redacted_name_leaks"][:10]:
+                print(f"  LEAK: {leak['xref']} old name {leak['token']!r} still present in {leak['leaked_in']}")
         return 0
 
     ged_text, stats = export_gedcom(
@@ -1001,6 +1284,13 @@ def main(argv: list[str] | None = None) -> int:
             f"(INDI={stats['individuals']}, living_redacted={stats['living_redacted']}, "
             f"FAM={stats['families']}, SOUR={stats['sources']}, validated={counts['pointers_checked']} ptrs)"
         )
+        if args.baseline and args.baseline.is_file():
+            diff_report = diff_gedcom(args.baseline.read_text(encoding="utf-8"), ged_text)
+            sm = diff_report["summary"]
+            print(
+                f"BASELINE DIFF vs {args.baseline}: +{sm['added_individuals']}/-{sm['removed_individuals']} INDI, "
+                f"losses={sm['loss_count']}, redacted_leaks={sm['redacted_name_leak_count']}"
+            )
     else:
         sys.stdout.write(ged_text)
     return 0

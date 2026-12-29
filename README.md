@@ -61,19 +61,27 @@ Then open `~/my-family-archive` in **Antigravity, Claude Code, or Codex**—it r
 - `genealogy coverage` / `disambiguate` / `hypotheses` / `film-map` / `variants` / `blackboard` / `friction`
 - `genealogy portals [preflight|configure|budget|start-session|record-usage]` — portal health, local subscriptions, and pacing
 - `genealogy subscriptions [status|check|recommend|configure|record-limit]` — AI subscription headroom caps (`90%` default), zero-credit-spillover guard, and cross-provider load balancing
-- `genealogy acquire` / `checkpoint` / `antenati` — register verified local archival scans & fetch open Italian Antenati IIIF registers
+- `genealogy acquire` / `checkpoint` / `antenati` — register verified local archival scans (`verify-artifact` catches truncated PDF/TIFF/ZIP/images & disguised login HTML) & fetch open Italian Antenati IIIF registers
 - `genealogy open-archives [lookup|check|list|ia-fulltext|ia-address]` — discover free primary archives & IIIF/REST endpoints across 30+ countries and flag WAF/PoW-gated hosts
-- `genealogy export-gedcom [--format 7.0|5.5.1] --no-living` — export GEDCOM 7.0 (default) or 5.5.1 with living-person redaction
+- `genealogy htr-search <dir> --term "..." [--known canary.csv]` — fuzzy multilingual HTR/OCR search over PAGE/ALTO XML, JSON & TXT with inline-gap matching (`[illegible]`), Latin/Slavic/German folding, and recall-canary testing
+- `genealogy scan-tools [audit-frames|spread|crop]` — audit scan sequences for missing/corrupt frames, stitch facing pages side-by-side, and cut provenance-linked crops with marked full-page context
+- `genealogy export-gedcom [--format 7.0|5.5.1] --no-living [--baseline old.ged]` — export & semantically diff GEDCOM 7.0 or 5.5.1 with living-person redaction and leak checks
 - `genealogy build-site [--redact-living]` & `genealogy serve [--open]` — build and preview your local Family Ledger
 - `genealogy pii-check [target] [--history] [--denylist FILE]` — scan directories, git history, `.whl`, and `.tar.gz` artifacts for PII/secrets
 
 ## Documentation
-- [docs/agent-playbook.md](docs/agent-playbook.md) — Core epistemic & research workflow for AI agents
+- [docs/agent-playbook.md](docs/agent-playbook.md) — Core epistemic & research workflow for AI agents (Light Mode & Case Mode)
+- [docs/references/evidence-and-independence.md](docs/references/evidence-and-independence.md) — `independence_group` copy-chain discipline, namesake matrices, and weakest-link path ceilings
+- [docs/references/dating-and-age-math.md](docs/references/dating-and-age-math.md) — Julian/Gregorian conversion, pre-1752 dual dating, age-interval math, and Shared cM 4.0 reference
+- [evals/README.md](evals/README.md) — Blind A/B behavioral eval suite (`evals/compare.py`) & anti-bloat rule tester (`--try-rule`)
 - [docs/browser-setup.md](docs/browser-setup.md) — 3-mode browser contract & concrete Antigravity / Claude Code / Codex MCP setup
 - [docs/oral-history-intake.md](docs/oral-history-intake.md) — Recording consent, interview prompts, and turning family stories into cited deltas
 - [docs/parallel-scaling.md](docs/parallel-scaling.md) — Optional 4-Plane multi-agent scaling guide
 - [SECURITY.md](SECURITY.md) — Privacy model, living-person protections, and vulnerability reporting
 - [CONTRIBUTING.md](CONTRIBUTING.md) — Development workflow, testing, and zero-PII contribution rules
+
+## Acknowledgments
+Evidence copy-chain (`independence_group`), multilingual HTR/OCR search heuristics, forensic artifact/GEDCOM baseline checks, historical dating tables, and blind A/B behavioral eval methodology were informed in part by [sliday/genealogy-research](https://github.com/sliday/genealogy-research) (MIT License).
 
 ## License
 MIT — see [LICENSE](LICENSE).

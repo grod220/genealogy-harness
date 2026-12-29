@@ -182,25 +182,95 @@ def extract_frame_year_anchors(
     return sorted((f, y, lbl) for (f, y), lbl in anchors.items())
 
 
+def _nearest_open_frame(
+    guess: int,
+    *,
+    low: int = 1,
+    high: int | None = None,
+    skip_frames: set[int] | None = None,
+) -> int | None:
+    """Return `guess` if open, else nearest frame not in `skip_frames` within `[low, high]`."""
+    if not skip_frames or guess not in skip_frames:
+        return guess
+    max_step = max(abs(guess - low), abs((high if high is not None else guess + 200) - guess))
+    for delta in range(1, max_step + 1):
+        for cand in (guess + delta, guess - delta):
+            if cand < low:
+                continue
+            if high is not None and cand > high:
+                continue
+            if cand not in skip_frames:
+                return cand
+    return None
+
+
+def audit_film_landmarks(entry: dict) -> list[dict]:
+    """Detect backward-running years and out-of-range landmark years on one film map entry."""
+    warnings: list[dict] = []
+    anchors = extract_frame_year_anchors(entry.get("landmarks"), texts=[])
+    if not anchors:
+        return warnings
+
+    # Check backward-running years across increasing frames
+    for (f1, y1, lbl1), (f2, y2, lbl2) in zip(anchors, anchors[1:]):
+        if f2 > f1 and y2 < y1 - 0.5:
+            warnings.append({
+                "code": "BACKWARD_YEAR_LANDMARK",
+                "film_id": entry.get("id", ""),
+                "message": (
+                    f"Landmark years run backward: frame {f1} ({y1:g}, {lbl1!r}) -> "
+                    f"frame {f2} ({y2:g}, {lbl2!r})"
+                ),
+            })
+
+    # Check landmark years against stated year span in series label (e.g. "Taufen 1820-1850")
+    series_text = str(entry.get("series") or "")
+    span_years = [int(y) for y in _YEAR_RE.findall(series_text)]
+    if len(span_years) >= 2:
+        lo_yr, hi_yr = min(span_years), max(span_years)
+        for f, y, lbl in anchors:
+            if y < lo_yr - 5 or y > hi_yr + 5:
+                warnings.append({
+                    "code": "YEAR_OUTSIDE_SERIES_SPAN",
+                    "film_id": entry.get("id", ""),
+                    "message": (
+                        f"Landmark at frame {f} ({y:g}, {lbl!r}) lies outside stated series span "
+                        f"{lo_yr}-{hi_yr} ({series_text!r})"
+                    ),
+                })
+    return warnings
+
+
 def interpolate_frame(
     anchors: list[tuple[int, float, str]],
     target_year: float,
     *,
     total_images: int | None = None,
     max_extrap_years: float = 15.0,
+    skip_frames: set[int] | None = None,
 ) -> dict | None:
     """Estimate a starting frame for `target_year` from calibrated `(frame, year, label)` anchors (FRIC-429)."""
     if not anchors:
         return None
+
+    def _finalize(est_frame: int, method: str, bracket: list, disclaimer: str) -> dict:
+        adj = _nearest_open_frame(est_frame, low=1, high=total_images, skip_frames=skip_frames)
+        final_frame = adj if adj is not None else est_frame
+        res = {
+            "estimated_frame": final_frame,
+            "method": method,
+            "bracket": bracket,
+            "disclaimer": disclaimer,
+        }
+        if final_frame != est_frame:
+            res["adjusted_from"] = est_frame
+            res["skipped_closed_frame"] = True
+        return res
+
     # Exact match within 0.15 years
     closest = min(anchors, key=lambda a: abs(a[1] - target_year))
     if abs(closest[1] - target_year) <= 0.15:
-        return {
-            "estimated_frame": closest[0],
-            "method": "exact",
-            "bracket": [closest, closest],
-            "disclaimer": "anchored — verify visually",
-        }
+        return _finalize(closest[0], "exact", [closest, closest], "anchored — verify visually")
     if len(anchors) < 2:
         return None
 
@@ -223,12 +293,7 @@ def interpolate_frame(
         est = max(1, round(lo[0] + frac * (hi[0] - lo[0])))
         if total_images is not None and total_images > 0:
             est = min(int(total_images), est)
-        return {
-            "estimated_frame": est,
-            "method": "interpolated",
-            "bracket": [lo, hi],
-            "disclaimer": "interpolated — verify visually",
-        }
+        return _finalize(est, "interpolated", [lo, hi], "interpolated — verify visually")
 
     # Bounded linear extrapolation from nearest monotonic adjacent pair
     by_year = sorted(anchors, key=lambda a: (a[1], a[0]))
@@ -250,12 +315,7 @@ def interpolate_frame(
     est = max(1, round(lo[0] + (target_year - lo[1]) * slope))
     if total_images is not None and total_images > 0:
         est = min(int(total_images), est)
-    return {
-        "estimated_frame": est,
-        "method": "extrapolated",
-        "bracket": [lo, hi],
-        "disclaimer": "extrapolated — verify visually",
-    }
+    return _finalize(est, "extrapolated", [lo, hi], "extrapolated — verify visually")
 
 
 def upsert_film(entry: dict, path: Path = DEFAULT_PATH) -> dict:
@@ -310,29 +370,43 @@ def main(argv: list[str] | None = None) -> int:
     ad.add_argument("--label", required=True)
     ad.add_argument("--path", type=Path, default=DEFAULT_PATH)
 
-    est_p = sub.add_parser("estimate", help="Estimate starting frame for a target year using calibrated film landmarks")
+    est_p = sub.add_parser("estimate", aliases=["find-year"], help="Estimate starting frame for a target year using calibrated film landmarks")
     est_p.add_argument("--year", type=float, required=True, help="Target year (e.g. 1705 or 1872.5)")
     est_p.add_argument("--id", default=None, help="Film map ID")
     est_p.add_argument("--dgs", default=None, help="DGS number")
     est_p.add_argument("--locality", default=None, help="Locality substring")
+    est_p.add_argument("--skip-frames", default="", help="Comma-separated frame numbers already read/exhausted to avoid")
     est_p.add_argument("--path", type=Path, default=DEFAULT_PATH)
     est_p.add_argument("--json", action="store_true")
 
+    stp = sub.add_parser("set-stop", help="Persist a stop-point (--stop-after N --then STEP) on a film entry to enforce pivot discipline")
+    stp.add_argument("--id", required=True)
+    stp.add_argument("--stop-after", type=int, required=True, help="Max negative frames to read before pivoting")
+    stp.add_argument("--then", dest="then_step", required=True, help="Next action once stop-after limit is reached")
+    stp.add_argument("--path", type=Path, default=DEFAULT_PATH)
+
+    aud = sub.add_parser("audit", help="Audit all film landmarks for backward-running years or out-of-range dates")
+    aud.add_argument("--path", type=Path, default=DEFAULT_PATH)
+    aud.add_argument("--json", action="store_true")
+
     args = parser.parse_args(argv)
-    if args.command == "estimate":
+    if args.command in ("estimate", "find-year"):
+        skip_set = {int(tok.strip()) for tok in str(args.skip_frames or "").split(",") if tok.strip().isdigit()}
         hits = lookup_films(locality=args.locality, dgs=args.dgs, query=args.id, path=args.path)
         if args.id:
             hits = [f for f in hits if f.get("id") == args.id] or hits
         results = []
         for f in hits:
             anc = extract_frame_year_anchors(f.get("landmarks"), texts=[f.get("notes", "")])
-            est = interpolate_frame(anc, args.year, total_images=f.get("total_images"))
+            est = interpolate_frame(anc, args.year, total_images=f.get("total_images"), skip_frames=skip_set or None)
             if est:
                 results.append({
                     "film_id": f["id"],
                     "series": f.get("series", ""),
                     "target_year": args.year,
                     "anchor_count": len(anc),
+                    "anomalies": audit_film_landmarks(f),
+                    "stop_point": f.get("stop_point"),
                     **est,
                 })
         if args.json:
@@ -342,10 +416,37 @@ def main(argv: list[str] | None = None) -> int:
             print(f"No calibrated frame estimate found for year {args.year}.")
             return 0
         for r in results:
+            adj_note = f" (stepped from closed frame {r['adjusted_from']})" if r.get("adjusted_from") else ""
             print(
-                f"- `{r['film_id']}` ({r['series']}): ~frame {r['estimated_frame']} for {args.year:g} "
+                f"- `{r['film_id']}` ({r['series']}): ~frame {r['estimated_frame']}{adj_note} for {args.year:g} "
                 f"({r['method']}, {r['anchor_count']} anchors; {r['disclaimer']})"
             )
+            if r.get("stop_point"):
+                sp = r["stop_point"]
+                print(f"    stop-point: after {sp['stop_after']} frames -> {sp['then']}")
+            for w in r.get("anomalies") or []:
+                print(f"    WARN [{w['code']}]: {w['message']}")
+        return 0
+    if args.command == "set-stop":
+        if args.stop_after <= 0:
+            raise ValueError("--stop-after must be a positive integer")
+        data = load_maps(args.path)
+        for f in data.get("films", []):
+            if f.get("id") == args.id:
+                f["stop_point"] = {"stop_after": args.stop_after, "then": args.then_step.strip()}
+                save_maps(data, args.path)
+                print(f"Set stop-point on {args.id}: stop after {args.stop_after} frames -> {args.then_step.strip()}")
+                return 0
+        raise ValueError(f"Unknown film map ID: {args.id}")
+    if args.command == "audit":
+        data = load_maps(args.path)
+        all_warnings = [w for f in data.get("films", []) for w in audit_film_landmarks(f)]
+        if args.json:
+            print(json.dumps({"films_checked": len(data.get("films", [])), "warnings": all_warnings}, indent=2, ensure_ascii=False))
+            return 0
+        print(f"Film Map Audit: {len(data.get('films', []))} film(s), {len(all_warnings)} anomaly warning(s)")
+        for w in all_warnings:
+            print(f"  [{w['code']}] {w['film_id']}: {w['message']}")
         return 0
     if args.command == "lookup":
         pos_query = " ".join(args.query).strip() or None

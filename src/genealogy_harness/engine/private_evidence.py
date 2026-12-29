@@ -331,6 +331,323 @@ def _parse_avif(data: bytes) -> tuple[int, int, bool, str | None]:
     return width, height, True, None
 
 
+_LOGIN_WALL_RE = re.compile(
+    r"please\s+(?:log|sign)\s?in\b|(?:log|sign)\s+in\s+to\s+(?:continue|view|access)|"
+    r"access\s+(?:is\s+|was\s+)?denied|permission\s+denied|403\s+forbidden|401\s+unauthorized|"
+    r"zaloguj\s+si[eę]|(?:odmowa|brak)\s+dost[eę]pu|bitte\s+(?:melden\s+sie\s+sich|loggen\s+sie\s+sich)|"
+    r"zugriff\s+verweigert|acceso\s+denegado|accesso\s+negato|acc[eè]s\s+refus[eé]|"
+    r"доступ\s+(?:запрещ[её]н|заборонено)",
+    re.IGNORECASE,
+)
+_XML_S3_ERROR_RE = re.compile(rb"^\s*(?:\xef\xbb\xbf)?(?:<\?xml[^>]*\?>\s*)?<Error[\s>]", re.S)
+_JSON_ERROR_KEYS = frozenset({
+    "error", "errors", "message", "messages", "status", "statuscode", "code", "errorcode",
+    "success", "ok", "timestamp", "time", "path", "type", "title", "detail", "details",
+    "description", "reason", "requestid", "traceid", "hint", "instance", "method", "host",
+})
+_JSON_PAYLOAD_KEYS = frozenset({"data", "result", "records", "items", "people", "sources"})
+_ARTIFACT_EXT_MAP = {
+    ".jpg": "jpeg", ".jpeg": "jpeg", ".jfif": "jpeg",
+    ".png": "png", ".gif": "gif", ".webp": "webp",
+    ".tif": "tiff", ".tiff": "tiff",
+    ".pdf": "pdf",
+    ".zip": "zip", ".docx": "zip", ".xlsx": "zip",
+    ".heic": "heif", ".heif": "heif", ".avif": "avif",
+    ".wav": "wav", ".mp4": "mp4", ".m4a": "mp4",
+}
+
+
+def _is_all_zeros(data: bytes) -> bool:
+    return bool(data) and all(b == 0 for b in data[:65536]) and data == b"\x00" * len(data)
+
+
+def _isobmff_truncated(data: bytes) -> bool:
+    """Return True if a top-level ISOBMFF box (HEIC/AVIF/MP4/M4A) extends past EOF."""
+    at = 0
+    size = len(data)
+    while at + 8 <= size:
+        length = int.from_bytes(data[at : at + 4], "big")
+        box_type = data[at + 4 : at + 8]
+        if not all(32 <= b < 127 or b == 0xA9 for b in box_type):
+            return False
+        if length == 1:
+            if at + 16 > size:
+                return True
+            length = int.from_bytes(data[at + 8 : at + 16], "big")
+        elif length == 0:
+            return False
+        if length < 8:
+            return False
+        at += length
+    return at > size
+
+
+def _tiff_truncated(data: bytes) -> bool:
+    """Return True if any TIFF IFD, strip, or tile points past EOF."""
+    size = len(data)
+    if size < 8:
+        return True
+    order = "<" if data[:2] == b"II" else ">"
+    try:
+        first_ifd = struct.unpack_from(order + "I", data, 4)[0]
+    except struct.error:
+        return True
+    todo = [first_ifd]
+    seen: set[int] = set()
+    budget = size
+    while todo:
+        at = todo.pop()
+        if not at or at in seen:
+            continue
+        seen.add(at)
+        if at + 2 > size:
+            return True
+        count = struct.unpack_from(order + "H", data, at)[0]
+        end = at + 2 + 12 * count
+        if end > size:
+            return True
+        lists: dict[int, list[int]] = {}
+        budget -= 12 * count
+        for entry in range(at + 2, end, 12):
+            if budget < 0:
+                return False
+            tag, kind, length = struct.unpack_from(order + "HHI", data, entry)
+            if tag not in {273, 279, 324, 325, 330} or kind not in {3, 4, 13}:
+                continue
+            width = 2 if kind == 3 else 4
+            fmt = order + ("H" if kind == 3 else "I")
+            if width * length <= 4:
+                start = entry + 8
+            else:
+                start = struct.unpack_from(order + "I", data, entry + 8)[0]
+            if start + width * length > size:
+                return True
+            budget -= width * length
+            vals = [struct.unpack_from(fmt, data, start + i * width)[0] for i in range(length)]
+            if tag == 330:
+                todo.extend(vals)
+            else:
+                lists[tag] = vals
+        for off_tag, len_tag in ((273, 279), (324, 325)):
+            for off, byte_len in zip(lists.get(off_tag, ()), lists.get(len_tag, ())):
+                if off + byte_len > size:
+                    return True
+        if end + 4 <= size:
+            nxt = struct.unpack_from(order + "I", data, end)[0]
+            if nxt:
+                todo.append(nxt)
+    return False
+
+
+def _detect_json_error_reply(data: bytes) -> str | None:
+    """Return a diagnostic message if bytes look like a short API JSON error reply."""
+    if not data or len(data) > 65536:
+        return None
+    stripped = data.lstrip()
+    if not stripped.startswith(b"{"):
+        return None
+    try:
+        obj = json.loads(stripped.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return None
+    if not isinstance(obj, dict) or not obj:
+        return None
+    low_keys = {str(k).lower().replace("_", "").replace("-", "") for k in obj}
+    if low_keys & _JSON_PAYLOAD_KEYS:
+        # Only flag if payload is empty/null alongside an explicit error key
+        if not any(obj.get(k) for k in obj if str(k).lower() in _JSON_PAYLOAD_KEYS):
+            if low_keys & {"error", "errors", "errorcode", "message"}:
+                return "JSON error response saved as archival artifact"
+        return None
+    if low_keys <= _JSON_ERROR_KEYS and (
+        low_keys & {"error", "errors", "errorcode", "status", "statuscode"}
+        or obj.get("ok") is False
+        or obj.get("success") is False
+    ):
+        msg = obj.get("error") or obj.get("message") or obj.get("detail") or obj.get("status")
+        return f"JSON API error reply saved instead of artifact ({str(msg)[:80]})"
+    return None
+
+
+def inspect_artifact(
+    path: Path,
+    *,
+    expected_sha256: str | None = None,
+    require_complete: bool = True,
+) -> dict:
+    """Forensically inspect any archival artifact (image, PDF, TIFF, ZIP, HEIC/MP4, WAV, or data file).
+
+    Pure stdlib: verifies magic bytes, catches truncated files (JPEG EOI, PNG IEND, PDF %%EOF,
+    TIFF IFD/strip bounds, ZIP EOCD, WebP/WAV RIFF length, ISOBMFF boxes), detects all-zero files,
+    disguised HTML login/403 walls, S3 <Error> XML responses, and JSON API error payloads.
+    """
+    target = Path(path)
+    if not target.is_file():
+        return {
+            "path": str(target), "ok": False, "format": None, "bytes": 0,
+            "complete": False, "sha256": None, "sha256_match": None,
+            "warnings": [], "error": f"File not found: {target}",
+        }
+    data = target.read_bytes()
+    size = len(data)
+    sha = hashlib.sha256(data).hexdigest()
+    sha_match = None
+    if expected_sha256 is not None:
+        sha_match = sha.lower() == expected_sha256.strip().lower()
+    warnings: list[str] = []
+
+    if size == 0:
+        return {
+            "path": str(target), "ok": False, "format": None, "bytes": 0,
+            "complete": False, "sha256": sha, "sha256_match": sha_match,
+            "warnings": warnings, "error": "Artifact file is empty (0 bytes)",
+        }
+    if _is_all_zeros(data):
+        return {
+            "path": str(target), "ok": False, "format": "zeros", "bytes": size,
+            "complete": False, "sha256": sha, "sha256_match": sha_match,
+            "warnings": warnings, "error": "Artifact contains only null (0x00) bytes",
+        }
+
+    suffix = target.suffix.lower()
+    expected_fmt = _ARTIFACT_EXT_MAP.get(suffix)
+    head = data[:512]
+    head_l = head.lstrip().lower()
+
+    # Catch S3/object-store XML errors or HTML login walls saved under binary/data extensions
+    if _XML_S3_ERROR_RE.match(head):
+        return {
+            "path": str(target), "ok": False, "format": "xml_error", "bytes": size,
+            "complete": False, "sha256": sha, "sha256_match": sha_match,
+            "warnings": warnings, "error": "File is an XML <Error> reply (expired or denied archive URL)",
+        }
+    if head_l.startswith((b"<!doctype html", b"<html", b"<head", b"<body")) or (
+        head_l.startswith(b"<?xml") and b"<html" in head_l
+    ):
+        text_sample = data[:16384].decode("utf-8", errors="ignore")
+        is_login = bool(_LOGIN_WALL_RE.search(text_sample))
+        if suffix not in {".html", ".htm", ".xhtml"}:
+            err = (
+                "HTML login/access-denied page saved under non-HTML extension"
+                if is_login
+                else "HTML web page saved instead of archival binary/document"
+            )
+            return {
+                "path": str(target), "ok": False, "format": "html", "bytes": size,
+                "complete": False, "sha256": sha, "sha256_match": sha_match,
+                "warnings": warnings, "error": err,
+            }
+        if is_login:
+            warnings.append("HTML document contains login/access-denied language")
+
+    # Catch JSON API error replies disguised as .json/.csv/.tsv/.ged/binary
+    json_err = _detect_json_error_reply(data)
+    if json_err is not None:
+        return {
+            "path": str(target), "ok": False, "format": "json_error", "bytes": size,
+            "complete": False, "sha256": sha, "sha256_match": sha_match,
+            "warnings": warnings, "error": json_err,
+        }
+
+    # Delegate standard raster images to inspect_image for full dimension + trailer parsing
+    if (
+        data[:2] == b"\xff\xd8"
+        or data[:8] == b"\x89PNG\r\n\x1a\n"
+        or data[:6] in (b"GIF87a", b"GIF89a")
+        or (size >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP")
+        or _is_avif_header(data)
+    ):
+        img = inspect_image(target, expected_sha256=expected_sha256, require_complete=require_complete)
+        if expected_fmt and img["format"] and expected_fmt != img["format"]:
+            warnings.append(f"Extension {suffix} does not match detected format {img['format']}")
+        img["warnings"] = warnings
+        return img
+
+    fmt = "other"
+    complete = True
+    error: str | None = None
+
+    if data.startswith(b"%PDF-"):
+        fmt = "pdf"
+        if b"%%EOF" not in data[-2048:]:
+            complete = False
+            error = "Truncated PDF (missing %%EOF trailer)"
+    elif data[:4] in (b"II*\x00", b"MM\x00*"):
+        fmt = "tiff"
+        if _tiff_truncated(data):
+            complete = False
+            error = "Truncated TIFF (IFD/strip/tile extends past EOF)"
+    elif data[:4] in (b"PK\x03\x04", b"PK\x05\x06"):
+        fmt = "zip"
+        if b"PK\x05\x06" not in data[-65557:]:
+            complete = False
+            error = "Truncated ZIP archive (missing End of Central Directory)"
+    elif size >= 12 and data[4:8] == b"ftyp":
+        brand = data[8:12]
+        fmt = "heif" if brand in {b"heic", b"heix", b"hevc", b"mif1", b"msf1"} else "mp4"
+        if _isobmff_truncated(data):
+            complete = False
+            error = f"Truncated {fmt.upper()} container (top-level box extends past EOF)"
+    elif size >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WAVE":
+        fmt = "wav"
+        riff_len = struct.unpack_from("<I", data, 4)[0] + 8
+        if size < riff_len:
+            complete = False
+            error = f"Truncated WAV audio ({size} < declared {riff_len} bytes)"
+    elif expected_fmt in {"jpeg", "png", "gif", "webp", "pdf", "tiff", "zip", "heif", "avif"}:
+        complete = False
+        error = f"File extension {suffix} expects {expected_fmt}, but magic bytes do not match"
+
+    if expected_fmt and fmt not in {"other", expected_fmt}:
+        warnings.append(f"Extension {suffix} does not match detected format {fmt}")
+
+    if not require_complete and not complete and error and "Truncated" in error:
+        warnings.append(error)
+        error = None
+
+    if sha_match is False and expected_sha256 is not None:
+        sha_err = f"SHA-256 mismatch (expected {expected_sha256.strip().lower()}, got {sha})"
+        error = f"{error}; {sha_err}" if error else sha_err
+
+    ok = error is None and (complete or not require_complete) and (sha_match is not False)
+    return {
+        "path": str(target),
+        "ok": ok,
+        "format": fmt,
+        "bytes": size,
+        "complete": complete,
+        "sha256": sha,
+        "sha256_match": sha_match,
+        "warnings": warnings,
+        "error": error,
+    }
+
+
+def inspect_artifacts_batch(
+    paths: list[Path],
+    *,
+    expected_sha256: str | None = None,
+    require_complete: bool = True,
+) -> dict:
+    """Inspect multiple artifacts and annotate byte-identical copies with `duplicate_of`."""
+    seen_sha: dict[str, str] = {}
+    files: list[dict] = []
+    for p in paths:
+        rec = inspect_artifact(p, expected_sha256=expected_sha256, require_complete=require_complete)
+        sha = rec.get("sha256")
+        if sha and rec.get("bytes", 0) > 0:
+            if sha in seen_sha:
+                rec["duplicate_of"] = seen_sha[sha]
+            else:
+                seen_sha[sha] = rec["path"]
+        files.append(rec)
+    return {
+        "ok": all(r["ok"] for r in files),
+        "duplicate_count": sum(1 for r in files if r.get("duplicate_of")),
+        "files": files,
+    }
+
+
 def inspect_image(path: Path, *, expected_sha256: str | None = None,
                   require_complete: bool = True) -> dict:
     """Verify image magic bytes, non-zero dimensions, completeness, and optional SHA-256.
@@ -360,10 +677,22 @@ def inspect_image(path: Path, *, expected_sha256: str | None = None,
 
     head_stripped = data[:128].lstrip().lower()
     if head_stripped.startswith((b"<!doctype", b"<html", b"<?xml")):
+        sample = data[:16384].decode("utf-8", errors="ignore")
+        err_msg = (
+            "File contains an HTML login/access-denied page rather than binary image data"
+            if _LOGIN_WALL_RE.search(sample)
+            else "File contains HTML/XML rather than binary image data"
+        )
         return {
             "path": str(target), "ok": False, "format": "html", "width": 0, "height": 0,
             "bytes": size, "complete": False, "sha256": sha, "sha256_match": sha_match,
-            "error": "File contains HTML/XML rather than binary image data",
+            "error": err_msg,
+        }
+    if _is_all_zeros(data):
+        return {
+            "path": str(target), "ok": False, "format": "zeros", "width": 0, "height": 0,
+            "bytes": size, "complete": False, "sha256": sha, "sha256_match": sha_match,
+            "error": "Image file contains only null (0x00) bytes",
         }
 
     fmt = "unknown"
@@ -1282,6 +1611,14 @@ def main():
     vimg.add_argument("--sha256", dest="expected_sha256", help="Expected SHA-256 hex digest")
     vimg.add_argument("--allow-truncated", action="store_true", help="Allow valid headers even if EOF/IEND trailer is missing")
     vimg.add_argument("--json", action="store_true", help="Emit structured JSON report")
+    vart = commands.add_parser(
+        "verify-artifact",
+        help="Forensically verify images, PDFs, TIFFs, ZIPs, HEIC/MP4, WAV, and data files for truncation, login walls, or duplicates",
+    )
+    vart.add_argument("paths", nargs="+", type=Path, help="Artifact file path(s) to verify")
+    vart.add_argument("--sha256", dest="expected_sha256", help="Expected SHA-256 hex digest")
+    vart.add_argument("--allow-truncated", action="store_true", help="Allow truncated trailers as warnings instead of failures")
+    vart.add_argument("--json", action="store_true", help="Emit structured JSON report")
     chk = commands.add_parser("check", help="Verify private evidence manifest (uses stat cache unless --full)")
     chk.add_argument("--full", action="store_true", help="Ignore stat cache and re-hash every file from scratch")
     chk.add_argument(
@@ -1330,6 +1667,29 @@ def main():
 
     if args.command == "inventory":
         inventory(full=args.full)
+        return
+
+    if args.command == "verify-artifact":
+        batch = inspect_artifacts_batch(
+            args.paths,
+            expected_sha256=args.expected_sha256,
+            require_complete=not args.allow_truncated,
+        )
+        if args.json:
+            print(json.dumps(batch, indent=2, ensure_ascii=False))
+        else:
+            for r in batch["files"]:
+                status = "OK" if r["ok"] else "FAIL"
+                dup = f" [duplicate_of={r['duplicate_of']}]" if r.get("duplicate_of") else ""
+                detail = f" — {r['error']}" if r.get("error") else ""
+                print(
+                    f"{status}: {r['path']} ({r['format']}, {r['bytes']} bytes, "
+                    f"sha256={r['sha256'][:12] if r['sha256'] else 'none'}){dup}{detail}"
+                )
+                for w in r.get("warnings") or []:
+                    print(f"  WARN: {w}")
+        if not batch["ok"]:
+            sys.exit(1)
         return
 
     if args.command == "verify-image":

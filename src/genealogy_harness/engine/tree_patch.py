@@ -28,6 +28,7 @@ from epistemic import (
     SCHEMA_VERSION as EPISTEMIC_SCHEMA_VERSION,
     VALID_BASES,
     VALID_STATUSES,
+    is_placeholder_independence_group,
     normalize_epistemic,
 )
 from hypotheses import VALID_STATUSES as HYP_VALID_STATUSES, load_data as load_hyp, next_id as next_hyp_id, save_data as save_hyp, validate as val_hyp
@@ -269,16 +270,17 @@ def schema_reference() -> dict:
         ],
         "add_sources": {
             "required": ["id (or 'auto')", "title", "type", "path OR url"],
-            "optional": ["alias", "path", "url", "review", "source_grade"],
+            "optional": ["alias", "path", "url", "review", "source_grade", "independence_group", "sha256"],
             "path_rule": "\"path\" must point to a specific archived file (never a directory or trailing '/').",
             "review_rule": "\"review\": \"<string>\" (optional plain string only; never a dict, list, or null).",
+            "independence_group_rule": "\"independence_group\": optional token shared by copies, mirrors, indexes, and transcripts of one originating record (never '?', 'unknown', or 'n/a').",
             "alias_rule": "To reference a newly added source (id='auto') elsewhere in the same patch (update_people.add_sources, events[].source, relationships[].sources), declare \"alias\": \"<token>\" on the add_sources item and use \"<token>\" in those references.",
             "valid_source_grades": sorted(VALID_SOURCE_GRADES),
             "canonical_types": sorted(CANONICAL_SOURCE_TYPES),
         },
         "update_sources": {
             "required": ["id"],
-            "optional": ["title", "review", "source_grade", "notes", "url", "date"],
+            "optional": ["title", "review", "source_grade", "independence_group", "sha256", "notes", "url", "date"],
             "review_rule": "\"review\": \"<string>\" (optional plain string only; never a dict, list, or null).",
             "valid_source_grades": sorted(VALID_SOURCE_GRADES),
         },
@@ -750,6 +752,11 @@ def _apply_patch(
                 f"Source {sid} invalid source_grade '{src['source_grade']}' "
                 f"(allowed: {', '.join(sorted(VALID_SOURCE_GRADES))})"
             )
+        if is_placeholder_independence_group(src.get("independence_group")):
+            raise ValueError(
+                f"Source {sid} uses placeholder independence_group {src.get('independence_group')!r}; "
+                "omit it or provide a concrete originating-record group token"
+            )
         _validate_source_review(sid, src)
         if strict_types and src["type"] not in CANONICAL_SOURCE_TYPES:
             suggestions = suggest_canonical_source_types(str(src["type"]))
@@ -796,13 +803,17 @@ def _apply_patch(
                 f"Source {sid} invalid source_grade '{raw_upd['source_grade']}' "
                 f"(allowed: {', '.join(sorted(VALID_SOURCE_GRADES))})"
             )
+        if is_placeholder_independence_group(raw_upd.get("independence_group")):
+            raise ValueError(
+                f"Source {sid} uses placeholder independence_group {raw_upd.get('independence_group')!r}"
+            )
         _validate_source_path(sid, raw_upd, root)
         if "path" in raw_upd:
             raise ValueError("Cannot change source path via update_sources")
         _validate_source_review(sid, raw_upd)
         if "title" in raw_upd and (not isinstance(raw_upd["title"], str) or not raw_upd["title"].strip()):
             raise ValueError(f"Source {sid} title must be a non-empty string")
-        for field in ("title", "review", "source_grade", "notes", "url", "date"):
+        for field in ("title", "review", "source_grade", "independence_group", "sha256", "notes", "url", "date"):
             if field in raw_upd:
                 target_src[field] = raw_upd[field]
         summary["updated_sources"].append(sid)

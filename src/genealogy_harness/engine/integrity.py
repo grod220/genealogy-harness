@@ -18,7 +18,7 @@ UPDATE_KEYS = {
                       "add_sources", "replace_sources", "events", "add_aliases", "remove_aliases", "add_events"},
     "update_relationships": {"type", "parent", "child", "person1", "person2", "note", "append_note", "status",
                              "basis", "parent_kind", "sibling_kind", "add_sources", "replace_sources"},
-    "update_sources": {"id", "path", "title", "review", "source_grade", "notes", "url", "date"},
+    "update_sources": {"id", "path", "title", "review", "source_grade", "independence_group", "sha256", "notes", "url", "date"},
     # Prose and provenance only. A coverage CLAIM - status, years, series, repository,
     # locality, names_checked, evidence_level - is never editable after integration,
     # because loosening one after the fact is how an unread band becomes an

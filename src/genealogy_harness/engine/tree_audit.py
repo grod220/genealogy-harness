@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 from collections import defaultdict, deque
 from dataclasses import asdict, dataclass
+from datetime import date as _date
 from difflib import SequenceMatcher
 from functools import lru_cache
 import json
@@ -23,9 +24,12 @@ try:
         PARISH_TRANSCRIPTION_MIN_YEAR,
         VALID_BASIS_SET,
         VALID_STATUS_SET,
+        analyze_independence_groups,
         classify_secondary_basis,
         is_heraldic_visitation_source,
+        is_placeholder_independence_group,
         is_secondary_compilation_source,
+        normalize_independence_group,
     )
 except ImportError:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -34,9 +38,12 @@ except ImportError:
         PARISH_TRANSCRIPTION_MIN_YEAR,
         VALID_BASIS_SET,
         VALID_STATUS_SET,
+        analyze_independence_groups,
         classify_secondary_basis,
         is_heraldic_visitation_source,
+        is_placeholder_independence_group,
         is_secondary_compilation_source,
+        normalize_independence_group,
     )
 
 from genealogy_harness import config as _gh_cfg  # noqa: E402
@@ -493,6 +500,143 @@ def infer_sex(person: dict) -> str | None:
     if given.endswith("o"):
         return "M"
     return None
+
+
+_EXACT_ISO_DATE_RE = re.compile(r"^(\d{4})-(\d{2})-(\d{2})$")
+_EXACT_DMY_DATE_RE = re.compile(
+    r"^(\d{1,2})\s+([A-Za-z]{3,9})\.?\s+(\d{4})(?:\s*(?:\(?(?:O\.?S\.?|Julian|JUL)\)?))?$",
+    re.I,
+)
+_MONTH_MAP: dict[str, int] = {
+    "jan": 1, "feb": 2, "mar": 3, "apr": 4, "may": 5, "jun": 6,
+    "jul": 7, "aug": 8, "sep": 9, "oct": 10, "nov": 11, "dec": 12,
+}
+_JULIAN_HINT_RE = re.compile(r"\b(?:julian|o\.?s\.?|old\s+style|@?\#d?julian@?)\b", re.I)
+_STATED_AGE_RE = re.compile(
+    r"\b(?:aged?|age\s+at\s+death|aet\.?|æt\.?)\s*[:=]?\s*(\d{1,3})"
+    r"(?!\s*(?:days?|weeks?|months?|mos?\.?\b|hours?|hrs?\.?\b|giorn[io]|mes[ei]|settiman[ae]|tag(?:e|en)?|monat(?:e|en)?|wochen?|jours?|mois|d[ií]as?|meses?))"
+    r"(?:\s*(?:y(?:ea)?rs?|y\b|jahre?|anni|ans|años|lat))?\b",
+    re.I,
+)
+_NON_OWN_PROBATE_RE = re.compile(
+    r"\b(?:adm(?:in(?:istrat(?:or|rix))?|\.?r)|execut(?:or|rix)|co-obligor|surety|witness|heir|beneficiary|"
+    r"guardian|named\s+in|father'?s|mother(?:-in-law)?'?s|husband'?s|wife'?s|brother'?s|sister'?s|son'?s|daughter'?s|"
+    r"will\s+(?:written|dated|signed|made)|wrote\s+(?:his|her)\s+will)\b",
+    re.I,
+)
+_MOJIBAKE_RE = re.compile(r"\ufffd|Ã[\x80-\xbf]|Â[\x80-\xbf]|Ð[\x80-\xbf]|Ñ[\x80-\xbf]|â€[™œ”–—]")
+_MIXED_SCRIPT_WORD_RE = re.compile(r"[A-Za-zÀ-ÖØ-öø-ɏ][А-Яа-яЁёѣієїѳґ]|[А-Яа-яЁёѣієїѳґ][A-Za-zÀ-ÖØ-öø-ɏ]")
+_TYPO_YEAR_RE = re.compile(r"\b(?:1[5-9]|20)\d[Oo]\b|\b(?:1[5-9]|20)\d{3}\b|\b(?:1[5-9]|20)\s+\d{2}\b")
+_SPREADSHEET_ERR_RE = re.compile(r"(?:^|[\s,(])(?:#NAME\?|#REF!|#VALUE!|#DIV/0!|#N/A|#NUM!)(?:$|[\s,)])")
+_LATE_BURIAL_MAX_DAYS = 60
+_MAX_LIVING_EVENT_SPAN = 105
+_MIN_SIBLING_GESTATION_DAYS = 210
+_MAX_TWIN_DAYS = 2
+_JULIAN_TOLERANCE_DAYS = 14
+
+
+def parse_exact_date(date_str: str | None) -> tuple[_date, bool] | None:
+    """Parse an exact calendar date `(datetime.date, is_julian)` when day/month/year are explicit."""
+    if not date_str:
+        return None
+    raw = str(date_str).strip()
+    is_julian = bool(_JULIAN_HINT_RE.search(raw))
+    cleaned = _JULIAN_HINT_RE.sub("", raw).strip(" ()[]")
+    m_iso = _EXACT_ISO_DATE_RE.match(cleaned)
+    if m_iso:
+        try:
+            return _date(int(m_iso.group(1)), int(m_iso.group(2)), int(m_iso.group(3))), is_julian
+        except ValueError:
+            return None
+    m_dmy = _EXACT_DMY_DATE_RE.match(cleaned)
+    if m_dmy:
+        mon = _MONTH_MAP.get(m_dmy.group(2).lower()[:3])
+        if mon:
+            try:
+                return _date(int(m_dmy.group(3)), mon, int(m_dmy.group(1))), is_julian
+            except ValueError:
+                return None
+    return None
+
+
+def _exact_event_date(person: dict, types: tuple[str, ...]) -> tuple[_date, bool] | None:
+    for ev_type in types:
+        for ev in person.get("events", []):
+            if ev.get("type") == ev_type:
+                parsed = parse_exact_date(ev.get("date"))
+                if parsed:
+                    return parsed
+    return None
+
+
+def audit_independence_groups(
+    tree: dict,
+    sources_by_id: dict[str, dict],
+) -> list[AuditIssue]:
+    """Check sources.json and verified links/events for copy-chain inflation and SHA-256 group conflicts."""
+    issues: list[AuditIssue] = []
+    if not sources_by_id:
+        return issues
+
+    sha_groups: dict[str, tuple[str, str]] = {}
+    for sid, src in sorted(sources_by_id.items()):
+        raw_ig = src.get("independence_group")
+        if is_placeholder_independence_group(raw_ig):
+            issues.append(
+                AuditIssue(
+                    severity="WARNING",
+                    code="INDEPENDENCE_PLACEHOLDER",
+                    person_ids=(),
+                    message=f"Source {sid} uses placeholder independence_group {raw_ig!r}; remove or assign a real originating-record group",
+                )
+            )
+        norm_ig = normalize_independence_group(raw_ig)
+        sha = str(src.get("sha256") or "").strip().lower()
+        if norm_ig and len(sha) == 64 and all(c in "0123456789abcdef" for c in sha):
+            prev = sha_groups.get(sha)
+            if prev is not None and prev[0] != norm_ig:
+                issues.append(
+                    AuditIssue(
+                        severity="WARNING",
+                        code="INDEPENDENCE_SHA256_CONFLICT",
+                        person_ids=(),
+                        message=(
+                            f"Sources {prev[1]} (group={prev[0]!r}) and {sid} (group={norm_ig!r}) share identical "
+                            f"sha256 {sha[:12]}... — verify entry numbers before treating them as independent chains"
+                        ),
+                    )
+                )
+            else:
+                sha_groups[sha] = (norm_ig, sid)
+
+    for r in tree.get("relationships", []):
+        if str(r.get("status") or "").strip().lower() != "verified":
+            continue
+        sids = [str(s) for s in (r.get("sources") or []) if s]
+        if not sids and r.get("source"):
+            sids = [str(r["source"])]
+        if len(sids) < 2:
+            continue
+        res = analyze_independence_groups(sids, sources_by_id)
+        if res["collapsed_copies"]:
+            only_chain = next(iter(res["chains"]))
+            pids = tuple(
+                str(x)
+                for x in ((r.get("parent"), r.get("child")) if r.get("type") == "parent" else (r.get("person1"), r.get("person2")))
+                if x
+            )
+            issues.append(
+                AuditIssue(
+                    severity="WARNING",
+                    code="COPY_CHAIN_INFLATION",
+                    person_ids=pids,
+                    message=(
+                        f"Verified relationship {' -> '.join(pids)} cites {res['source_count']} sources ({sids}) "
+                        f"that collapse to 1 independence_group ({only_chain})"
+                    ),
+                )
+            )
+    return issues
 
 
 def parse_year(date_str: str | None) -> ParsedYear | None:
@@ -1095,14 +1239,47 @@ def audit_tree(
             )
         )
 
-    # 2. Individual lifespan & event chronology checks
+    # 2. Individual lifespan, event chronology, biological & corruption checks
     births: dict[str, ParsedYear | None] = {}
     deaths: dict[str, ParsedYear | None] = {}
+    exact_births: dict[str, tuple[_date, bool] | None] = {}
     for pid, p in people_by_id.items():
         b = best_event_year(p, ("birth", "baptism"))
         d = best_event_year(p, ("death", "burial"))
         births[pid] = b
         deaths[pid] = d
+        exact_births[pid] = _exact_event_date(p, ("birth",))
+
+        # Data corruption: mojibake, mixed Latin/Cyrillic script in name, spreadsheet errors
+        pname = str(p.get("name") or "")
+        if _MOJIBAKE_RE.search(pname):
+            issues.append(
+                AuditIssue(
+                    severity="WARNING",
+                    code="MOJIBAKE_TEXT",
+                    person_ids=(pid,),
+                    message=f"{pname} ({pid}): name appears to contain mojibake / damaged encoding",
+                )
+            )
+        if _MIXED_SCRIPT_WORD_RE.search(pname):
+            issues.append(
+                AuditIssue(
+                    severity="WARNING",
+                    code="MIXED_SCRIPT_NAME",
+                    person_ids=(pid,),
+                    message=f"{pname} ({pid}): name mixes Latin and Cyrillic letters inside one word",
+                )
+            )
+        if _SPREADSHEET_ERR_RE.search(pname):
+            issues.append(
+                AuditIssue(
+                    severity="WARNING",
+                    code="SPREADSHEET_ERROR_VALUE",
+                    person_ids=(pid,),
+                    message=f"{pname} ({pid}): name contains a spreadsheet error token",
+                )
+            )
+
         if b and d and b.qualifier != "after" and d.qualifier != "before":
             if d.year < b.year and not (b.approx and d.approx and (b.year - d.year) <= 2):
                 issues.append(
@@ -1122,29 +1299,141 @@ def audit_tree(
                         message=f"{p.get('name')} ({pid}): lifespan {d.year - b.year}y ({b.year}..{d.year})",
                     )
                 )
+
+        exact_death = _exact_event_date(p, ("death",))
+        exact_burial = _exact_event_date(p, ("burial",))
+        if exact_death and exact_burial:
+            delta_days = (exact_burial[0] - exact_death[0]).days
+            tol = _JULIAN_TOLERANCE_DAYS if (exact_death[1] or exact_burial[1]) else 0
+            if delta_days > _LATE_BURIAL_MAX_DAYS + tol:
+                issues.append(
+                    AuditIssue(
+                        severity="WARNING",
+                        code="LATE_BURIAL",
+                        person_ids=(pid,),
+                        message=f"{p.get('name')} ({pid}): burial {exact_burial[0]} is {delta_days} days after death {exact_death[0]}",
+                    )
+                )
+
         for ev in p.get("events", []):
-            if ev.get("type") == "marriage":
-                my = parse_year(ev.get("date"))
-                if my and b and my.qualifier == "exact" and b.qualifier == "exact":
-                    age = my.year - b.year
+            ev_type = str(ev.get("type") or "").strip().lower()
+            raw_date = str(ev.get("date") or "")
+            raw_place = str(ev.get("place") or "")
+            raw_note = str(ev.get("note") or "")
+
+            if raw_date and _TYPO_YEAR_RE.search(raw_date):
+                issues.append(
+                    AuditIssue(
+                        severity="WARNING",
+                        code="TYPO_YEAR",
+                        person_ids=(pid,),
+                        message=f"{p.get('name')} ({pid}): event {ev_type} has suspicious year syntax {raw_date!r}",
+                    )
+                )
+            for fld_name, fld_val in (("date", raw_date), ("place", raw_place)):
+                if fld_val and _SPREADSHEET_ERR_RE.search(fld_val):
+                    issues.append(
+                        AuditIssue(
+                            severity="WARNING",
+                            code="SPREADSHEET_ERROR_VALUE",
+                            person_ids=(pid,),
+                            message=f"{p.get('name')} ({pid}): event {ev_type} {fld_name} contains spreadsheet error {fld_val!r}",
+                        )
+                    )
+                if fld_val and _MOJIBAKE_RE.search(fld_val):
+                    issues.append(
+                        AuditIssue(
+                            severity="WARNING",
+                            code="MOJIBAKE_TEXT",
+                            person_ids=(pid,),
+                            message=f"{p.get('name')} ({pid}): event {ev_type} {fld_name} appears to contain mojibake",
+                        )
+                    )
+
+            ev_y = parse_year(raw_date)
+            if ev_type == "marriage":
+                if ev_y and b and ev_y.qualifier == "exact" and b.qualifier == "exact":
+                    age = ev_y.year - b.year
                     if age < MIN_MARRIAGE_AGE:
                         issues.append(
                             AuditIssue(
                                 severity="WARNING",
                                 code="YOUNG_MARRIAGE",
                                 person_ids=(pid,),
-                                message=f"{p.get('name')} ({pid}): marriage {my.year} at age {age}",
+                                message=f"{p.get('name')} ({pid}): marriage {ev_y.year} at age {age}",
                             )
                         )
-                if my and d and my.qualifier == "exact" and d.qualifier == "exact" and my.year > d.year:
+                if ev_y and d and ev_y.qualifier == "exact" and d.qualifier == "exact" and ev_y.year > d.year:
                     issues.append(
                         AuditIssue(
                             severity="ERROR",
                             code="MARRIAGE_AFTER_DEATH",
                             person_ids=(pid,),
-                            message=f"{p.get('name')} ({pid}): marriage {my.year} after death {d.year}",
+                            message=f"{p.get('name')} ({pid}): marriage {ev_y.year} after death {d.year}",
                         )
                     )
+            elif ev_type == "probate":
+                if (
+                    ev_y
+                    and d
+                    and ev_y.qualifier == "exact"
+                    and d.qualifier == "exact"
+                    and ev_y.year < d.year
+                    and not _NON_OWN_PROBATE_RE.search(raw_note)
+                ):
+                    issues.append(
+                        AuditIssue(
+                            severity="WARNING",
+                            code="PROBATE_BEFORE_DEATH",
+                            person_ids=(pid,),
+                            message=f"{p.get('name')} ({pid}): probate {ev_y.year} precedes death {d.year}",
+                        )
+                    )
+            elif ev_type in {"death", "burial"} and b and ev_y and not b.approx and not ev_y.approx:
+                stated_age_raw = ev.get("age")
+                age_val: int | None = None
+                if isinstance(stated_age_raw, int):
+                    age_val = stated_age_raw
+                elif isinstance(stated_age_raw, str) and stated_age_raw.strip().isdigit():
+                    age_val = int(stated_age_raw.strip())
+                else:
+                    am = _STATED_AGE_RE.search(raw_note)
+                    if am:
+                        age_val = int(am.group(1))
+                if age_val is not None and 0 <= age_val <= 120:
+                    calc_age = ev_y.year - b.year
+                    if abs(calc_age - age_val) > 3:
+                        issues.append(
+                            AuditIssue(
+                                severity="WARNING",
+                                code="AGE_AT_DEATH_MISMATCH",
+                                person_ids=(pid,),
+                                message=(
+                                    f"{p.get('name')} ({pid}): stated age {age_val} at {ev_type} ({ev_y.year}) "
+                                    f"disagrees with birth {b.year} (implied age {calc_age})"
+                                ),
+                            )
+                        )
+            if (
+                ev_type not in {"probate", "burial", "cremation", "memorial", "posthumous"}
+                and ev_y
+                and b
+                and d is None
+                and ev_y.qualifier == "exact"
+                and b.qualifier == "exact"
+                and (ev_y.year - b.year) > _MAX_LIVING_EVENT_SPAN
+            ):
+                issues.append(
+                    AuditIssue(
+                        severity="WARNING",
+                        code="EVENT_OVER_MAX_LIFESPAN",
+                        person_ids=(pid,),
+                        message=(
+                            f"{p.get('name')} ({pid}): event {ev_type} ({ev_y.year}) is "
+                            f"{ev_y.year - b.year}y after birth ({b.year}) with no recorded death"
+                        ),
+                    )
+                )
 
     # 3. Parent-child chronological bounds
     schema_v = int(data.get("schema_version", 1) or 1)
@@ -1260,6 +1549,63 @@ def audit_tree(
                         )
                     )
 
+    # 3a. Sibling gestation spacing (same biological mother: 3..209 days apart) & close-kin spouse checks
+    bio_parents_for_checks = biological_parent_map(parent_rels)
+    mother_children: dict[str, list[tuple[str, _date, bool]]] = defaultdict(list)
+    for ch, bpars in bio_parents_for_checks.items():
+        eb = exact_births.get(ch)
+        if not eb:
+            continue
+        for par in bpars:
+            if infer_sex(people_by_id[par]) == "F":
+                mother_children[par].append((ch, eb[0], eb[1]))
+    for mother_id, kids in mother_children.items():
+        kids_sorted = sorted(kids, key=lambda x: x[1])
+        for (c1, d1, j1), (c2, d2, j2) in zip(kids_sorted, kids_sorted[1:]):
+            gap = (d2 - d1).days
+            tol = _JULIAN_TOLERANCE_DAYS if (j1 or j2) else 0
+            if (_MAX_TWIN_DAYS + tol) < gap < (_MIN_SIBLING_GESTATION_DAYS - tol):
+                issues.append(
+                    AuditIssue(
+                        severity="WARNING",
+                        code="SIBLING_SPACING_IMPLAUSIBLE",
+                        person_ids=(mother_id, c1, c2),
+                        message=(
+                            f"Children {people_by_id[c1].get('name')} ({c1}, {d1}) and "
+                            f"{people_by_id[c2].get('name')} ({c2}, {d2}) of {people_by_id[mother_id].get('name')} "
+                            f"({mother_id}) are born {gap} days apart (expected twins <=2d or >=210d)"
+                        ),
+                    )
+                )
+
+    seen_spouse_pairs: set[tuple[str, str]] = set()
+    for p1, sp_set in spouses_of.items():
+        for p2 in sp_set:
+            pair = (p1, p2) if p1 < p2 else (p2, p1)
+            if pair in seen_spouse_pairs:
+                continue
+            seen_spouse_pairs.add(pair)
+            p1_pars = set(bio_parents_for_checks.get(p1, ()))
+            p2_pars = set(bio_parents_for_checks.get(p2, ()))
+            if p1 in p2_pars or p2 in p1_pars:
+                issues.append(
+                    AuditIssue(
+                        severity="WARNING",
+                        code="CLOSE_KIN_SPOUSE",
+                        person_ids=pair,
+                        message=f"Spouses {people_by_id[p1].get('name')} ({p1}) and {people_by_id[p2].get('name')} ({p2}) have a biological parent-child link",
+                    )
+                )
+            elif p1_pars and p2_pars and (p1_pars & p2_pars):
+                issues.append(
+                    AuditIssue(
+                        severity="WARNING",
+                        code="CLOSE_KIN_SPOUSE",
+                        person_ids=pair,
+                        message=f"Spouses {people_by_id[p1].get('name')} ({p1}) and {people_by_id[p2].get('name')} ({p2}) share biological parent(s) {sorted(p1_pars & p2_pars)}",
+                    )
+                )
+
     # 3b. Site occupations source-link parity with site/check.py (catches dropped sources on dry-run)
     proj_root = (
         Path(archive_root).resolve()
@@ -1346,6 +1692,7 @@ def audit_tree(
         sdata = json.loads(resolved_sources.read_text(encoding="utf-8"))
         sources_by_id = {s["id"]: s for s in sdata.get("sources", [])}
     epistemic_integrity = _audit_epistemic_integrity_data(data, sources_by_id)
+    issues.extend(audit_independence_groups(data, sources_by_id))
 
     errors = [i for i in issues if i.severity == "ERROR"]
     warnings = [i for i in issues if i.severity == "WARNING"]

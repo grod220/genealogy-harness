@@ -34,6 +34,9 @@ SECRET_RULES = frozenset({
     "slack_token",
     "bearer_token",
     "private_key_block",
+    "url_embedded_credentials",
+    "url_auth_query_param",
+    "dna_kit_identifier",
 })
 
 _SAFE_EMAIL_DOMAINS = (
@@ -61,6 +64,21 @@ BUILTIN_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("slack_token", re.compile(r"\bxox[baprs]-[0-9A-Za-z-]{10,}\b")),
     ("bearer_token", re.compile(r"\bBearer\s+[A-Za-z0-9._~+/-]{24,}={0,2}\b")),
     ("private_key_block", re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----")),
+    ("url_embedded_credentials", re.compile(r"https?://[^/\s:@]{2,64}:[^/\s@]{4,128}@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")),
+    (
+        "url_auth_query_param",
+        re.compile(
+            r"https?://[^\s\"'<>]*[?&](?:access_token|id_token|api_key|apikey|auth_token|session_?id|x-amz-signature|sig|token)=[A-Za-z0-9._~%-]{12,}",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "dna_kit_identifier",
+        re.compile(
+            r"\b(?:gedmatch(?:\s+kit)?|dna\s+kit(?:\s+(?:id|no\.?|number))?|ftdna\s+kit)\s*[:=#]?\s*[A-Z]{1,3}\d{5,9}\b",
+            re.IGNORECASE,
+        ),
+    ),
 )
 
 # Common English/code words excluded when auto-exporting a private denylist from a family tree

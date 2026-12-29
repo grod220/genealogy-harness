@@ -733,9 +733,27 @@ def inspect_contribution(run_dir, *, validate_patch=False):
                 patch = json.loads(delta_path.read_text(encoding="utf-8"))
             except (OSError, ValueError):
                 continue
+            from genealogy_harness.engine import epistemic as _epistemic
             from genealogy_harness.engine import tree_patch as _tp
+            staged_sources_by_key: dict[str, dict] = {}
+            if (ROOT / "family/sources.json").is_file():
+                try:
+                    for _s in json.loads((ROOT / "family/sources.json").read_text(encoding="utf-8")).get("sources", []):
+                        if isinstance(_s, dict) and _s.get("id"):
+                            staged_sources_by_key[str(_s["id"])] = _s
+                except (OSError, ValueError):
+                    pass
             for src_idx, src_row in enumerate(patch.get("add_sources", []) or []):
                 if isinstance(src_row, dict):
+                    if src_row.get("id") and str(src_row["id"]) != "auto":
+                        staged_sources_by_key[str(src_row["id"])] = src_row
+                    if src_row.get("alias"):
+                        staged_sources_by_key[str(src_row["alias"])] = src_row
+                    if _epistemic.is_placeholder_independence_group(src_row.get("independence_group")):
+                        issues.append(
+                            f"{delta_path.name}: add_sources[{src_idx}] uses placeholder independence_group "
+                            f"{src_row.get('independence_group')!r}; omit it or assign a concrete originating-record group token"
+                        )
                     if "grade" in src_row and "source_grade" not in src_row:
                         issues.append(
                             f"{delta_path.name}: add_sources uses unsupported key 'grade'; "
@@ -756,6 +774,32 @@ def inspect_contribution(run_dir, *, validate_patch=False):
                             issues.append(
                                 f"{delta_path.name}: add_sources path does not exist on disk: '{raw_path}' "
                                 "(verify exact filename registered by private_evidence.py)"
+                            )
+            for upd_idx, upd_src in enumerate(patch.get("update_sources", []) or []):
+                if isinstance(upd_src, dict):
+                    if _epistemic.is_placeholder_independence_group(upd_src.get("independence_group")):
+                        issues.append(
+                            f"{delta_path.name}: update_sources[{upd_idx}] uses placeholder independence_group "
+                            f"{upd_src.get('independence_group')!r}"
+                        )
+                    if upd_src.get("id") and str(upd_src["id"]) in staged_sources_by_key:
+                        merged_src = dict(staged_sources_by_key[str(upd_src["id"])])
+                        merged_src.update(upd_src)
+                        staged_sources_by_key[str(upd_src["id"])] = merged_src
+            for rel_key in ("add_relationships", "update_relationships"):
+                for rel_idx, rel_row in enumerate(patch.get(rel_key, []) or []):
+                    if not isinstance(rel_row, dict):
+                        continue
+                    if str(rel_row.get("status") or "").strip().lower() != "verified":
+                        continue
+                    rel_sids = [str(s) for s in (rel_row.get("sources") or rel_row.get("add_sources") or []) if s]
+                    if len(rel_sids) >= 2:
+                        ig_res = _epistemic.analyze_independence_groups(rel_sids, staged_sources_by_key)
+                        if ig_res["collapsed_copies"]:
+                            only_chain = next(iter(ig_res["chains"]))
+                            warnings.append(
+                                f"{delta_path.name}: {rel_key}[{rel_idx}] marked 'verified' cites {ig_res['source_count']} "
+                                f"sources that collapse to 1 independence_group ({only_chain}); copies/mirrors count once"
                             )
             for c_row in patch.get("add_ceilings", []) or []:
                 if isinstance(c_row, dict) and c_row.get("person_id"):
