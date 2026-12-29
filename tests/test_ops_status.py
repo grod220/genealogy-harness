@@ -797,6 +797,110 @@ class OpsStatusEngineTests(unittest.TestCase):
             srv.server_close()
             th.join(timeout=2)
 
+    def test_worker_registry_lifecycle_and_person_to_line_resolution(self) -> None:
+        (self.root / "archive.config.json").write_text(
+            json.dumps(
+                {
+                    "archive": {"title": "Test Archive"},
+                    "perspectives": [{"id": "perspA", "label": "Alpha"}, {"id": "perspB", "label": "Beta"}],
+                    "secondary_roots": [
+                        {
+                            "id": "secLine1",
+                            "root_id": "secRoot1",
+                            "name": "SecLine",
+                            "family_group_label": "Sec Group",
+                            "lineage_type": "step_family",
+                        }
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        (self.root / ".cache/run-summaries/r1.json").write_text(
+            json.dumps(
+                {
+                    "current": {
+                        "captured_utc": self.now.isoformat(timespec="seconds"),
+                        "bio_ggps": [
+                            {"id": "branchAlpha", "name": "Branch Alpha", "short_name": "Branch Alpha", "side": "perspB"}
+                        ],
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        (self.root / "family/tree.json").write_text(
+            json.dumps(
+                {
+                    "root": "perspB",
+                    "people": [
+                        {"id": "branchAlpha", "name": "Branch Alpha"},
+                        {"id": "ancestorLeaf", "name": "Ancestor Leaf"},
+                        {"id": "secRoot1", "name": "Sec Root"},
+                        {"id": "secAncestor", "name": "Sec Ancestor"},
+                    ],
+                    "relationships": [
+                        {"child": "branchAlpha", "parent": "ancestorLeaf", "type": "parent", "status": "verified"},
+                        {"child": "secRoot1", "parent": "secAncestor", "type": "parent", "status": "verified"},
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        ac_pwr = {"supported": True, "on_ac": True, "battery_pct": 100, "charging": False, "warning": None}
+        with (
+            mock.patch.object(session_guard, "power_status", return_value=ac_pwr),
+            mock.patch.object(session_guard, "_pid_is_alive", side_effect=lambda p: p == 11111),
+        ):
+            ops_status.register_worker(
+                "claude-w1",
+                archive_root=self.root,
+                provider="claude",
+                model="claude-sonnet",
+                role="workhorse",
+                plane=2,
+                task="Ceiling closure sweep",
+                person_id="ancestorLeaf",
+                pid=11111,
+                now=self.now - timedelta(minutes=3),
+            )
+            ops_status.register_worker(
+                "codex-dead",
+                archive_root=self.root,
+                provider="codex",
+                model="codex-sol",
+                role="verifier",
+                plane=4,
+                task="Dead verifier",
+                person_id="secAncestor",
+                pid=22222,
+                now=self.now - timedelta(minutes=5),
+            )
+            # Recent contribution directory for secondary line
+            cdir = self.root / "research/contributions/run-w1-codex-secAncestor"
+            cdir.mkdir(parents=True, exist_ok=True)
+            (cdir / "report.md").write_text("# Report\n", encoding="utf-8")
+
+            snap = ops_status.collect_status(self.root, now=self.now)
+
+        fleet = snap["fleet"]
+        self.assertEqual(fleet["running_count"], 1)
+        thr = fleet["threads"][0]
+        self.assertEqual(thr["worker_id"], "claude-w1")
+        self.assertEqual(thr["person_name"], "Ancestor Leaf")
+        self.assertEqual(thr["line_id"], "branchAlpha")
+        self.assertEqual(thr["line_label"], "Branch Alpha")
+        self.assertEqual(thr["side_label"], "Beta")
+        self.assertEqual(thr["kinship"], "biological")
+        self.assertTrue(any(r["line_id"] == "secLine1" and r["kinship"] == "step_family" for r in fleet["recent_35m"]))
+
+        # Finish live worker -> moves to recent_35m and running_count drops to 0
+        ops_status.finish_worker("claude-w1", archive_root=self.root, status="done", now=self.now)
+        with mock.patch.object(session_guard, "power_status", return_value=ac_pwr):
+            snap2 = ops_status.collect_status(self.root, now=self.now)
+        self.assertEqual(snap2["fleet"]["running_count"], 0)
+        self.assertTrue(any(r["id"] == "claude-w1" and r["stage"] == "done" for r in snap2["fleet"]["recent_35m"]))
+
 
 if __name__ == "__main__":
     unittest.main()

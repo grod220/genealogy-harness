@@ -35,7 +35,14 @@ from genealogy_harness.config import (
     parse_subscription_expiry as _parse_subscription_expiry,
     resolve_archive_root as _resolve_archive_root,
 )
-from genealogy_harness.engine import blackboard, check_contribution, ops_status_viz, portal_status, session_guard
+from genealogy_harness.engine import blackboard, check_contribution, ops_status_fleet, ops_status_viz, portal_status, session_guard
+
+register_worker = ops_status_fleet.register_worker
+update_worker = ops_status_fleet.update_worker
+finish_worker = ops_status_fleet.finish_worker
+try_register_worker = ops_status_fleet.try_register_worker
+try_update_worker = ops_status_fleet.try_update_worker
+try_finish_worker = ops_status_fleet.try_finish_worker
 from genealogy_harness.filelock import exclusive_lock as _exclusive_lock
 
 DEFAULT_HOST = "127.0.0.1"
@@ -423,6 +430,8 @@ class OpsStatusCollector:
         self._vel_cache: tuple[tuple[int, int] | None, dict[str, Any]] = (None, {})
         self._summary_index_cache: tuple[tuple[int, int, int], dict[str, Path], list[dict[str, Any]]] = ((0, 0, 0), {}, [])
         self._viz_cache: tuple[str, dict[str, Any]] = ("", {})
+        self._person_resolver = ops_status_fleet.PersonLineResolver(self.archive_root)
+        self._proc_cache: tuple[float, tuple[list[dict[str, Any]], list[dict[str, Any]]]] = (0.0, ([], []))
 
     def _trigger_bg_refresh(self, key: str, fn: Any) -> None:
         with self._lock:
@@ -744,6 +753,16 @@ class OpsStatusCollector:
             self._summary_index_cache = (dsig, summary_paths, available_runs)
         return dict(summary_paths), [dict(x) for x in available_runs]
 
+    def _get_live_processes(self, now_ts: float, ttl_sec: float = 5.0) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        with self._lock:
+            ts, cached = self._proc_cache
+        if ts > 0.0 and (now_ts - ts) < ttl_sec:
+            return cached
+        res = ops_status_fleet.scan_live_processes(self.archive_root)
+        with self._lock:
+            self._proc_cache = (now_ts, res)
+        return res
+
     def collect_viz(self, *, now: datetime | None = None) -> dict[str, Any]:
         """Return the mtime-cached read-only JSON payload for `/api/viz`."""
         now_dt = now or datetime.now(timezone.utc)
@@ -798,6 +817,7 @@ class OpsStatusCollector:
         sources_meta: list[dict[str, Any]] = []
 
         # 0. Archive metadata + local portal config
+        arch_cfg: dict[str, Any] = {}
         configured_perspectives: list[dict[str, Any]] = []
         try:
             arch_cfg = _load_archive_config(self.archive_root)
@@ -1388,11 +1408,22 @@ class OpsStatusCollector:
                 banner_subline = "Priority portals are healthy or in automatic cooldown."
 
         viz_ver = ops_status_viz.compute_viz_version(self.archive_root, self._readonly_blackboard_candidates())
+        fleet_out = ops_status_fleet.collect_live_fleet(
+            self.archive_root,
+            now_dt=now_dt,
+            arch_cfg=arch_cfg,
+            portals_out=portals_out,
+            active_leases_out=active_leases_out,
+            active_run_id=active_run_id,
+            resolver=self._person_resolver,
+            live_procs=self._get_live_processes(now_ts),
+        )
 
         return {
             "generated_utc": now_dt.isoformat(timespec="seconds"),
             "viz_version": viz_ver,
             "archive_title": arch_title,
+            "fleet": fleet_out,
             "banner": {
                 "state": banner_state,
                 "headline": banner_headline,
@@ -1752,7 +1783,66 @@ def main(argv: list[str] | None = None) -> int:
     hb.add_argument("--root", type=Path, default=None)
     hb.add_argument("--json", action="store_true")
 
+    wk = sub.add_parser("worker", help="Register, update, finish, or list live worker threads in `.cache/ops-workers.json`")
+    wk.add_argument("action", choices=["start", "update", "end", "list"])
+    wk.add_argument("--id", dest="worker_id", default="")
+    wk.add_argument("--provider", default="unknown")
+    wk.add_argument("--model", default="")
+    wk.add_argument("--role", default="")
+    wk.add_argument("--plane", type=int, default=None)
+    wk.add_argument("--task", default="")
+    wk.add_argument("--person-id", default="")
+    wk.add_argument("--portal", default="")
+    wk.add_argument("--run-id", default="")
+    wk.add_argument("--pid", type=int, default=None)
+    wk.add_argument("--status", default="done")
+    wk.add_argument("--summary", default="")
+    wk.add_argument("--ttl-minutes", type=float, default=90.0)
+    wk.add_argument("--root", type=Path, default=None)
+    wk.add_argument("--json", action="store_true")
+
     args = parser.parse_args(raw_argv)
+
+    if args.command == "worker":
+        if args.action == "list":
+            data = ops_status_fleet.read_workers_readonly(args.root)
+            print(json.dumps(data, indent=2, ensure_ascii=False))
+            return 0
+        if args.action == "start":
+            rec = register_worker(
+                args.worker_id,
+                archive_root=args.root,
+                provider=args.provider,
+                model=args.model,
+                role=args.role,
+                plane=args.plane,
+                task=args.task,
+                person_id=args.person_id,
+                portal=args.portal,
+                run_id=args.run_id,
+                pid=args.pid,
+                ttl_minutes=args.ttl_minutes,
+            )
+            print(json.dumps(rec, indent=2, ensure_ascii=False) if args.json else f"Worker started: {rec['worker_id']} ({rec['provider']} P{rec['plane']})")
+            return 0
+        if args.action == "update":
+            rec = update_worker(
+                args.worker_id,
+                archive_root=args.root,
+                task=args.task or None,
+                person_id=args.person_id or None,
+                portal=args.portal or None,
+            )
+            print(json.dumps(rec, indent=2, ensure_ascii=False) if args.json else f"Worker updated: {args.worker_id}")
+            return 0
+        rec = finish_worker(
+            args.worker_id,
+            archive_root=args.root,
+            status=args.status,
+            summary=args.summary,
+        )
+        print(json.dumps(rec, indent=2, ensure_ascii=False) if args.json else f"Worker finished: {args.worker_id} ({args.status})")
+        return 0
 
     if args.command == "heartbeat":
         state = write_heartbeat(

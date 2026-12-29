@@ -485,7 +485,54 @@ details.closed-fold[open] > summary svg.i { transform: rotate(90deg); }
 .disc-item.dimmed { opacity: .32; }
 .disc-glyph { width: 14px; height: 14px; align-self: center; }
 
-/* 4-Plane Compact Strip */
+/* 4-Plane Compact Strip & Live Fleet Roster */
+.fleet-head {
+  display: flex; align-items: center; justify-content: space-between;
+  flex-wrap: wrap; gap: 8px 16px; margin-bottom: 10px;
+}
+.fleet-count {
+  display: inline-flex; align-items: center; gap: 8px;
+  font: 600 18px/1.2 var(--serif);
+}
+.live-pulse {
+  width: 8px; height: 8px; border-radius: 50%; background: var(--sage); flex: none;
+  box-shadow: 0 0 0 3px var(--sage-bg);
+}
+.live-pulse.idle { background: var(--ink-3); box-shadow: none; }
+.f-cols {
+  display: grid; gap: 12px; align-items: center;
+  grid-template-columns: minmax(150px, 1.05fr) minmax(200px, 1.9fr) minmax(170px, 1.25fr) 110px;
+}
+.f-head { font-size: 11.5px; color: var(--ink-3); padding: 4px 6px 6px; border-bottom: 1px solid var(--line-strong); }
+.f-row {
+  padding: 9px 6px; border-bottom: 1px solid var(--line);
+  font-size: 13px; border-radius: 6px;
+}
+.f-row:last-child { border-bottom: 0; }
+.f-agent { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.f-agent-top { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.f-task { min-width: 0; overflow-wrap: anywhere; }
+.f-line { display: flex; flex-direction: column; gap: 2px; min-width: 0; align-items: flex-start; }
+.f-line-btn {
+  display: inline-flex; align-items: center; gap: 5px;
+  padding: 2px 8px; border-radius: 6px; font-size: 12px; font-weight: 500;
+  border: 1px solid var(--line); background: var(--bg-2); color: var(--ink);
+  cursor: pointer; max-width: 100%;
+}
+.f-line-btn.bio { border-style: solid; border-color: color-mix(in srgb, var(--sage) 45%, var(--line)); }
+.f-line-btn.adoptive { border-style: double; border-width: 3px; border-color: var(--adoptive); }
+.f-line-btn.step { border-style: dotted; border-color: var(--brass); }
+@media (hover: hover) { .f-line-btn:hover { border-color: var(--brass); background: var(--brass-bg); } }
+.f-time { text-align: right; font-size: 12.5px; }
+.recent-strip {
+  margin-top: 10px; padding-top: 8px; border-top: 1px solid var(--line);
+}
+.recent-strip > summary {
+  list-style: none; cursor: pointer; font-size: 12.5px; color: var(--ink-2);
+  display: inline-flex; align-items: center; gap: 6px;
+}
+.recent-strip > summary::-webkit-details-marker { display: none; }
+.recent-strip[open] > summary svg.i { transform: rotate(90deg); }
 .planes-grid {
   display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px;
 }
@@ -608,6 +655,8 @@ code { font: .88em var(--mono); background: var(--surface-2); padding: 1px 4px; 
   .metrics-7 { grid-template-columns: repeat(4, minmax(0, 1fr)); }
 }
 @media (max-width: 860px) {
+  .f-cols { grid-template-columns: minmax(130px, 1fr) minmax(150px, 1.6fr) 90px; }
+  .f-cols .f-line { grid-column: 1 / -1; }
   .l-cols { grid-template-columns: minmax(130px, 1.2fr) minmax(130px, 1.8fr) 92px 68px; }
   .l-cols .reach-cell { display: none; }
   .p-head { display: none; }
@@ -615,6 +664,9 @@ code { font: .88em var(--mono); background: var(--surface-2); padding: 1px 4px; 
   .portal .who { grid-column: 1 / -1; }
 }
 @media (max-width: 600px) {
+  .f-head { display: none; }
+  .f-cols { grid-template-columns: minmax(0, 1fr) auto; row-gap: 4px; }
+  .f-cols .f-task { grid-column: 1 / -1; }
   .page { padding: 14px max(14px, env(safe-area-inset-right)) 44px max(14px, env(safe-area-inset-left)); }
   .brand h1 { font-size: 24px; }
   .tabs { width: 100%; justify-content: space-between; }
@@ -1149,16 +1201,87 @@ function renderDiscoveryPanel(disc) {
   </div>`;
 }
 
+function renderLiveFleet(fleet, opts) {
+  const fl = obj(fleet);
+  const threads = list(fl.threads);
+  const recent = list(fl.recent_35m);
+  const daemons = list(fl.daemons);
+  const count = num(fl.running_count) || threads.length;
+  const byProv = obj(fl.by_provider);
+  const showDaemons = Boolean(opts && opts.showDaemons);
+  const provTone = p => p === 'antigravity' ? 'brass' : p === 'claude' ? 'sage' : p === 'codex' ? 'line' : 'line';
+  const kinClass = k => k === 'biological' ? 'bio' : k === 'adoptive_legal' ? 'adoptive' : 'step';
+
+  const provPills = Object.entries(byProv).map(([p, n]) => tag(`${n} ${cap(p)}`, provTone(p)));
+  const renderLineBadge = item => {
+    if (!item.line_label && !item.person_name) return h`<span class="small muted">Cross-line / unscoped</span>`;
+    return h`<div class="f-line">
+      ${item.person_name && h`<span style="font-weight:500;font-size:12.5px;">${item.person_name}</span>`}
+      ${item.line_label ? h`<button type="button" class="f-line-btn ${kinClass(item.kinship)}" data-line-id="${item.line_id || ''}" title="Click to filter page by ${item.line_label}">${item.line_label}${item.side_label ? ' · ' + item.side_label : ''}</button>` : h`<span class="small muted num">${item.person_id}</span>`}
+    </div>`;
+  };
+
+  return h`<section data-key="live-fleet-${showDaemons ? 'ops' : 'today'}">
+    <div class="sec-head">
+      <h2>Active threads &amp; running agents</h2>
+      <div class="right">
+        <span class="fleet-count"><span class="live-pulse ${count > 0 ? '' : 'idle'}" aria-hidden="true"></span><span class="num">${count}</span> ${count === 1 ? 'thread running' : 'threads running'}</span>
+        ${provPills}
+      </div>
+    </div>
+    <div class="panel">
+      ${threads.length > 0 ? h`
+        <div class="f-cols f-head" aria-hidden="true"><span>Agent &amp; model</span><span>Currently doing</span><span>Ancestor &amp; family line</span><span style="text-align:right">Elapsed</span></div>
+        <ul>${threads.map(t => {
+          const dim = state.selectedLine && t.line_id && t.line_id !== state.selectedLine;
+          return h`<li class="f-cols f-row ${dim ? 'dimmed' : ''}" data-key="thr-${t.worker_id}">
+            <div class="f-agent">
+              <div class="f-agent-top">${tag(cap(t.provider || 'agent'), provTone(t.provider))}${tag('P' + (t.plane || 2), 'line')}</div>
+              <span class="small muted num">${[t.model, t.role].filter(Boolean).join(' · ')}</span>
+            </div>
+            <div class="f-task">
+              <strong>${t.task || 'Active research task'}</strong>
+              <div class="small muted">${t.signal || ''}${t.pid ? ' · PID ' + t.pid : ''}${t.expires_in_minutes != null ? ' · lock ' + dur(t.expires_in_minutes) + ' left' : ''}</div>
+            </div>
+            ${renderLineBadge(t)}
+            <div class="f-time num"><strong>${t.elapsed_minutes != null ? dur(t.elapsed_minutes) : 'live'}</strong></div>
+          </li>`;
+        })}</ul>
+      ` : h`<p class="empty">No active worker threads detected right now (between waves or idle). Check recent activity below.</p>`}
+
+      ${recent.length > 0 && h`<details class="recent-strip" data-key="recent-35m-${showDaemons ? 'ops' : 'today'}" ${threads.length === 0 ? 'open' : ''}>
+        <summary>${icon('chev')}<span>Recent thread activity (last 35m · ${recent.length} finished/staged)</span></summary>
+        <ul style="margin-top:6px;">${recent.slice(0, 8).map(r => h`<li class="f-cols f-row" data-key="rec-${r.id}">
+          <div class="f-agent"><div class="f-agent-top">${tag(cap(r.provider || 'agent'), provTone(r.provider))}${tag(r.stage || 'done', r.stage === 'integrated' || r.stage === 'verified' ? 'sage' : 'line')}</div></div>
+          <div class="f-task small num wrap-any">${r.task || r.id}</div>
+          ${renderLineBadge(r)}
+          <div class="f-time small muted num">${r.age_minutes != null ? dur(r.age_minutes) + ' ago' : ''}</div>
+        </li>`)}</ul>
+      </details>`}
+
+      ${showDaemons && daemons.length > 0 && h`<div style="margin-top:10px;padding-top:10px;border-top:1px solid var(--line);display:flex;flex-wrap:wrap;gap:8px;align-items:center;">
+        <span class="small muted">Background support daemons (excluded from thread count):</span>
+        ${daemons.map(d => tag(`${d.name} · ${dur(d.elapsed_minutes)} (${d.detail})`, 'line'))}
+      </div>`}
+    </div>
+  </section>`;
+}
+
 function renderToday(st, vz) {
-  const r = obj(st.run), d = obj(r.deltas), q = obj(r.queue);
+  const r = obj(st.run), d = obj(r.deltas), q = obj(r.queue), fl = obj(st.fleet);
   const phase = String(r.phase || (r.active ? 'research' : 'idle')).toLowerCase();
   const wave = num(r.wave);
   const title = wave !== null && wave > 0 ? 'Wave ' + wave : r.active ? 'Run active' : 'No active run';
   const actAge = num(r.last_activity_age_minutes), hbAge = num(r.heartbeat_age_minutes);
   const portals = list(st.portals);
   const activePortals = portals.filter(p => p.active_session);
-  const leases = list(obj(st.agents).active_leases);
   const qAct = num(q.unintegrated_actionable), qSing = num(q.singletons), qHeld = num(q.held_for_review);
+  const byPlane = obj(fl.by_plane);
+  const p1Cnt = num(byPlane['1']) || activePortals.length;
+  const p2Cnt = num(byPlane['2']) || 0;
+  const p4Cnt = num(byPlane['4']) || 0;
+  const p2Provs = list(fl.threads).filter(t => t.plane === 2).map(t => cap(t.provider));
+  const p4Provs = list(fl.threads).filter(t => t.plane === 4).map(t => cap(t.provider));
 
   const briefLeft = h`<div class="panel" data-key="run-brief">
     <div class="run-title">
@@ -1188,20 +1311,20 @@ function renderToday(st, vz) {
     </div>
     <div class="planes-grid">
       <button type="button" class="plane-box" data-jump="ops">
-        <div class="p-top"><strong>Plane 1 · Portals</strong>${tag(activePortals.length ? activePortals.length + ' active' : 'Idle', activePortals.length ? 'sage' : '')}</div>
+        <div class="p-top"><strong>Plane 1 · Portals</strong>${tag(p1Cnt ? p1Cnt + ' active' : 'Idle', p1Cnt ? 'sage' : '')}</div>
         <p>${activePortals.length ? activePortals.map(p => p.label).join(', ') + ' locked now' : 'No active browser locks right now'}</p>
       </button>
       <button type="button" class="plane-box" data-jump="ops">
-        <div class="p-top"><strong>Plane 2 · CLI workers</strong>${tag(leases.length ? leases.length + ' leased' : 'Quiet', leases.length ? 'brass' : '')}</div>
-        <p>${leases.length ? [...new Set(leases.map(l => cap(l.service)))].join(', ') + ' assigned' : 'No active blackboard leases'}</p>
+        <div class="p-top"><strong>Plane 2 · CLI workers</strong>${tag(p2Cnt ? p2Cnt + ' running' : 'Quiet', p2Cnt ? 'brass' : '')}</div>
+        <p>${p2Cnt ? [...new Set(p2Provs)].join(', ') + ' actively running' : 'No open-archive CLI workers right now'}</p>
       </button>
       <button type="button" class="plane-box" data-jump="ops">
         <div class="p-top"><strong>Plane 3 · Local screen</strong>${tag('No live signal', 'line')}</div>
         <p>Local M4 pre-filtering does not emit live status telemetry yet.</p>
       </button>
       <button type="button" class="plane-box" data-jump="ops">
-        <div class="p-top"><strong>Plane 4 · Verify &amp; OCC</strong>${tag(qAct !== null && qAct >= 20 ? 'Backpressure' : 'Nominal', qAct !== null && qAct >= 20 ? 'amber' : 'sage')}</div>
-        <p class="num">${int(qAct)} staged / 20 · ${int(qSing)} conflict-free · ${int(qHeld)} blind review</p>
+        <div class="p-top"><strong>Plane 4 · Verify &amp; OCC</strong>${tag(p4Cnt ? p4Cnt + ' verifying' : (qAct !== null && qAct >= 20 ? 'Backpressure' : 'Nominal'), p4Cnt ? 'sage' : (qAct !== null && qAct >= 20 ? 'amber' : 'sage'))}</div>
+        <p class="num">${p4Cnt ? [...new Set(p4Provs)].join(', ') + ' verifying · ' : ''}${int(qAct)} staged / 20 · ${int(qSing)} conflict-free · ${int(qHeld)} review</p>
       </button>
     </div>
   </section>`;
@@ -1211,6 +1334,7 @@ function renderToday(st, vz) {
       ${briefLeft}
       ${vz ? renderArchionRunway(vz.archion_runway) : h`<div class="panel"><p class="empty">Loading Archion runway…</p></div>`}
     </section>
+    ${renderLiveFleet(fl, { showDaemons: false })}
     ${vz ? renderLineageLedger(vz.lineage) : h`<section><p class="empty">Loading lineage frontier…</p></section>`}
     <section class="split-2" data-key="today-mid">
       ${vz ? renderPortraitWaffle(vz.portraits) : h`<div class="panel"><p class="empty">Loading portraits…</p></div>`}
@@ -1446,6 +1570,7 @@ function renderOperations(st, vz) {
   const recent = list(ag.recent_contributions).slice(0, 6);
 
   return h`
+    ${renderLiveFleet(st.fleet, { showDaemons: true })}
     <section data-key="ops-swim-sec">
       <div class="sec-head">
         <h2>Live 12-hour operational pulse</h2>

@@ -505,6 +505,32 @@ def wave_close(
             only_if_active=True,
             updated_by="wave_ops:wave_close",
         )
+        if origin:
+            _ops_status.try_finish_worker(
+                f"wave-{portal_status.normalize_origin(origin)}-{run_id}",
+                archive_root=archive_root,
+                status="done" if result.get("ok") else "failed",
+                summary=portal_note[:160] if portal_note else f"{origin} wave closed",
+            )
+        if result.get("ok") and (next_origin or next_archival_id):
+            n_orig = portal_status.normalize_origin(next_origin) if next_origin else ""
+            n_wid = f"wave-{n_orig or 'unit'}-{next_run_id or run_id}"
+            n_task = " · ".join(x for x in (next_archival_id, next_band) if x) or (
+                f"{n_orig} browser sweep ({next_planned_queries} planned)" if n_orig else "Assigned research wave"
+            )
+            _ops_status.try_register_worker(
+                n_wid,
+                archive_root=archive_root,
+                provider=service or "antigravity",
+                model="browser" if n_orig else "",
+                role="browser" if n_orig else "worker",
+                plane=1 if n_orig else 2,
+                task=n_task,
+                person_id=next_person_id,
+                portal=n_orig,
+                run_id=next_run_id or run_id,
+                ttl_minutes=float(next_ttl_minutes or 45.0),
+            )
     except Exception:
         pass
 
