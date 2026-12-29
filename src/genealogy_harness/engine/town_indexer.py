@@ -941,7 +941,8 @@ def _frontier_parent_names(root: Path) -> dict[str, dict[str, set[str]]]:
 
 
 def match_frontier(conn: sqlite3.Connection, root: str | Path, *, limit: int = 50,
-                   leaves: Iterable[FrontierLeaf] | None = None) -> list[Match]:
+                   leaves: Iterable[FrontierLeaf] | None = None,
+                   max_per_leaf: int | None = None) -> list[Match]:
     """Rank plausible surname, town and year matches for open leaves as lead_only."""
     if limit < 0:
         raise ValueError("limit must be nonnegative")
@@ -958,7 +959,7 @@ def match_frontier(conn: sqlite3.Connection, root: str | Path, *, limit: int = 5
                 phonetic_spellings[code].add(spelling)
     if not canonical_spellings:
         return []
-    targets = leaves if leaves is not None else load_frontier(root)
+    targets = list(leaves) if leaves is not None else load_frontier(root)
     parent_names = _frontier_parent_names(root)
     ranked: list[tuple[float, Match]] = []
     for leaf in targets:
@@ -1025,12 +1026,30 @@ def match_frontier(conn: sqlite3.Connection, root: str | Path, *, limit: int = 5
                 locality = 4
             if leaf.est_birth_year is None:
                 distance *= 0.5
-            score = surname_score + locality + distance + given_score + 4 * row["confidence"]
+            parent_bonus = 6.0 if (row["father"] or row["mother"]) else 0.0
+            score = surname_score + locality + distance + given_score + parent_bonus + 4 * row["confidence"]
             ranked.append((leaf.score, {"person_id": leaf.person_id, "name": leaf.name,
                                         "event": dict(row), "score": round(score, 3),
                                         "surname_match": basis, "label": "lead_only"}))
     ranked.sort(key=lambda hit: (-hit[1]["score"], -hit[0], hit[1]["person_id"], hit[1]["event"]["event_id"]))
-    return [hit for _, hit in ranked[:limit]]
+    out: list[Match] = []
+    per_leaf: dict[str, int] = defaultdict(int)
+    seen_cite: set[tuple[str, str, str, str]] = set()
+    cap = max(0, int(max_per_leaf)) if max_per_leaf is not None else (3 if len(targets) > 1 else 0)
+    for _, hit in ranked:
+        pid = hit["person_id"]
+        if cap and per_leaf[pid] >= cap:
+            continue
+        ev = hit["event"]
+        cite_key = (pid, str(ev.get("volume_id") or ""), str(ev.get("page_ref") or ""), str(ev.get("event_type") or ""))
+        if cite_key in seen_cite:
+            continue
+        seen_cite.add(cite_key)
+        per_leaf[pid] += 1
+        out.append(hit)
+        if len(out) >= limit:
+            break
+    return out
 
 
 def _corpus_paths(root: Path) -> set[str]:

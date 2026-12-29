@@ -815,7 +815,18 @@ def collect_live_fleet(
             )
         )
 
-    # 3. Active blackboard leases not already covered
+    # 3. Active blackboard leases not already covered (skip orphaned stale prior-run browser leases)
+    active_portal_prefixes = set()
+    for sp in seen_portals:
+        if "archion" in sp:
+            active_portal_prefixes.add("ARCHION")
+        elif "matricula" in sp:
+            active_portal_prefixes.add("MAT")
+        elif "familysearch" in sp:
+            active_portal_prefixes.add("FS")
+        elif "ancestry" in sp:
+            active_portal_prefixes.add("ANC")
+
     for l_row in active_leases_out:
         l_key = (str(l_row.get("service") or ""), str(l_row.get("person_id") or ""), str(l_row.get("archival_id") or ""))
         if l_key in seen_lease_keys:
@@ -824,6 +835,22 @@ def collect_live_fleet(
         svc = ops_status_viz.normalize_service(l_row.get("service"))
         arch = str(l_row.get("archival_id") or "")
         band = str(l_row.get("band") or "")
+        lease_run = str(l_row.get("run_id") or "")
+        age_m = l_row.get("age_minutes")
+        # If an antigravity browser lease belongs to an earlier completed run (or has no live portal
+        # lock after >30m), treat it as stale/orphaned so live fleet counts stay truthful.
+        if svc == "antigravity":
+            arch_prefix = arch.split("-", 1)[0].upper() if arch else ""
+            if (
+                active_run_id
+                and lease_run
+                and lease_run.startswith("v2-run")
+                and not lease_run.startswith(active_run_id)
+            ):
+                continue
+            if arch_prefix in {"ARCHION", "MAT", "FS", "ANC"} and arch_prefix not in active_portal_prefixes:
+                if isinstance(age_m, (int, float)) and age_m > 30.0:
+                    continue
         task_parts = [x for x in (arch, band) if x]
         threads.append(
             _enrich(
@@ -836,17 +863,17 @@ def collect_live_fleet(
                     "task": " · ".join(task_parts) if task_parts else "Assigned archival unit",
                     "person_id": str(l_row.get("person_id") or ""),
                     "portal": "",
-                    "run_id": str(l_row.get("run_id") or ""),
+                    "run_id": lease_run,
                     "pid": None,
                     "started_utc": l_row.get("leased_utc"),
-                    "elapsed_minutes": l_row.get("age_minutes"),
+                    "elapsed_minutes": age_m,
                     "expires_in_minutes": l_row.get("expires_in_minutes"),
                     "signal": "Blackboard lease",
                 }
             )
         )
 
-    # 4. Unregistered live OS CLI processes
+    # 4. Unregistered live OS CLI processes (reconcile against matching-provider leases lacking a PID)
     proc_workers, daemons = live_procs if live_procs is not None else scan_live_processes(archive_root)
     # If concrete child claude/codex CLI procs exist, omit wrapper wave orchestrators from the worker count
     has_child_cli = any(not w.get("is_orchestrator") for w in proc_workers)
@@ -865,6 +892,28 @@ def collect_live_fleet(
                 }
             )
             continue
+        # Reconcile generic CLI worker processes with an unlinked blackboard lease for the same
+        # provider so one active worker is never double-counted as both a lease and a raw process.
+        pw_prov = ops_status_viz.normalize_service(pw.get("provider"))
+        pw_task = str(pw.get("task") or "")
+        if pw_task in {"Claude CLI research worker", "Codex CLI research worker"}:
+            matched_lease = next(
+                (
+                    t for t in threads
+                    if t.get("signal") == "Blackboard lease"
+                    and t.get("pid") is None
+                    and t.get("provider") == pw_prov
+                ),
+                None,
+            )
+            if matched_lease is not None:
+                matched_lease["pid"] = pid
+                if isinstance(pid, int):
+                    seen_pids.add(pid)
+                matched_lease["signal"] = "Blackboard lease · PID live"
+                if pw.get("model") and not matched_lease.get("model"):
+                    matched_lease["model"] = pw["model"]
+                continue
         threads.append(_enrich(pw))
 
     # Sort threads: Plane 1 first, then Plane 2, then Plane 4, newest/active first

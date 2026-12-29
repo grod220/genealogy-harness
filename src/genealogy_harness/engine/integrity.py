@@ -16,7 +16,7 @@ METADATA = {"run_id", "author", "description", "schema_version", "notes", "requi
 UPDATE_KEYS = {
     "update_people": {"id", "name", "summary", "living", "sex", "branch", "remove_fields",
                       "add_sources", "replace_sources", "events", "add_aliases", "remove_aliases", "add_events"},
-    "update_relationships": {"type", "parent", "child", "person1", "person2", "note", "status",
+    "update_relationships": {"type", "parent", "child", "person1", "person2", "note", "append_note", "status",
                              "basis", "parent_kind", "sibling_kind", "add_sources", "replace_sources"},
     "update_sources": {"id", "path", "title", "review", "source_grade", "notes", "url", "date"},
     # Prose and provenance only. A coverage CLAIM - status, years, series, repository,
@@ -63,6 +63,11 @@ def validate_shape(delta):
                         raise ValueError("remove_aliases requires distinct non-empty strings")
                     if any(n in r.get("add_aliases", []) for n in names):
                         raise ValueError("Cannot add and remove the same alias")
+                if key == "update_relationships":
+                    if "note" in r and "append_note" in r:
+                        raise ValueError("update_relationships cannot specify both 'note' and 'append_note'")
+                    if "append_note" in r and (not isinstance(r["append_note"], str) or not r["append_note"].strip()):
+                        raise ValueError("update_relationships.append_note must be a non-empty string")
                 extra = set(r) - UPDATE_KEYS[key]
                 if extra:
                     raise ValueError(f"Unsupported {key} fields: {sorted(extra)}")
@@ -269,10 +274,18 @@ def require_review(delta, directory):
             f"{author_provider}). One company's model checking its own reading repeats its own blind "
             f"spots, so a consequential change needs a genuinely independent reader."
         )
-    if field("Proposal SHA256") != digest(delta):
-        raise ValueError("Second reading is for another proposal revision")
-    if field("Integration disposition").lower() != "verified":
-        raise ValueError("Independent review has not verified this revision")
+    expected_sha = digest(delta)
+    found_sha = field("Proposal SHA256")
+    if found_sha != expected_sha:
+        raise ValueError(
+            f"Second reading is for another proposal revision "
+            f"(expected Proposal SHA256: {expected_sha}, found: {found_sha})"
+        )
+    disp = field("Integration disposition")
+    if disp.lower() != "verified":
+        raise ValueError(
+            f"Independent review has not verified this revision (got {disp!r}; required: 'verified')"
+        )
     for label in ("Evidence locator", "Literal reading"):
         val = field(label, allow_multiline=True)
         if val.startswith("<") or val.lower() in {"none", "n/a", "unknown", "unread", "-"}:

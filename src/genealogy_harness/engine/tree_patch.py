@@ -300,6 +300,12 @@ def schema_reference() -> dict:
             "valid_statuses": list(VALID_STATUSES),
             "valid_bases": list(VALID_BASES),
         },
+        "update_relationships": {
+            "parent_required": ["type='parent'", "parent", "child"],
+            "spouse_required": ["type='spouse'", "person1", "person2"],
+            "optional": sorted(integrity.UPDATE_KEYS["update_relationships"] - {"type", "parent", "child", "person1", "person2"}),
+            "note_rule": "Prefer 'append_note' to preserve existing canonical caveats verbatim (idempotent); 'note' replaces the entire note and is mutually exclusive with 'append_note'.",
+        },
         "update_coverage": {
             "required": ["id"],
             "optional": ["notes", "scope", "title", "summary", "person_ids", "source_ids"],
@@ -1058,8 +1064,15 @@ def _apply_patch(
             if rsid not in matched.setdefault("sources", []):
                 matched["sources"].append(rsid)
         _replace_citations(matched, upd_r, source_ids)
+        if "note" in upd_r and "append_note" in upd_r:
+            raise ValueError("update_relationships cannot specify both 'note' and 'append_note'")
         if "note" in upd_r:
             matched["note"] = upd_r["note"]
+        elif "append_note" in upd_r:
+            addition = str(upd_r["append_note"] or "").strip()
+            existing_note = str(matched.get("note") or "").strip()
+            if addition and addition not in existing_note:
+                matched["note"] = f"{existing_note} {addition}" if existing_note else addition
         if "parent_kind" in upd_r:
             matched["parent_kind"] = upd_r["parent_kind"]
         if "sibling_kind" in upd_r:

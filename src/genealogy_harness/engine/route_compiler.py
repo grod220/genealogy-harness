@@ -135,23 +135,25 @@ def _classify_portal_route(item: dict[str, Any], vols: list[str]) -> tuple[str, 
     alts: list[str] = []
 
     if any(v.startswith("ARCHION-") for v in vols) or "archion" in hint:
-        if "ancestry" in hint or any(v.startswith("ANC-") for v in vols):
+        if any(v.startswith("ANC-") for v in vols) or ("ancestry" in hint and ("church" in hint or "kb" in hint or "baptism" in hint or "marriage" in hint)):
             alts.append("ancestry.com")
-        if "familysearch" in hint or any(v.startswith("DGS-") for v in vols):
+        if any(v.startswith("DGS-") for v in vols) or ("familysearch" in hint and ("film" in hint or "dgs" in hint)):
             alts.append("familysearch.org")
-        if "arcinsys" in hint or "landesarchiv" in hint:
-            alts.append("open_german_state")
+        if any(v.startswith("MAT-") for v in vols) or "matricula" in hint:
+            alts.append("data.matricula-online.eu")
+        # Note: state-archive finding aids (arcinsys/landesarchiv) are NOT digitized churchbook
+        # substitutes and must never demote Archion-exclusive churchbooks to Defer.
         return "archion.de", alts
 
     if any(v.startswith("MAT-") for v in vols) or "matricula" in hint or (locs & _MATRICULA_LOCS):
         return "data.matricula-online.eu", ["archion.de"] if (locs & _GERMAN_ARCHION_LOCS) else []
 
     if locs & _GERMAN_ARCHION_LOCS:
-        if "ancestry" in hint:
+        if any(v.startswith("ANC-") for v in vols) or "ancestry" in hint:
             return "ancestry.com", ["archion.de", "familysearch.org"]
-        if "landesarchiv" in hint or "arcinsys" in hint or "k10plus" in hint or "archive.org" in hint:
-            return "archion.de", ["open_german_state"]
-        return "archion.de", ["ancestry.com", "familysearch.org"]
+        if any(v.startswith("DGS-") for v in vols):
+            return "archion.de", ["familysearch.org"]
+        return "archion.de", []
 
     if "amsterdam" in locs or "stadsarchief" in hint:
         return "archief.amsterdam", ["familysearch.org"]
