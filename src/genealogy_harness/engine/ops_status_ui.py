@@ -1304,6 +1304,7 @@ const state = {
   fanSide: null,
   campaignScope: 'runs',
   velCohort: 'all',
+  swimHours: 12,
   pinnedRun: null,
   defaultRun: null,
   pinnedSwimTip: '',
@@ -1372,10 +1373,29 @@ function syncNavAria() {
   }
   $('view-results').hidden = !isRes;
 }
+function parseResultsQuery() {
+  try {
+    const sp = new URLSearchParams(location.search || '');
+    state.resultsRun = sp.get('run') || null;
+    state.deltaFilter = sp.get('q') || '';
+  } catch (e) { /* ignore malformed search */ }
+}
+function resultsUrl() {
+  const sp = new URLSearchParams();
+  if (state.resultsRun) sp.set('run', state.resultsRun);
+  if ((state.deltaFilter || '').trim()) sp.set('q', state.deltaFilter.trim());
+  const qs = sp.toString();
+  return '/results' + (qs ? '?' + qs : '');
+}
+function writeResultsQuery() {
+  if (state.mode !== 'results') return;
+  const target = resultsUrl();
+  if ((location.pathname + location.search) !== target) history.replaceState(null, '', target);
+}
 function setMode(m, push, scrollTop) {
   state.mode = m === 'results' ? 'results' : 'live';
-  const targetUrl = state.mode === 'results' ? '/results' : '/' + (state.view !== 'today' || state.selectedLine ? liveHash() : '');
-  if (push && (location.pathname + location.hash) !== targetUrl) history.pushState(null, '', targetUrl);
+  const targetUrl = state.mode === 'results' ? resultsUrl() : '/' + (state.view !== 'today' || state.selectedLine ? liveHash() : '');
+  if (push && (location.pathname + location.search + location.hash) !== targetUrl) history.pushState(null, '', targetUrl);
   syncNavAria();
   if (state.mode === 'results') loadResults(false);
   if (scrollTop) window.scrollTo({ top: 0, behavior: 'auto' });
@@ -1449,26 +1469,35 @@ function viewFeedNotice() {
 function viewBanner(b) {
   const st = ['all_clear', 'warning', 'action_needed'].includes(b.state) ? b.state : 'unknown';
   const items = list(b.items);
+  const actionItems = items.filter(it => it.severity !== 'info');
+  const infoItems = items.filter(it => it.severity === 'info');
+  const showGroups = actionItems.length > 0 && infoItems.length > 0;
+  const renderItem = it => {
+    const url = safeUrl(it.url);
+    const isInfo = it.severity === 'info';
+    const signIn = /auth|login|sign/i.test(it.kind || '') && it.kind !== 'signin_reported';
+    const who = it.owner_label || (it.owner ? ownerFull(it.owner) : '');
+    const meta = [who && !isInfo && 'Browser: ' + who, it.age_label].filter(Boolean).join(' · ');
+    const badgeTxt = it.badge || (it.kind === 'signin_reported' ? 'Sign-in reported' : 'No action needed · Auto-retry');
+    const ackSt = it.origin ? state.ackState[it.origin] : null;
+    const ackLabel = ackSt === 'saving' ? 'Saving…' : ackSt === 'error' ? 'Retry acknowledgement' : 'I signed in — recheck';
+    return h`<li class="${isInfo ? 'info-row' : ''}" data-key="${(it.kind || '') + '|' + (it.title || '')}"><div>
+      <strong>${it.title || 'Action needed'}</strong>${isInfo && h` `}${isInfo && tag(badgeTxt, it.kind === 'signin_reported' ? 'sage' : 'line')}${it.detail && h`<p class="small">${it.detail}</p>`}${meta && h`<p class="small muted num">${meta}</p>`}
+    </div>${!isInfo && (url || (signIn && it.origin)) && h`<div class="row-actions">
+      ${signIn && it.origin && h`<button type="button" class="btn" data-ack-signin="${it.origin}" ${ackSt === 'saving' ? h`disabled` : ''}>${ackLabel}</button>`}
+      ${url && h`<a class="go" href="${url}" target="_blank" rel="noopener">${signIn ? 'Sign in' : 'Open'} at ${new URL(url).hostname.replace(/^www\./, '')}${icon('ext')}</a>`}
+    </div>`}</li>`;
+  };
   return h`<div class="banner ${st}">
     <div class="banner-top">${icon({ all_clear: 'check', warning: 'alert' }[st] || 'hand')}
       <div class="banner-text"><h2>${b.headline || 'Status not reported'}</h2>${b.subline && h`<p>${b.subline}</p>`}</div>
     </div>
-    ${items.length > 0 && h`<ul class="items">${items.map(it => {
-      const url = safeUrl(it.url);
-      const isInfo = it.severity === 'info';
-      const signIn = /auth|login|sign/i.test(it.kind || '') && it.kind !== 'signin_reported';
-      const who = it.owner_label || (it.owner ? ownerFull(it.owner) : '');
-      const meta = [who && !isInfo && 'Browser: ' + who, it.age_label].filter(Boolean).join(' · ');
-      const badgeTxt = it.badge || (it.kind === 'signin_reported' ? 'Sign-in reported' : 'No action needed · Auto-retry');
-      const ackSt = it.origin ? state.ackState[it.origin] : null;
-      const ackLabel = ackSt === 'saving' ? 'Saving…' : ackSt === 'error' ? 'Retry acknowledgement' : 'I signed in — recheck';
-      return h`<li class="${isInfo ? 'info-row' : ''}" data-key="${(it.kind || '') + '|' + (it.title || '')}"><div>
-        <strong>${it.title || 'Action needed'}</strong>${isInfo && h` `}${isInfo && tag(badgeTxt, it.kind === 'signin_reported' ? 'sage' : 'line')}${it.detail && h`<p class="small">${it.detail}</p>`}${meta && h`<p class="small muted num">${meta}</p>`}
-      </div>${!isInfo && (url || (signIn && it.origin)) && h`<div class="row-actions">
-        ${signIn && it.origin && h`<button type="button" class="btn" data-ack-signin="${it.origin}" ${ackSt === 'saving' ? h`disabled` : ''}>${ackLabel}</button>`}
-        ${url && h`<a class="go" href="${url}" target="_blank" rel="noopener">${signIn ? 'Sign in' : 'Open'} at ${new URL(url).hostname.replace(/^www\./, '')}${icon('ext')}</a>`}
-      </div>`}</li>`;
-    })}</ul>`}
+    ${showGroups ? h`
+      <div class="small muted" style="margin-top:10px;font-weight:600;">Needs your action (${actionItems.length})</div>
+      <ul class="items" style="margin-top:4px;">${actionItems.map(renderItem)}</ul>
+      <div class="small muted" style="margin-top:10px;font-weight:600;">Recovering automatically (${infoItems.length})</div>
+      <ul class="items" style="margin-top:4px;">${infoItems.map(renderItem)}</ul>
+    ` : items.length > 0 && h`<ul class="items">${items.map(renderItem)}</ul>`}
   </div>`;
 }
 
@@ -1933,12 +1962,14 @@ function renderToday(st, vz) {
 /* ---------- OPERATIONS VIEW ---------- */
 function renderSwimlanes(st, vz) {
   const ot = obj(vz && vz.ops_timeline);
-  const tStart = toDate(ot.window_start_utc), tEnd = toDate(ot.window_end_utc);
-  if (!tStart || !tEnd) return h`<div class="skel-card"><div class="skel-bar lg"></div><div class="skel-bar md"></div></div>`;
+  const rawStart = toDate(ot.window_start_utc), tEnd = toDate(ot.window_end_utc);
+  if (!rawStart || !tEnd) return h`<div class="skel-card"><div class="skel-bar lg"></div><div class="skel-bar md"></div></div>`;
+  const hrs = [1, 6, 12].includes(state.swimHours) ? state.swimHours : 12;
+  const tStart = new Date(Math.max(rawStart.getTime(), tEnd.getTime() - hrs * 3600000));
   const spanMs = Math.max(1, tEnd - tStart);
   const portals = list(st.portals);
-  const pEvents = list(ot.portal_events);
-  const leases = list(ot.lease_spans);
+  const pEvents = list(ot.portal_events).filter(e => { const d = toDate(e.ts_utc); return d && d >= tStart; });
+  const leases = list(ot.lease_spans).filter(l => { const d = toDate(l.end_utc || l.start_utc); return d && d >= tStart; });
 
   const lanes = [];
   for (const p of portals) {
@@ -1964,7 +1995,8 @@ function renderSwimlanes(st, vz) {
   const endLbl = when(ot.window_end_utc) || 'Window end';
   const ticks = [0, 0.25, 0.5, 0.75, 1].map(f => {
     const x = L + f * plotW;
-    const lbl = f === 1 ? endLbl : '-' + Math.round((1 - f) * 12) + 'h';
+    const minsBack = Math.round((1 - f) * hrs * 60);
+    const lbl = f === 1 ? endLbl : (minsBack >= 60 && minsBack % 60 === 0 ? '-' + (minsBack / 60) + 'h' : '-' + minsBack + 'm');
     return h`<g><line x1="${x.toFixed(1)}" y1="${topY - 4}" x2="${x.toFixed(1)}" y2="${H - 10}" stroke="var(--line)" stroke-dasharray="${f === 1 ? '' : '2 3'}"/><text x="${x.toFixed(1)}" y="13" text-anchor="${f === 1 ? 'end' : 'middle'}" font-size="11" fill="var(--ink-3)" class="num">${lbl}</text></g>`;
   });
 
@@ -2308,8 +2340,11 @@ function renderOperations(st, vz) {
     ${safeSection('harness v2', () => rv2Panel)}
     <section data-key="ops-swim-sec">
       <div class="sec-head">
-        <h2>Live 12-hour operational pulse</h2>
-        <span class="finding">Merged across browser portals and both blackboard logs (.git + .cache)</span>
+        <h2>Live ${state.swimHours}-hour operational pulse</h2>
+        <div class="right">
+          <span class="finding">Merged across browser portals and both blackboard logs</span>
+          <div class="tags">${[1, 6, 12].map(hr => h`<button type="button" class="pill-btn ${state.swimHours === hr ? 'active' : ''}" aria-pressed="${state.swimHours === hr ? 'true' : 'false'}" data-swim-hours="${hr}">${hr}h</button>`)}</div>
+        </div>
       </div>
       ${safeSection('swimlanes', () => renderSwimlanes(st, vz))}
     </section>
@@ -3295,6 +3330,7 @@ $('results-callout').addEventListener('click', e => {
 });
 window.addEventListener('popstate', () => {
   parseHash();
+  parseResultsQuery();
   setMode(location.pathname.replace(/\/+$/, '') === '/results' ? 'results' : 'live', false, false);
 });
 window.addEventListener('hashchange', () => {
@@ -3383,6 +3419,8 @@ $('main').addEventListener('click', e => {
   }
   const fanBtn = e.target.closest('[data-fan-side]');
   if (fanBtn) { state.fanSide = fanBtn.getAttribute('data-fan-side'); renderAll(); return; }
+  const swimBtn = e.target.closest('[data-swim-hours]');
+  if (swimBtn) { state.swimHours = Number(swimBtn.getAttribute('data-swim-hours')) || 12; state.pinnedSwimTip = ''; renderAll(); return; }
   const scopeBtn = e.target.closest('[data-camp-scope]');
   if (scopeBtn) { state.campaignScope = scopeBtn.getAttribute('data-camp-scope'); state.pinnedCampTip = ''; renderAll(); return; }
   const velBtn = e.target.closest('[data-vel-cohort]');
@@ -3440,6 +3478,7 @@ $('main').addEventListener('change', e => {
     state.resultsRun = e.target.value || null;
     state.deltaLimit = DELTA_PAGE;
     state.upgradeLimit = UPGRADE_PAGE;
+    writeResultsQuery();
     loadResults(true);
   }
 });
@@ -3447,6 +3486,7 @@ $('main').addEventListener('input', e => {
   if (e.target.id === 'delta-search') {
     state.deltaFilter = e.target.value;
     state.deltaLimit = DELTA_PAGE;
+    writeResultsQuery();
     renderAll();
   }
 });
@@ -3498,6 +3538,7 @@ document.addEventListener('visibilitychange', () => {
 });
 
 parseHash();
+parseResultsQuery();
 applyTheme();
 drawPause();
 syncNavAria();

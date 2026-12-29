@@ -1136,7 +1136,24 @@ class OpsStatusEngineTests(unittest.TestCase):
         self.assertIn("BG_POLL_MS", html)
         self.assertIn("state.detailsOpen", html)
         self.assertIn("proof_upgrades_total", html)
+        self.assertIn("data-swim-hours", html)
+        self.assertIn("parseResultsQuery", html)
+        self.assertIn("Recovering automatically", html)
         self.assertNotIn("el.click()", html)
+
+        # Verify embedded JS syntax when Node is available
+        import re
+        import shutil
+        import subprocess
+
+        node_bin = shutil.which("node")
+        if node_bin:
+            m = re.search(r"<script>([\s\S]*)</script>", html)
+            self.assertIsNotNone(m)
+            js_path = self.root / "ops_status_check.js"
+            js_path.write_text(m.group(1), encoding="utf-8")
+            proc = subprocess.run([node_bin, "--check", str(js_path)], capture_output=True, text=True, check=False)
+            self.assertEqual(proc.returncode, 0, f"Embedded JS syntax error:\n{proc.stderr}")
 
         # Config-driven results grouping & perspective bio_splits
         (self.root / "archive.config.json").write_text(
