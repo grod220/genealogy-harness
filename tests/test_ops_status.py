@@ -1139,6 +1139,10 @@ class OpsStatusEngineTests(unittest.TestCase):
         self.assertIn("data-swim-hours", html)
         self.assertIn("parseResultsQuery", html)
         self.assertIn("Recovering automatically", html)
+        self.assertIn('id="wb-shell"', html)
+        self.assertIn('id="wb-rail"', html)
+        self.assertIn('id="inspector-drawer"', html)
+        self.assertIn('id="cmdk-dialog"', html)
         self.assertNotIn("el.click()", html)
 
         # Verify embedded JS syntax when Node is available
