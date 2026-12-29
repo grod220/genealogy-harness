@@ -549,16 +549,21 @@ def _register_scans(conn: sqlite3.Connection, root: Path, sources: Mapping[str, 
             metadata.setdefault(path, source)
     changed = 0
     for path, state in _scan_files(root):
+        file_path = root / path
+        try:
+            state = file_path.stat()
+        except FileNotFoundError:
+            continue
         previous = known.get(path)
         signature = (state.st_size, state.st_mtime_ns, state.st_ctime_ns)
         if previous and tuple(previous)[2:] == signature:
             continue
         try:
-            with (root / path).open("rb") as stream:
+            with file_path.open("rb") as stream:
                 digest = hashlib.file_digest(stream, "sha256").hexdigest()
-                final = os.fstat(stream.fileno())
-                if (final.st_size, final.st_mtime_ns, final.st_ctime_ns) != signature:
-                    continue
+            final = file_path.stat()
+            if (final.st_size, final.st_mtime_ns, final.st_ctime_ns) != signature:
+                continue
         except FileNotFoundError:
             continue
         source = metadata.get(path, {})

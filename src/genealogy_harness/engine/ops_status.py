@@ -1642,16 +1642,25 @@ def make_server(
 
 
 def _health_ok(host: str, port: int, timeout: float = 0.75) -> bool:
-    url = f"http://{host}:{port}/health"
-    req = urllib.request.Request(url, headers={"Host": f"{host}:{port}"})
+    import http.client
+    conn: http.client.HTTPConnection | None = None
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            if resp.status != 200:
-                return False
-            data = json.loads(resp.read().decode("utf-8"))
-            return bool(isinstance(data, dict) and data.get("ok"))
-    except (OSError, urllib.error.URLError, ValueError):
+        conn = http.client.HTTPConnection(host, int(port), timeout=timeout)
+        conn.request("GET", "/health", headers={"Host": f"{host}:{int(port)}"})
+        resp = conn.getresponse()
+        body = resp.read()
+        if resp.status != 200:
+            return False
+        data = json.loads(body.decode("utf-8"))
+        return bool(isinstance(data, dict) and data.get("ok"))
+    except (OSError, http.client.HTTPException, ValueError):
         return False
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except OSError:
+                pass
 
 
 def ensure_server(

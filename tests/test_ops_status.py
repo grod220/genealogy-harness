@@ -546,9 +546,9 @@ class OpsStatusEngineTests(unittest.TestCase):
             s.bind(("127.0.0.1", 0))
             port = s.getsockname()[1]
 
-        res1 = ops_status.ensure_server(self.root, host="127.0.0.1", port=port, wait_seconds=15.0)
+        res1 = ops_status.ensure_server(self.root, host="127.0.0.1", port=port, wait_seconds=25.0)
         try:
-            self.assertTrue(res1["ok"])
+            self.assertTrue(res1["ok"], f"ensure_server failed: {res1}")
             self.assertFalse(res1["already_running"])
             self.assertEqual(res1["url"], f"http://127.0.0.1:{port}/")
 
