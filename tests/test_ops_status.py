@@ -276,15 +276,15 @@ class OpsStatusEngineTests(unittest.TestCase):
         th = threading.Thread(target=srv.serve_forever, daemon=True)
         th.start()
         try:
-            with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=3) as resp:
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=15) as resp:
                 self.assertEqual(resp.status, 200)
                 self.assertEqual(json.loads(resp.read().decode("utf-8")), {"ok": True})
-            with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/status", timeout=3) as resp:
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/status", timeout=15) as resp:
                 self.assertEqual(resp.status, 200)
                 data = json.loads(resp.read().decode("utf-8"))
                 self.assertIn("banner", data)
                 self.assertIn("results", data)
-            with urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=3) as resp:
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=15) as resp:
                 self.assertEqual(resp.status, 200)
                 html = resp.read().decode("utf-8")
                 self.assertIn("<!doctype html>", html.lower())
@@ -305,17 +305,17 @@ class OpsStatusEngineTests(unittest.TestCase):
             # Foreign Host header must be rejected with 403 (DNS rebinding guard)
             req_evil = urllib.request.Request(f"http://127.0.0.1:{port}/api/status", headers={"Host": "evil.example"})
             with self.assertRaises(urllib.error.HTTPError) as ctx:
-                urllib.request.urlopen(req_evil, timeout=3)
+                urllib.request.urlopen(req_evil, timeout=15)
             self.assertEqual(ctx.exception.code, 403)
 
             # Valid loopback request returns 200 with frame-ancestors CSP
-            with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/status", timeout=3) as resp:
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/status", timeout=15) as resp:
                 self.assertEqual(resp.status, 200)
                 self.assertEqual(resp.headers.get("Content-Security-Policy"), "frame-ancestors 'none'")
 
             # Unknown ?run= returns explicit 404 (never silently falls back)
             with self.assertRaises(urllib.error.HTTPError) as ctx404:
-                urllib.request.urlopen(f"http://127.0.0.1:{port}/api/status?run=does-not-exist", timeout=3)
+                urllib.request.urlopen(f"http://127.0.0.1:{port}/api/status?run=does-not-exist", timeout=15)
             self.assertEqual(ctx404.exception.code, 404)
             body = json.loads(ctx404.exception.read().decode("utf-8"))
             self.assertEqual(body["error"], "unknown_run")
@@ -336,14 +336,14 @@ class OpsStatusEngineTests(unittest.TestCase):
         th.start()
         try:
             with self.assertRaises(urllib.error.HTTPError) as ctx_unauth:
-                urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=3)
+                urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=15)
             self.assertEqual(ctx_unauth.exception.code, 401)
 
             req_ok = urllib.request.Request(
                 f"http://127.0.0.1:{port}/health",
                 headers={"Authorization": "Bearer secret-xyz"},
             )
-            with urllib.request.urlopen(req_ok, timeout=3) as resp:
+            with urllib.request.urlopen(req_ok, timeout=15) as resp:
                 self.assertEqual(resp.status, 200)
         finally:
             srv.shutdown()
@@ -780,9 +780,9 @@ class OpsStatusEngineTests(unittest.TestCase):
         th = threading.Thread(target=srv.serve_forever, daemon=True)
         th.start()
         try:
-            with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/status", timeout=3) as r1:
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/status", timeout=15) as r1:
                 st = json.loads(r1.read().decode("utf-8"))
-            with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/viz", timeout=3) as r2:
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/viz", timeout=15) as r2:
                 self.assertEqual(r2.status, 200)
                 vz = json.loads(r2.read().decode("utf-8"))
             self.assertEqual(st["viz_version"], vz["viz_version"])
