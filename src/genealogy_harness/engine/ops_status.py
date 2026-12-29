@@ -1636,12 +1636,14 @@ def make_server(
                 err = json.dumps({"error": "internal_error", "detail": str(exc)[:160]}).encode("utf-8")
                 self._send_bytes(err, "application/json; charset=utf-8", status=HTTPStatus.INTERNAL_SERVER_ERROR)
 
+    import socketserver
+
     class _FastThreadingHTTPServer(ThreadingHTTPServer):
         allow_reuse_address = True
 
         def server_bind(self) -> None:
             # Skip HTTPServer's socket.getfqdn() reverse-DNS lookup, which can stall 30s+ on macOS loopback.
-            ThreadingHTTPServer.__mro__[2].server_bind(self)
+            socketserver.TCPServer.server_bind(self)
             bound_host, bound_port = self.server_address[:2]
             self.server_name = str(bound_host)
             self.server_port = int(bound_port)
