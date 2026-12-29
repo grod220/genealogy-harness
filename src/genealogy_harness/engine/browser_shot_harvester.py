@@ -470,6 +470,7 @@ def collect_shots(
     harvest_root: Path,
     run_id: str | None = None,
     filenames: list[str] | None = None,
+    include_step_files: bool = False,
 ) -> dict:
     """Copy all intentional shots (live + harvested) for ``conv_id`` into ``dest_dir``."""
     # First run a one-shot harvest if run_id is provided so live shots are also indexed.
@@ -482,9 +483,10 @@ def collect_shots(
             min_mtime=None,
         )
 
+    wanted = set(filenames) if filenames else None
     candidates: dict[str, tuple[str, Path]] = {}
 
-    # 1. Harvested copies (oldest to newest so newest wins, though bytes match)
+    # 1. Harvested copies (oldest to newest so newest wins, verified against manifest SHA-256)
     for mp in reversed(_iter_manifests(harvest_root, run_id=run_id)):
         try:
             data = json.loads(mp.read_text(encoding="utf-8"))
@@ -503,16 +505,28 @@ def collect_shots(
                     hpath = alt
                 else:
                     continue
+            expected_sha = str(rec.get("sha256") or "").strip().lower()
+            if expected_sha:
+                try:
+                    actual_sha = _sha256_file(hpath).lower()
+                except OSError:
+                    continue
+                if actual_sha != expected_sha:
+                    continue
             candidates[name] = ("harvested_fallback", hpath)
 
-    # 2. Live sandbox copies (prefer live if present)
+    # 2. Live sandbox copies (prefer live if present; allow explicit --files or --include-step-files)
     live_dir = brain_dir / conv_id / "browser_sandbox" / "screenshots"
     if live_dir.is_dir():
         for entry in sorted(os.scandir(live_dir), key=lambda e: e.name):
-            if is_intentional_capture(entry.name) and is_complete_image(Path(entry.path)):
+            allow_name = (
+                is_intentional_capture(entry.name)
+                or include_step_files
+                or (wanted is not None and entry.name in wanted)
+            )
+            if allow_name and is_complete_image(Path(entry.path)):
                 candidates[entry.name] = ("live", Path(entry.path))
 
-    wanted = set(filenames) if filenames else None
     dest_dir.mkdir(parents=True, exist_ok=True)
     copied: list[dict] = []
     missing: list[str] = []
@@ -799,6 +813,11 @@ def _build_parser() -> argparse.ArgumentParser:
     pc.add_argument("--to", type=Path, required=True)
     pc.add_argument("--run-id", default=None)
     pc.add_argument("--files", default="", help="Optional comma-separated subset of filenames.")
+    pc.add_argument(
+        "--include-step-files",
+        action="store_true",
+        help="Also include live automatic step_<N>.png frames in addition to intentional captures.",
+    )
 
     ps = sub.add_parser("status", help="Show daemon status and harvested shot counts.")
     ps.add_argument("--run-id", default=None)
@@ -861,6 +880,7 @@ def main(argv: list[str] | None = None) -> int:
             harvest_root=harvest_root,
             run_id=args.run_id,
             filenames=filenames,
+            include_step_files=bool(args.include_step_files),
         )
         print(json.dumps(res, indent=2))
         return 0 if not res["missing"] else 1

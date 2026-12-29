@@ -865,20 +865,52 @@ def collect_live_fleet(
             )
         )
 
-    # 3. Active blackboard leases not already covered (skip orphaned stale prior-run browser leases)
-    active_portal_prefixes = set()
-    for sp in seen_portals:
-        if "archion" in sp:
-            active_portal_prefixes.add("ARCHION")
-        elif "matricula" in sp:
-            active_portal_prefixes.add("MAT")
-        elif "familysearch" in sp:
-            active_portal_prefixes.add("FS")
-        elif "ancestry" in sp:
-            active_portal_prefixes.add("ANC")
+    # 3. Active blackboard leases not already covered (reconcile 1:1 with live portal locks
+    # on matching canonical portal + run/owner, and skip orphaned stale prior-run browser leases)
+    def _portal_tag_for_origin(orig_str: str) -> str:
+        low = orig_str.lower().removeprefix("www.")
+        if "archion" in low:
+            return "ARCHION"
+        if "matricula" in low:
+            return "MAT"
+        if "familysearch" in low:
+            return "FS"
+        if "ancestry" in low:
+            return "ANC"
+        if "reggiobova" in low:
+            return "RB"
+        if "eastview" in low:
+            return "EV"
+        return ""
+
+    def _portal_tag_for_arch(arch_str: str) -> str:
+        low = arch_str.lower()
+        pref = arch_str.split("-", 1)[0].upper() if arch_str else ""
+        if pref in {"ARCHION", "MAT", "FS", "ANC", "RB", "EV"}:
+            return pref
+        if "reggiobova" in low:
+            return "RB"
+        if "eastview" in low:
+            return "EV"
+        return ""
+
+    # Track live portal lock threads eligible for 1:1 absorption of a matching browser lease.
+    unmatched_portal_locks: list[tuple[str, str, dict[str, Any]]] = []
+    active_portal_prefixes: set[str] = set()
+    for thr in threads:
+        if thr.get("signal") == "Portal lock":
+            ptag = _portal_tag_for_origin(str(thr.get("worker_id", "")).removeprefix("portal-") or str(thr.get("portal", "")))
+            if ptag:
+                active_portal_prefixes.add(ptag)
+                unmatched_portal_locks.append((ptag, str(thr.get("run_id") or ""), thr))
 
     for l_row in active_leases_out:
-        l_key = (str(l_row.get("service") or ""), str(l_row.get("person_id") or ""), str(l_row.get("archival_id") or ""))
+        uid = str(l_row.get("unit_id") or "")
+        l_key = (
+            uid
+            if uid
+            else f"{l_row.get('service') or ''}|{l_row.get('person_id') or ''}|{l_row.get('archival_id') or ''}|{l_row.get('band') or ''}|{l_row.get('run_id') or ''}"
+        )
         if l_key in seen_lease_keys:
             continue
         seen_lease_keys.add(l_key)
@@ -890,7 +922,7 @@ def collect_live_fleet(
         # If an antigravity browser lease belongs to an earlier completed run (or has no live portal
         # lock after >30m), treat it as stale/orphaned so live fleet counts stay truthful.
         if svc == "antigravity":
-            arch_prefix = arch.split("-", 1)[0].upper() if arch else ""
+            arch_tag = _portal_tag_for_arch(arch)
             if (
                 active_run_id
                 and lease_run
@@ -898,14 +930,34 @@ def collect_live_fleet(
                 and not lease_run.startswith(active_run_id)
             ):
                 continue
-            if arch_prefix in {"ARCHION", "MAT", "FS", "ANC"} and arch_prefix not in active_portal_prefixes:
+            if arch_tag in {"ARCHION", "MAT", "FS", "ANC", "RB", "EV"} and arch_tag not in active_portal_prefixes:
                 if isinstance(age_m, (int, float)) and age_m > 30.0:
                     continue
+            # Absorb at most one matching browser lease into its live portal lock when both
+            # canonical portal AND run/owner identity match (never collapsing two distinct runs).
+            absorbed = False
+            if arch_tag:
+                for idx_lock, (ptag, lock_owner, lock_thr) in enumerate(unmatched_portal_locks):
+                    if ptag == arch_tag and (
+                        not lease_run
+                        or not lock_owner
+                        or lease_run in lock_owner
+                        or lock_owner in lease_run
+                    ):
+                        task_parts = [x for x in (arch, band) if x]
+                        if task_parts:
+                            lock_thr["task"] = f"{lock_thr['task']} · {' · '.join(task_parts)}"
+                        lock_thr["signal"] = "Portal lock · Blackboard lease"
+                        unmatched_portal_locks.pop(idx_lock)
+                        absorbed = True
+                        break
+            if absorbed:
+                continue
         task_parts = [x for x in (arch, band) if x]
         threads.append(
             _enrich(
                 {
-                    "worker_id": f"lease-{svc}-{l_row.get('person_id') or arch or 'u'}",
+                    "worker_id": f"lease-{svc}-{l_row.get('person_id') or arch or uid or 'u'}",
                     "provider": svc,
                     "model": "",
                     "role": "browser" if svc == "antigravity" else "worker",

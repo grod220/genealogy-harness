@@ -473,10 +473,39 @@ def _vr_line(line: str, heading: str, section: str) -> dict[str, str]:
     return data
 
 
+_SEE_ALSO_PAREN_RE = re.compile(
+    r"^([A-ZÀ-Þ][A-ZÀ-Þ’' -]{0,30}?)\s*\(\s*(?:see|sec|\^ee|s[eé]e)\b[^)]*\)\s*[.,:;]?\s*(.*)$",
+    re.I,
+)
+_SEE_ALSO_COMMA_RE = re.compile(
+    r"^([A-ZÀ-Þ][A-ZÀ-Þ’' -]{0,30}?)\s*,\s*(?:see|sec)\s+(?:also\s+)?[A-Za-zÀ-Þ’' ,.-]+[.]?$",
+    re.I,
+)
+
+
+def _extract_see_also_heading(line: str) -> tuple[str, str]:
+    """Extract an uppercase surname heading when followed by a '(see also ...)' or ', see ...' annotation.
+
+    Returns ``(heading, remainder)``. Does NOT strip data parentheticals like ``MAPLE (John, m.r.)``.
+    """
+    m = _SEE_ALSO_PAREN_RE.match(line)
+    if m:
+        cand = m.group(1).strip().rstrip(".,:")
+        if cand and cand.isupper() and len(cand.split()) <= 2 and not VR_HEADER_WORDS_RE.search(cand):
+            rem = m.group(2).lstrip(",.;: ").strip()
+            return cand, rem
+    m2 = _SEE_ALSO_COMMA_RE.match(line)
+    if m2:
+        cand = m2.group(1).strip().rstrip(".,:")
+        if cand and cand.isupper() and len(cand.split()) <= 2 and not VR_HEADER_WORDS_RE.search(cand):
+            return cand, ""
+    return "", line
+
+
 def _identified(events: Iterable[Event]) -> Iterator[Event]:
-    occurrences: Counter[tuple[str, str, str]] = Counter()
+    occurrences: Counter[tuple[str, str, str, str]] = Counter()
     for event in events:
-        identity = (event.volume_id, event.page_ref, event.raw_text)
+        identity = (event.volume_id, event.page_ref, event.surname, event.raw_text)
         occurrences[identity] += 1
         yield replace(event, event_id=_key(*identity, occurrences[identity]))
 
@@ -522,6 +551,28 @@ def parse_vr_entries(text: str, *, town: str, volume_id: str) -> list[Event]:
                 if location := re.search(r"\d+$", label.strip("]")):
                     page = location[0]
                 continue
+            # Join up to 2 continuation lines for an unclosed '(see ...' surname cross-reference.
+            if (
+                re.match(r"^[A-ZÀ-Þ][A-ZÀ-Þ’' -]{0,30}?\s*\(\s*(?:see|sec|\^ee)\b", line, re.I)
+                and ")" not in line
+            ):
+                for _ in range(2):
+                    if idx >= len(raw_lines):
+                        break
+                    nxt = raw_lines[idx].strip()
+                    if not nxt:
+                        break
+                    line = f"{line} {nxt}"
+                    raw = f"{raw} {nxt}"
+                    idx += 1
+                    if ")" in nxt:
+                        break
+            see_head, see_rem = _extract_see_also_heading(line)
+            if see_head:
+                heading = see_head
+                if not see_rem:
+                    continue
+                line = f"{see_head}, {see_rem}"
             if label.upper() in {"VITAL RECORDS", "INTENTIONS", "APPENDIX", "BIRTHS", "MARRIAGES", "DEATHS"} or (
                 label.isupper() and " " in label and VR_HEADER_WORDS_RE.search(label)
             ) or (
@@ -600,7 +651,7 @@ class _ArchiveRedirect(HTTPRedirectHandler):
 
 
 def parse_vr_text(conn: sqlite3.Connection, file_or_url: str | Path, *, town: str,
-                  volume_id: str) -> int:
+                  volume_id: str, replace_existing: bool = False) -> int:
     """Ingest a local transcription or an explicitly selected public-domain IA OCR URL."""
     source = str(file_or_url)
     remote = "://" in source
@@ -620,6 +671,11 @@ def parse_vr_text(conn: sqlite3.Connection, file_or_url: str | Path, *, town: st
         _save_volume(conn, volume_id, repo="archive.org" if remote else "local",
                      title=Path(urlsplit(source).path if remote else source).name,
                      locality=town, source_url=source if remote else "")
+        if replace_existing:
+            conn.execute(
+                "DELETE FROM events WHERE volume_id=? AND extraction_method='structured_parse'",
+                (volume_id,),
+            )
         inserted = sum(_insert_event(conn, event) for event in entries)
         _refresh_volume(conn, volume_id)
     return inserted
@@ -1344,6 +1400,7 @@ def main(argv: Sequence[str] | None = None, *, root: str | Path | None = None) -
     vr.add_argument("file_or_url", help="Local transcription or public-domain Internet Archive _djvu.txt URL")
     vr.add_argument("--town", required=True)
     vr.add_argument("--volume-id", required=True)
+    vr.add_argument("--replace", action="store_true", help="Transactionally replace prior structured_parse events for this volume_id")
     match = commands.add_parser("match-frontier")
     match.add_argument("--limit", type=_limit, default=50)
     match.add_argument("--exclude-inflight", action="store_true", help="Skip people leased on the blackboard or staged in unintegrated contributions")
@@ -1357,7 +1414,13 @@ def main(argv: Sequence[str] | None = None, *, root: str | Path | None = None) -
     try:
         with closing(connect(args.db or args.root / DEFAULT_DB)) as conn:
             if args.command == "parse-vr-text":
-                count = parse_vr_text(conn, args.file_or_url, town=args.town, volume_id=args.volume_id)
+                count = parse_vr_text(
+                    conn,
+                    args.file_or_url,
+                    town=args.town,
+                    volume_id=args.volume_id,
+                    replace_existing=args.replace,
+                )
                 print(f"Added {count} events to {args.volume_id}")
             elif args.command == "ingest-local-scans":
                 for key, value in ingest_local_scans(conn, args.root, limit=args.limit).items():

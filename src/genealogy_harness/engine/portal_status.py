@@ -1169,9 +1169,29 @@ CANONICAL_RECHECK_URLS: dict[str, str] = {
 
 _CHALLENGE_NOTE_RE = re.compile(
     r"\b(?:turnstile|recaptcha|hcaptcha|captcha|cloudflare|cf-mitigated|managed\s+challenge|"
-    r"security\s+verification|anubis|imperva|just\s+a\s+moment|bot\s+check|are\s+you\s+human)\b",
+    r"security\s+verification|anubis|imperva|just\s+a\s+moment|bot\s+check|are\s+you\s+human|"
+    r"verify\s+you\s+are\s+human)\b",
     re.I,
 )
+_SITE_WIDE_403_RE = re.compile(r"\b(?:whole[-\s]site|site[-\s]wide|account[-\s]wide)\s+(?:403|block|ban)\b", re.I)
+
+
+def is_ia_lending_restricted(metadata: dict | None) -> bool:
+    """Return True when Internet Archive item metadata explicitly marks a lending-only item."""
+    if not isinstance(metadata, dict):
+        return False
+    inner = metadata.get("metadata") if isinstance(metadata.get("metadata"), dict) else metadata
+    val = inner.get("access-restricted-item")
+    if val is True or (isinstance(val, str) and val.strip().lower() in {"true", "1", "yes"}):
+        return True
+    if inner.get("lending___status") or inner.get("borrowable") in {True, "true", "1"}:
+        return True
+    cols = inner.get("collection")
+    if isinstance(cols, str):
+        cols = [cols]
+    if isinstance(cols, list) and any(str(c).strip().lower() in {"inlibrary", "printdisabled"} for c in cols):
+        return True
+    return False
 _CLI_403_NOTE_RE = re.compile(
     r"(?:\bterminal\s+request\b|\bdirect\s+(?:https?|open|public|publisher|fetch)\b|"
     r"\bweb\s+reader\b|\bcurl\b|\burllib\b|\bheadless\s+(?:fetch|request)\b|\bcli_open\b)",
@@ -1767,15 +1787,22 @@ def _record_usage_unlocked(
         raise ValueError(f"Invalid portal status '{status}' (allowed: {', '.join(sorted(VALID_STATUSES))})")
     if client not in VALID_CLIENTS:
         raise ValueError(f"Invalid client '{client}' (allowed: {', '.join(sorted(VALID_CLIENTS))})")
-    if status == "blocked" and normalize_origin(origin_or_url) in FILM_LEVEL_BLOCK_ORIGINS and not site_wide:
-        # A single "Image Restricted" film is a film-level wall, not a site-wide portal block.
-        status = "ok"
-        note = f"[film-level restriction, portal not blocked] {note}".strip()
-    # Auto-classify transient bot/CAPTCHA challenges logged as 'blocked' into 'turnstile' so they
-    # receive progressive backoff instead of permanently locking the origin.
+    # Always classify bot/CAPTCHA challenges BEFORE any film-level rewrite so a
+    # Turnstile/CAPTCHA hit on FamilySearch or Ancestry is never downgraded to 'ok'.
     if status == "blocked" and not site_wide and _CHALLENGE_NOTE_RE.search(note or ""):
         status = "turnstile"
         note = f"[reclassified from blocked -> turnstile] {note}".strip()
+    elif (
+        status == "blocked"
+        and normalize_origin(origin_or_url) in FILM_LEVEL_BLOCK_ORIGINS
+        and not site_wide
+        and client != "cli"
+        and not _CLI_403_NOTE_RE.search(note or "")
+        and not _SITE_WIDE_403_RE.search(note or "")
+    ):
+        # A single "Image Restricted" film is a film-level wall, not a site-wide portal block.
+        status = "ok"
+        note = f"[film-level restriction, portal not blocked] {note}".strip()
     if queries < 0:
         raise ValueError("queries must be >= 0")
     now = now or datetime.now(timezone.utc)

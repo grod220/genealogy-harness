@@ -613,6 +613,9 @@ def release_unit(
     unit_id: str,
     service: str,
     run_id: str,
+    band: str = "",
+    surname_skel: str = "",
+    force: bool = False,
     root: Path = ROOT,
     now: datetime | None = None,
 ) -> dict[str, Any]:
@@ -621,25 +624,54 @@ def release_unit(
     events_path, lock_path = blackboard_paths(root)
     with _blackboard_lock(lock_path):
         state = load_state(root)
-        cur = state.active_leases(now=now).get(unit_id) or {}
+        active = state.active_leases(now=now)
+        resolved_uid = unit_id
+        cur = active.get(resolved_uid) or {}
+        if not cur or cur.get("released"):
+            cand_uid = canonical_work_unit_id(unit_id, band=band, surname_skel=surname_skel)
+            if cand_uid in active and not active[cand_uid].get("released"):
+                resolved_uid = cand_uid
+                cur = active[cand_uid]
+            else:
+                norm_target = unit_id.strip().lower()
+                matches = [
+                    (uid, rec)
+                    for uid, rec in active.items()
+                    if not rec.get("released")
+                    and str(rec.get("archival_id") or "").strip().lower() == norm_target
+                    and (not band or str(rec.get("band") or "").strip() == band.strip())
+                    and (not service or rec.get("service") == service)
+                    and (not run_id or rec.get("run_id") == run_id)
+                ]
+                if len(matches) == 1:
+                    resolved_uid, cur = matches[0]
+                elif len(matches) > 1:
+                    return {
+                        "released": False,
+                        "reason": "ambiguous",
+                        "unit_id": unit_id,
+                        "matching_bands": [str(r.get("band") or "") for _, r in matches],
+                    }
         if not cur or cur.get("released"):
             return {"released": False, "reason": "not_active", "unit_id": unit_id}
         cur_gen = cur.get("generation")
-        gen_ok = bool(cur_gen and generation and generation == cur_gen)
-        if cur_gen and generation != cur_gen:
-            return {"released": False, "reason": "generation_mismatch", "unit_id": unit_id}
-        if not gen_ok and (not service or not run_id):
-            return {"released": False, "reason": "missing_service_or_run_id", "unit_id": unit_id}
+        if cur_gen and not (force and generation is None):
+            if not generation or generation != cur_gen:
+                return {"released": False, "reason": "generation_mismatch", "unit_id": resolved_uid}
+        elif not cur_gen and (not service or not run_id):
+            return {"released": False, "reason": "missing_service_or_run_id", "unit_id": resolved_uid}
+        if force and (not service or not run_id):
+            return {"released": False, "reason": "missing_service_or_run_id", "unit_id": resolved_uid}
         if service and service != cur.get("service"):
-            return {"released": False, "reason": "not_current_holder", "unit_id": unit_id}
+            return {"released": False, "reason": "not_current_holder", "unit_id": resolved_uid}
         if run_id and run_id != cur.get("run_id"):
-            return {"released": False, "reason": "not_current_holder", "unit_id": unit_id}
+            return {"released": False, "reason": "not_current_holder", "unit_id": resolved_uid}
         eff_service = service or cur.get("service", "")
         eff_run_id = run_id or cur.get("run_id", "")
         next_clk = state.version_epoch + 1
         ev = {
             "kind": "lease",
-            "unit_id": unit_id,
+            "unit_id": resolved_uid,
             "service": eff_service,
             "run_id": eff_run_id,
             "person_id": cur.get("person_id", ""),
@@ -653,7 +685,7 @@ def release_unit(
         events_path.parent.mkdir(parents=True, exist_ok=True)
         with events_path.open("a", encoding="utf-8") as fh:
             fh.write(json.dumps(ev, ensure_ascii=False, sort_keys=True) + "\n")
-    return {"released": True, "unit_id": unit_id, "lease": ev}
+    return {"released": True, "unit_id": resolved_uid, "lease": ev}
 
 
 def record_negative_band(
@@ -1356,7 +1388,10 @@ def main(argv: list[str] | None = None) -> int:
 
     rl = sub.add_parser("release", help="Release an active CRDT work-unit lease")
     rl.add_argument("--unit-id", "--archival-id", dest="unit_id", required=True)
+    rl.add_argument("--band", default="")
+    rl.add_argument("--surname-skel", default="")
     rl.add_argument("--generation")
+    rl.add_argument("--force", action="store_true", help="Release matching (service, run_id) lease without generation token")
     rl.add_argument("--service", "--provider", dest="service", default="")
     rl.add_argument("--run-id", default="")
     rl.add_argument("--json", action="store_true")
@@ -1411,7 +1446,16 @@ def main(argv: list[str] | None = None) -> int:
         return 0 if res["granted"] else 2
 
     if args.command == "release":
-        res = release_unit(unit_id=args.unit_id, service=args.service, run_id=args.run_id, root=root, generation=args.generation)
+        res = release_unit(
+            unit_id=args.unit_id,
+            service=args.service,
+            run_id=args.run_id,
+            band=args.band,
+            surname_skel=args.surname_skel,
+            force=args.force,
+            root=root,
+            generation=args.generation,
+        )
         if args.json:
             print(json.dumps(res, indent=2))
         else:

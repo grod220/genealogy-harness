@@ -719,19 +719,37 @@ def find_cycles(parent_to_children: dict[str, list[str]], all_ids: set[str]) -> 
     return cycles
 
 
+_ADOPTIVE_PREFIX_RE = re.compile(r"^\s*adoptive\s+(?:father|mother|parent)\b", re.I)
+_LEGAL_FATHER_PREFIX_RE = re.compile(r"^\s*legal\s*(?:/\s*documented)?\s+father\b", re.I)
+_PATH_OR_URL_RE = re.compile(r"(?:https?://\S+|(?:[A-Za-z0-9_.-]+/){2,}[A-Za-z0-9_.-]+)")
+
+
 def is_adoptive_or_legal_non_bio(rel: dict, child_rels: list[dict]) -> bool:
     """Distinguish adoptive / legal-non-biological parent edges from biological ones."""
     kind = rel.get("parent_kind")
     if kind in {"adoptive", "legal", "biological"}:
         return kind != "biological"
-    note = f"{rel.get('note', '')} {rel.get('relation', '')} {rel.get('role', '')}".lower()
-    if "adoptive" in note or "adopt" in str(rel.get("relation", "")).lower():
+    relation_txt = str(rel.get("relation", "") or "").lower()
+    if "adopt" in relation_txt:
         return True
-    # Older records sometimes encode this distinction only in the relationship notes.
-    return ("legal / documented father" in note or "legal father" in note) and any(
-        r is not rel and "biological father" in str(r.get("note", "")).lower()
-        for r in child_rels
-    )
+    # Strip file paths/URLs (e.g. folder slugs containing '-adoptive-') and restrict
+    # legacy note fallback to explicit role-on-this-edge declarations at note start
+    # so branch-anchor descriptions ('adoptive line', 'adoptive mom Gladys') never
+    # sever biological parent edges further up a presentation branch.
+    raw_note = _PATH_OR_URL_RE.sub(" ", str(rel.get("note", "") or ""))
+    role_txt = str(rel.get("role", "") or "").strip()
+    if _ADOPTIVE_PREFIX_RE.search(raw_note) or _ADOPTIVE_PREFIX_RE.search(role_txt):
+        return True
+    if _LEGAL_FATHER_PREFIX_RE.search(raw_note) or _LEGAL_FATHER_PREFIX_RE.search(role_txt):
+        return any(
+            r is not rel
+            and (
+                r.get("parent_kind") == "biological"
+                or "biological father" in str(r.get("note", "")).lower()
+            )
+            for r in child_rels
+        )
+    return False
 
 
 def parent_relationships_by_child(people_by_id: dict[str, dict], rels: list[dict]) -> dict[str, list[dict]]:
