@@ -576,7 +576,8 @@ def main(argv: list[str] | None = None) -> int:
     p_pii.add_argument("target", nargs="?", default=".", help="Directory, .whl, or .tar.gz file to scan")
     p_pii.add_argument("--denylist", default=None, help="Optional private denylist file")
     p_pii.add_argument("--staged", action="store_true", help="Scan git-staged index blobs only")
-    p_pii.add_argument("--history", action="store_true", help="Scan all reachable git commits and blobs")
+    p_pii.add_argument("--history", action="store_true", help="Scan reachable git commits and blobs")
+    p_pii.add_argument("--rev-range", default=None, help="Optional git revision range for --history (e.g. origin/main..HEAD)")
     p_pii.add_argument("--export-denylist", default=None, help="Generate a rarity-filtered denylist from TARGET archive")
 
     args = parser.parse_args(cleaned_argv)
@@ -591,6 +592,8 @@ def main(argv: list[str] | None = None) -> int:
             pii_argv.append("--staged")
         if args.history:
             pii_argv.append("--history")
+        if args.rev_range:
+            pii_argv += ["--rev-range", args.rev_range]
         if args.export_denylist:
             pii_argv += ["--export-denylist", args.export_denylist]
         return pii_guard.main(pii_argv)

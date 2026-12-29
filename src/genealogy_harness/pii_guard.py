@@ -466,15 +466,17 @@ def scan_history(
     root: Path,
     *,
     denylist_path: Path | None = None,
+    rev_range: str | None = None,
 ) -> list[dict[str, str | int]]:
-    """Scan all reachable git commits (authors, emails, messages) and blobs in history."""
+    """Scan git commits (authors, emails, messages) and blobs across `--all` or a specific `rev_range`."""
     extra = load_denylist(denylist_path)
     findings: list[dict[str, str | int]] = []
+    rev_spec = rev_range.strip() if rev_range and rev_range.strip() else "--all"
 
     # 1. Commit metadata (author/committer name, email, subject, body)
     test_merge = _github_actions_test_merge(root)
     log_out = subprocess.check_output(
-        ["git", "log", "--all", "--format=%H%x1f%an%x1f%ae%x1f%cn%x1f%ce%x1f%s%n%b%x1e"],
+        ["git", "log", rev_spec, "--format=%H%x1f%an%x1f%ae%x1f%cn%x1f%ce%x1f%s%n%b%x1e"],
         cwd=root,
         text=True,
         errors="replace",
@@ -491,9 +493,9 @@ def scan_history(
         body = f"{author} <{author_email}> / {committer} <{committer_email}> | {message}"
         findings.extend(scan_text(f"git-commit:{sha[:12]}", body, extra, skip_denylist=False))
 
-    # 2. All reachable blobs
+    # 2. Reachable blobs in scope
     rev_out = subprocess.check_output(
-        ["git", "rev-list", "--all", "--objects"],
+        ["git", "rev-list", rev_spec, "--objects"],
         cwd=root,
         text=True,
         errors="replace",
@@ -611,7 +613,12 @@ def main(argv: list[str] | None = None) -> int:
         help="Optional owner-local denylist file (kept outside public repo)",
     )
     parser.add_argument("--staged", action="store_true", help="Scan git-staged index blobs only (for pre-commit hooks)")
-    parser.add_argument("--history", action="store_true", help="Scan all reachable git commits and blobs")
+    parser.add_argument("--history", action="store_true", help="Scan reachable git commits and blobs")
+    parser.add_argument(
+        "--rev-range",
+        default=None,
+        help="Optional git revision range for --history (e.g. origin/main..HEAD); defaults to --all",
+    )
     parser.add_argument(
         "--export-denylist",
         type=Path,
@@ -632,7 +639,7 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         if args.history:
-            findings = scan_history(target, denylist_path=args.denylist)
+            findings = scan_history(target, denylist_path=args.denylist, rev_range=args.rev_range)
         elif target.is_file() and target.suffix == ".whl":
             findings = scan_wheel(target, denylist_path=args.denylist)
         elif target.is_file() and (target.name.endswith(".tar.gz") or target.suffix == ".tgz"):
