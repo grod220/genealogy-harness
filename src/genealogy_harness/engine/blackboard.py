@@ -172,6 +172,10 @@ class BlackboardState:
             cur = self.leases.get(uid)
             cur_clk = (int(cur["clock"][0]), str(cur["clock"][1])) if cur and cur.get("clock") else None
             if cur is None or cur_clk is None or cur_clk < clk:
+                ev_ts = str(ev.get("ts_utc") or "")
+                ev_leased = str(ev.get("leased_utc") or "")
+                prev_leased = str((cur or {}).get("leased_utc") or (cur or {}).get("ts_utc") or "")
+                eff_leased = ev_leased or (prev_leased if bool(ev.get("released", False)) else ev_ts) or ev_ts
                 self.leases[uid] = {
                     "unit_id": uid,
                     "generation": ev.get("generation"),
@@ -181,6 +185,8 @@ class BlackboardState:
                     "archival_id": str(ev.get("archival_id") or ""),
                     "band": str(ev.get("band") or ""),
                     "released": bool(ev.get("released", False)),
+                    "ts_utc": ev_ts,
+                    "leased_utc": eff_leased,
                     "expires_utc": str(ev.get("expires_utc") or ""),
                     "clock": [clk[0], clk[1]],
                 }
@@ -264,13 +270,22 @@ class BlackboardState:
         }
 
 
-_CHECKPOINT_VERSION = 1
+_CHECKPOINT_VERSION = 2
 _CHECKPOINT_MIN_BYTES = 16384
 
 
 def _checkpoint_path(root: Path) -> Path:
     events_path, _ = blackboard_paths(root)
     return events_path.with_suffix(".checkpoint.json")
+
+
+def _readonly_checkpoint_path(event_paths: list[Path]) -> Path | None:
+    """Locate an existing checkpoint beside event_paths without writing probe files or creating dirs."""
+    for p in event_paths:
+        cand = p.with_suffix(".checkpoint.json")
+        if cand.is_file():
+            return cand
+    return None
 
 
 def _apply_tail_lines(state: BlackboardState, raw_bytes: bytes) -> int:
@@ -291,18 +306,21 @@ def _apply_tail_lines(state: BlackboardState, raw_bytes: bytes) -> int:
     return consumed
 
 
-def load_state(root: Path = ROOT) -> BlackboardState:
-    """Load the shared CRDT state with incremental byte-offset checkpointing over append-only logs."""
+def load_state(root: Path = ROOT, *, readonly: bool = False) -> BlackboardState:
+    """Load the shared CRDT state with incremental byte-offset checkpointing over append-only logs.
+
+    When `readonly=True`, never creates directories, write-probe files, or checkpoint files on disk.
+    """
     event_paths = [p for p in _all_blackboard_event_paths(root) if p.is_file()]
     if not event_paths:
         return BlackboardState()
 
-    ckpt_file = _checkpoint_path(root)
+    ckpt_file = _readonly_checkpoint_path(event_paths) if readonly else _checkpoint_path(root)
     ckpt_files: dict[str, dict[str, int]] = {}
     state = BlackboardState()
     can_resume = False
 
-    if ckpt_file.is_file():
+    if ckpt_file is not None and ckpt_file.is_file():
         try:
             raw_ckpt = json.loads(ckpt_file.read_text(encoding="utf-8"))
             if (
@@ -381,7 +399,7 @@ def load_state(root: Path = ROOT) -> BlackboardState:
             advanced = True
         new_offsets[pk] = {"dev": st.st_dev, "ino": st.st_ino, "offset": end_off}
 
-    if advanced and total_bytes >= _CHECKPOINT_MIN_BYTES:
+    if not readonly and ckpt_file is not None and advanced and total_bytes >= _CHECKPOINT_MIN_BYTES:
         tmp = ckpt_file.parent / f".{ckpt_file.name}.{uuid4().hex}.tmp"
         try:
             ckpt_file.parent.mkdir(parents=True, exist_ok=True)

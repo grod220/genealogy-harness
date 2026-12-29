@@ -35,7 +35,7 @@ from genealogy_harness.config import (
     parse_subscription_expiry as _parse_subscription_expiry,
     resolve_archive_root as _resolve_archive_root,
 )
-from genealogy_harness.engine import blackboard, check_contribution, portal_status, session_guard
+from genealogy_harness.engine import blackboard, check_contribution, ops_status_viz, portal_status, session_guard
 from genealogy_harness.filelock import exclusive_lock as _exclusive_lock
 
 DEFAULT_HOST = "127.0.0.1"
@@ -248,8 +248,10 @@ def _parse_run_notes(path: Path) -> list[dict[str, Any]]:
             continue
         if not isinstance(row, dict):
             continue
-        if row.get("action") == "retract" and row.get("retracted_id"):
-            retracted.add(str(row["retracted_id"]))
+        if (row.get("action") == "retract" and row.get("retracted_id")) or (
+            row.get("kind") == "retract" and row.get("retract_id")
+        ):
+            retracted.add(str(row.get("retracted_id") or row.get("retract_id")))
             continue
         nid = str(row.get("id") or f"n{len(order) + 1}")
         if nid not in notes:
@@ -262,6 +264,11 @@ def _parse_run_notes(path: Path) -> list[dict[str, Any]]:
             "line": str(row.get("line") or ""),
             "anchor": str(row.get("anchor") or ""),
             "text": str(row.get("text") or ""),
+            "line_id": row.get("line_id"),
+            "person_id": row.get("person_id"),
+            "event_year": row.get("event_year"),
+            "generation": row.get("generation"),
+            "place": row.get("place"),
         }
     return [notes[nid] for nid in order if nid not in retracted and notes[nid].get("text")]
 
@@ -274,7 +281,14 @@ def _extract_perspective_lines(
     label_a, label_b = "Line A", "Line B"
     pct_a: Any = None
     pct_b: Any = None
-    persp_map = cur.get("perspectives") if isinstance(cur.get("perspectives"), dict) else {}
+    raw_persp = cur.get("perspectives")
+    persp_map: dict[str, Any] = {}
+    if isinstance(raw_persp, dict):
+        persp_map = raw_persp
+    elif isinstance(raw_persp, list):
+        for item in raw_persp:
+            if isinstance(item, dict) and item.get("id"):
+                persp_map[str(item["id"])] = item
 
     def _pct_from_entry(entry: Any) -> Any:
         if isinstance(entry, dict):
@@ -381,45 +395,8 @@ def _summarize_archived_report(
 
 
 def _velocity_range(vel_path: Path) -> dict[str, Any]:
-    if not vel_path.is_file():
-        return {"available": False, "closures_per_active_hour_low": None, "closures_per_active_hour_high": None, "sample_runs": 0}
-    rates: list[float] = []
-    try:
-        for raw in vel_path.read_text(encoding="utf-8").splitlines():
-            line = raw.strip()
-            if not line:
-                continue
-            try:
-                row = json.loads(line)
-            except ValueError:
-                continue
-            if not isinstance(row, dict):
-                continue
-            val = 0.0
-            for key in ("resolved_per_hour", "leaves_per_hour"):
-                try:
-                    cand = float(row.get(key))
-                except (TypeError, ValueError):
-                    continue
-                if math.isfinite(cand) and cand > 0:
-                    val = cand
-                    break
-            if val > 0:
-                rates.append(val)
-    except OSError:
-        return {"available": False, "closures_per_active_hour_low": None, "closures_per_active_hour_high": None, "sample_runs": 0}
-    if not rates:
-        return {"available": False, "closures_per_active_hour_low": None, "closures_per_active_hour_high": None, "sample_runs": 0}
-    rates.sort()
-    n = len(rates)
-    low = rates[max(0, int(n * 0.25))]
-    high = rates[min(n - 1, int(n * 0.75))]
-    return {
-        "available": True,
-        "closures_per_active_hour_low": round(low, 1),
-        "closures_per_active_hour_high": round(high, 1),
-        "sample_runs": n,
-    }
+    full = ops_status_viz.parse_velocity_full(vel_path)
+    return {k: v for k, v in full.items() if k != "points"}
 
 
 class OpsStatusCollector:
@@ -433,6 +410,7 @@ class OpsStatusCollector:
         self._burn_refresh_lock = threading.Lock()
         self._power_refresh_lock = threading.Lock()
         self._providers_refresh_lock = threading.Lock()
+        self._viz_refresh_lock = threading.Lock()
         self._refreshing: set[str] = set()
         self._bb_cache: tuple[tuple[Any, ...] | None, Any, float] = (None, None, 0.0)
         self._queue_cache: tuple[float, dict[str, Any]] = (0.0, {})
@@ -440,6 +418,11 @@ class OpsStatusCollector:
         self._burn_cache: tuple[float, dict[str, dict[str, Any]]] = (0.0, {})
         self._power_cache: tuple[float, dict[str, Any]] = (0.0, {})
         self._providers_cache: tuple[float, dict[str, Any]] = (0.0, {})
+        self._portal_file_cache: tuple[tuple[int, int] | None, dict[str, Any] | None, str | None] = (None, None, None)
+        self._apf_cache: tuple[tuple[Any, ...] | None, dict[str, Any] | None, str | None] = (None, None, None)
+        self._vel_cache: tuple[tuple[int, int] | None, dict[str, Any]] = (None, {})
+        self._summary_index_cache: tuple[tuple[int, int, int], dict[str, Path], list[dict[str, Any]]] = ((0, 0, 0), {}, [])
+        self._viz_cache: tuple[str, dict[str, Any]] = ("", {})
 
     def _trigger_bg_refresh(self, key: str, fn: Any) -> None:
         with self._lock:
@@ -502,7 +485,7 @@ class OpsStatusCollector:
                         "error": None,
                     }
             try:
-                state = blackboard.load_state(self.archive_root)
+                state = blackboard.load_state(self.archive_root, readonly=True)
                 with self._lock:
                     self._bb_cache = (sigs, state, now_ts)
                 return state, {
@@ -705,6 +688,109 @@ class OpsStatusCollector:
             )
         return out
 
+    def _get_portals_raw(self) -> tuple[dict[str, Any] | None, str | None, tuple[int, int] | None, bool]:
+        ps_path = self.archive_root / "project/portal-status.json"
+        ps_sig = _file_sig(ps_path)
+        with self._lock:
+            c_sig, c_data, c_err = self._portal_file_cache
+            if ps_sig is not None and ps_sig == c_sig:
+                return c_data, c_err, ps_sig, True
+        ps_data, ps_err = _read_json_safe(ps_path)
+        with self._lock:
+            self._portal_file_cache = (ps_sig, ps_data, ps_err)
+        return ps_data, ps_err, ps_sig, False
+
+    def _get_velocity(self) -> dict[str, Any]:
+        vel_path = self.archive_root / ".cache/run-velocity.jsonl"
+        vsig = _file_sig(vel_path)
+        with self._lock:
+            c_sig, c_val = self._vel_cache
+            if vsig is not None and vsig == c_sig and c_val:
+                return dict(c_val)
+        val = _velocity_range(vel_path)
+        with self._lock:
+            self._vel_cache = (vsig, val)
+        return dict(val)
+
+    def _get_summary_index(self) -> tuple[dict[str, Path], list[dict[str, Any]]]:
+        sum_dir = self.archive_root / ".cache/run-summaries"
+        dsig = ops_status_viz._dir_sig(sum_dir, ".json")
+        with self._lock:
+            c_sig, c_paths, c_avail = self._summary_index_cache
+            if dsig == c_sig and c_sig[0] > 0:
+                return dict(c_paths), [dict(x) for x in c_avail]
+        summary_paths: dict[str, Path] = {}
+        available_runs: list[dict[str, Any]] = []
+        if sum_dir.is_dir():
+            cand_files = sorted(sum_dir.glob("*.json"), key=lambda p: p.stat().st_mtime, reverse=True)
+            for sf in cand_files:
+                summary_paths[sf.stem] = sf
+            for sf in cand_files[:15]:
+                rid = sf.stem
+                sdata, _ = _read_json_safe(sf)
+                ver = (sdata or {}).get("verdict") or {}
+                cur_s = (sdata or {}).get("current") or {}
+                available_runs.append(
+                    {
+                        "run_id": rid,
+                        "ts_utc": cur_s.get("captured_utc")
+                        or datetime.fromtimestamp(sf.stat().st_mtime, tz=timezone.utc).isoformat(timespec="seconds"),
+                        "grade": str(ver.get("grade") or ""),
+                        "verdict_label": str(ver.get("tier") or ""),
+                        "has_summary": True,
+                    }
+                )
+        with self._lock:
+            self._summary_index_cache = (dsig, summary_paths, available_runs)
+        return dict(summary_paths), [dict(x) for x in available_runs]
+
+    def collect_viz(self, *, now: datetime | None = None) -> dict[str, Any]:
+        """Return the mtime-cached read-only JSON payload for `/api/viz`."""
+        now_dt = now or datetime.now(timezone.utc)
+        bb_paths = self._readonly_blackboard_candidates()
+        viz_ver = ops_status_viz.compute_viz_version(self.archive_root, bb_paths)
+        with self._lock:
+            c_ver, c_payload = self._viz_cache
+            if c_ver == viz_ver and c_payload:
+                return c_payload
+        with self._viz_refresh_lock:
+            with self._lock:
+                c_ver, c_payload = self._viz_cache
+                if c_ver == viz_ver and c_payload:
+                    return c_payload
+            try:
+                arch_cfg = _load_archive_config(self.archive_root)
+            except Exception:
+                arch_cfg = {}
+            configured_perspectives = [
+                p for p in (arch_cfg.get("perspectives") or []) if isinstance(p, dict) and p.get("id")
+            ]
+            local_cfg = _load_local_portals(self.archive_root)
+            ps_data, _ps_err, _ps_sig, _ps_cached = self._get_portals_raw()
+            hb = read_heartbeat(self.archive_root)
+            cur_run_file = self.archive_root / ".cache/current-run"
+            cur_run_txt = ""
+            if cur_run_file.is_file():
+                try:
+                    cur_run_txt = cur_run_file.read_text(encoding="utf-8").strip()
+                except OSError:
+                    cur_run_txt = ""
+            active_run_id = str(hb.get("run_id") or cur_run_txt or "").strip()
+            payload = ops_status_viz.build_viz_payload(
+                self.archive_root,
+                now=now_dt,
+                configured_perspectives=configured_perspectives,
+                arch_cfg=arch_cfg,
+                local_cfg=local_cfg,
+                ps_data=ps_data,
+                active_run_id=active_run_id,
+                bb_paths=bb_paths,
+                viz_version=viz_ver,
+            )
+            with self._lock:
+                self._viz_cache = (viz_ver, payload)
+            return payload
+
     def collect(self, *, selected_run: str | None = None, now: datetime | None = None) -> dict[str, Any]:
         """Return the complete read-only JSON payload for `/api/status`."""
         now_dt = now or datetime.now(timezone.utc)
@@ -724,27 +810,35 @@ class OpsStatusCollector:
         local_cfg = _load_local_portals(self.archive_root)
         local_prefs = local_cfg.get("preferences") or {}
 
-        # 1. Portal status & auth preflight (priority portals ONLY — filters out stale Dec 7 low-priority portals)
+        # 1. Portal status & auth preflight (priority portals ONLY — mtime-cached JSON read)
         ps_path = self.archive_root / "project/portal-status.json"
-        ps_sig = _file_sig(ps_path)
+        ps_data, ps_err, ps_sig, ps_cached = self._get_portals_raw()
         ps_age = (now_ts - (ps_sig[0] / 1e9)) if ps_sig else None
-        ps_data, ps_err = _read_json_safe(ps_path)
         sources_meta.append(
             {
                 "name": "portal-status.json",
                 "age_label": _format_age(ps_age),
                 "ok": ps_err is None and ps_data is not None,
-                "cached": False,
+                "cached": ps_cached,
                 "error": ps_err,
             }
         )
         raw_portals = (ps_data or {}).get("portals") or {}
         apf_error: str | None = None
-        try:
-            apf = portal_status.auth_preflight(path=ps_path, include_dna=False, now=now_dt)
-        except Exception as exc:
-            apf_error = str(exc)[:120]
-            apf = {"action_required": [], "verify_live": [], "deferred": [], "ready": [], "keepalive_due": []}
+        apf_key = (ps_sig, int(now_ts // 15))
+        with self._lock:
+            c_apf_key, c_apf, c_apf_err = self._apf_cache
+        if ps_sig is not None and c_apf_key == apf_key and c_apf is not None:
+            apf = c_apf
+            apf_error = c_apf_err
+        else:
+            try:
+                apf = portal_status.auth_preflight(path=ps_path, include_dna=False, now=now_dt)
+            except Exception as exc:
+                apf_error = str(exc)[:120]
+                apf = {"action_required": [], "verify_live": [], "deferred": [], "ready": [], "keepalive_due": []}
+            with self._lock:
+                self._apf_cache = (apf_key, apf, apf_error)
         keepalive_origins = {str(k.get("origin")) for k in (apf.get("keepalive_due") or [])}
 
         portals_out: list[dict[str, Any]] = []
@@ -793,7 +887,11 @@ class OpsStatusCollector:
                     st_dt = _parse_iso(active_raw.get("started_utc"))
                     active_out = {
                         "owner": str(active_raw.get("owner") or "unknown"),
-                        "service": str(active_raw.get("service") or portal_status._service_of_owner(active_raw.get("owner"))),
+                        "service": ops_status_viz.normalize_service(
+                            active_raw.get("service") or portal_status._service_of_owner(active_raw.get("owner"))
+                        ),
+                        "started_utc": st_dt.isoformat(timespec="seconds") if st_dt else None,
+                        "expires_utc": exp_dt.isoformat(timespec="seconds"),
                         "age_minutes": round(max(0.0, (now_dt - st_dt).total_seconds()) / 60.0, 1) if st_dt else None,
                         "expires_in_minutes": round(max(0.0, (exp_dt - now_dt).total_seconds()) / 60.0, 1),
                         "planned_queries": active_raw.get("planned_queries"),
@@ -874,20 +972,10 @@ class OpsStatusCollector:
                     "age_label": f"{row.get('checked_age_hours')}h ago" if row.get("checked_age_hours") is not None else "",
                 }
             )
-        other_verify = [r for r in verify_live_rows if r not in auth_verify_rows]
-        if other_verify:
-            labels = ", ".join(str(r.get("label") or r.get("origin")) for r in other_verify)
-            banner_items.append(
-                {
-                    "kind": "verify_live",
-                    "severity": "warning",
-                    "title": f"Portal check due ({len(other_verify)})",
-                    "detail": f"Needs a 1-probe live check before next browser wave: {labels}.",
-                    "url": str(other_verify[0].get("login_url") or ""),
-                    "owner": "",
-                    "age_label": "stale",
-                }
-            )
+        # Stale-TTL portals whose last known status is still "ok" are an
+        # agent-internal 1-probe preflight reminder, not a user-facing warning
+        # or sign-in failure; keep them in the portals table without raising a
+        # top-level Warning banner or a misleading "Open at ..." login button.
 
         # 2. Subscriptions countdown (e.g., Archion pass)
         subs_out: list[dict[str, Any]] = []
@@ -972,16 +1060,18 @@ class OpsStatusCollector:
             bb_stats["active_leases"] = len(leases_map)
             bb_stats["negative_bands"] = len(getattr(bb_state, "negative_bands", {}) or {})
             bb_stats["clues"] = len(getattr(bb_state, "clues", {}) or {})
-            for _uid, ldata in sorted(leases_map.items(), key=lambda kv: str(kv[1].get("leased_utc") or ""), reverse=True):
+            for _uid, ldata in sorted(leases_map.items(), key=lambda kv: str(kv[1].get("leased_utc") or kv[1].get("ts_utc") or ""), reverse=True):
                 l_start = _parse_iso(ldata.get("leased_utc") or ldata.get("ts_utc"))
                 l_exp = _parse_iso(ldata.get("expires_utc"))
                 active_leases_out.append(
                     {
-                        "service": str(ldata.get("service") or "unknown"),
+                        "service": ops_status_viz.normalize_service(ldata.get("service")),
                         "run_id": str(ldata.get("run_id") or ""),
                         "person_id": str(ldata.get("person_id") or ""),
                         "archival_id": str(ldata.get("archival_id") or ""),
                         "band": str(ldata.get("band") or ""),
+                        "leased_utc": l_start.isoformat(timespec="seconds") if l_start else None,
+                        "expires_utc": l_exp.isoformat(timespec="seconds") if l_exp else None,
                         "age_minutes": round(max(0.0, (now_dt - l_start).total_seconds()) / 60.0, 1) if l_start else None,
                         "expires_in_minutes": round(max(0.0, (l_exp - now_dt).total_seconds()) / 60.0, 1) if l_exp else None,
                         "label": "Assigned (live step unknown)",
@@ -1003,19 +1093,53 @@ class OpsStatusCollector:
         run_active = phase not in {"completed", "idle"} and (
             matching_active_portal
             or bool(matching_leases)
+            or any_active_portal
             or (hb_age_min is not None and hb_age_min < 60.0)
         )
-        hb_stale = bool(run_active and hb_age_min is not None and hb_age_min >= STALE_HEARTBEAT_MINUTES)
+
+        # Multi-signal liveness: newest observed timestamp across coordinator, active portal sessions, and active leases
+        activity_signals: list[tuple[datetime, str]] = []
+        if hb_dt is not None:
+            activity_signals.append((hb_dt, "coordinator heartbeat"))
+        for p in portals_out:
+            s_act = p.get("active_session")
+            if isinstance(s_act, dict):
+                s_dt = _parse_iso(s_act.get("started_utc"))
+                if s_dt is not None:
+                    activity_signals.append((s_dt, f"{p['label']} session"))
+        for l_row in active_leases_out:
+            l_dt = _parse_iso(l_row.get("leased_utc"))
+            if l_dt is not None:
+                activity_signals.append((l_dt, f"{l_row['service']} lease"))
+        if active_run_id:
+            active_notes_preview = _parse_run_notes(self.archive_root / ".cache/run-notes" / f"{_safe_run_id(active_run_id)}.jsonl")
+            for n_row in active_notes_preview:
+                n_dt = _parse_iso(n_row.get("ts_utc"))
+                if n_dt is not None:
+                    activity_signals.append((n_dt, "discovery note"))
+
+        last_act_dt: datetime | None = None
+        last_act_src: str | None = None
+        if activity_signals:
+            last_act_dt, last_act_src = max(activity_signals, key=lambda x: x[0])
+        last_act_age_min = round(max(0.0, (now_dt - last_act_dt).total_seconds()) / 60.0, 1) if last_act_dt else None
+
+        hb_stale = bool(
+            run_active
+            and hb_age_min is not None
+            and hb_age_min >= STALE_HEARTBEAT_MINUTES
+            and (last_act_age_min is None or last_act_age_min >= STALE_HEARTBEAT_MINUTES)
+        )
         if hb_stale:
             banner_items.append(
                 {
                     "kind": "stale_heartbeat",
                     "severity": "warning",
-                    "title": f"No recent coordinator update ({int(round(hb_age_min or 0))}m)",
-                    "detail": "Long register sweeps can be quiet; check active portal locks below before assuming a stall.",
+                    "title": f"No recent activity ({int(round(last_act_age_min or hb_age_min or 0))}m)",
+                    "detail": "Neither coordinator nor portal sessions reported recently; verify active workers.",
                     "url": "",
                     "owner": "",
-                    "age_label": f"{int(round(hb_age_min or 0))}m",
+                    "age_label": f"{int(round(last_act_age_min or hb_age_min or 0))}m",
                 }
             )
         if hb.get("waiting_on_user"):
@@ -1035,34 +1159,62 @@ class OpsStatusCollector:
         rem_min = round((planned_dt - now_dt).total_seconds() / 60.0, 1) if planned_dt else None
         elapsed_min = round(max(0.0, (now_dt - started_dt).total_seconds()) / 60.0, 1) if started_dt else None
 
-        # Baseline deltas
+        # Baseline deltas (separate bio_portraits vs total_portraits_inventory)
         live_counts = self._get_live_counts()
+        tot_port_delta = (
+            (live_counts.get("portraits_count", 0) - int(base_data.get("portraits_count", 0)))
+            if (base_data and "portraits_count" in live_counts)
+            else None
+        )
         deltas_out = {
             "available": bool(base_data),
             "people_delta": (live_counts.get("people_count", 0) - int(base_data.get("people_count", 0))) if (base_data and "people_count" in live_counts) else None,
             "bio_ancestors_delta": None,
             "ceilings_delta": (live_counts.get("ceilings_count", 0) - int(base_data.get("ceilings_count", 0))) if (base_data and "ceilings_count" in live_counts) else None,
             "originals_delta": (live_counts.get("evidence_files", 0) - int(base_data.get("evidence_files", 0))) if (base_data and "evidence_files" in live_counts) else None,
-            "portraits_delta": (live_counts.get("portraits_count", 0) - int(base_data.get("portraits_count", 0))) if (base_data and "portraits_count" in live_counts) else None,
+            "portraits_delta": tot_port_delta,
+            "total_portraits_delta": tot_port_delta,
+            "bio_portraits_delta": None,
             "sources_delta": None,
         }
 
         queue_out, queue_src = self._get_queue(now_ts)
+        q_act = queue_out.get("unintegrated_actionable")
+        q_sing = queue_out.get("singletons")
+        queue_out["actionable_limit"] = 20
+        queue_out["singleton_limit"] = 8
+        queue_out["over_backpressure"] = bool(q_act is not None and q_act >= 20)
+        queue_out["singletons_ready_to_drain"] = bool(q_sing is not None and q_sing >= 8)
         sources_meta.append(queue_src)
-        vel_out = _velocity_range(self.archive_root / ".cache/run-velocity.jsonl")
+        vel_out = self._get_velocity()
 
         # 5. Sleep guard (strictly non-mutating prune=False), cached power, downtime, and cached providers
         sg_status = session_guard.awake_status(
             state_dir=self.archive_root / ".cache/session-guard", now=now_dt, prune=False
         )
         pwr = self._get_power(now_ts)
-        if pwr.get("warning"):
+        batt_pct = pwr.get("battery_pct")
+        sg_battery_risk = bool(run_active and pwr.get("on_ac") is False and sg_status.get("active"))
+        if pwr.get("warning") and isinstance(batt_pct, (int, float)) and batt_pct <= 25:
             banner_items.append(
                 {
                     "kind": "battery_warning",
                     "severity": "warning",
-                    "title": f"Running on battery ({pwr.get('battery_pct') or '?'}%)",
+                    "title": f"Low battery ({int(batt_pct)}%)",
                     "detail": str(pwr["warning"]),
+                    "url": "",
+                    "owner": "",
+                    "age_label": "now",
+                }
+            )
+        elif sg_battery_risk and isinstance(batt_pct, (int, float)) and batt_pct <= 25:
+            pct_s = f" ({int(batt_pct)}%)" if isinstance(batt_pct, (int, float)) else ""
+            banner_items.append(
+                {
+                    "kind": "battery_sleep_risk",
+                    "severity": "warning",
+                    "title": f"Active run on battery{pct_s} — sleep guard limited to AC",
+                    "detail": "macOS caffeinate only prevents idle system sleep on AC power; plug in to prevent pauses.",
                     "url": "",
                     "owner": "",
                     "age_label": "now",
@@ -1076,40 +1228,27 @@ class OpsStatusCollector:
         for pname in ("gemini", "claude", "codex"):
             pinfo = sb_eval.get(pname) or {}
             b = burn_5h.get(pname) or {}
+            used_val = pinfo.get("used_percent")
             providers_out.append(
                 {
                     "name": pname,
                     "status": str(pinfo.get("status") or "unknown"),
-                    "used_pct": pinfo.get("used_percent"),
+                    "metered": used_val is not None,
+                    "used_pct": used_val,
+                    "window_label": "7-day" if pname == "codex" else ("metered" if used_val is not None else "unmetered"),
+                    "soft_cap_pct": 80,
+                    "hard_cap_pct": 90,
+                    "pace_delta_pct": pinfo.get("pace_delta_pct"),
                     "resets_at": pinfo.get("resets_at_utc") or pinfo.get("resets_at"),
                     "turns_5h": b.get("turns_5h"),
                     "fresh_in_5h": b.get("fresh_in_5h"),
                     "output_5h": b.get("output_5h"),
+                    "unsplit_5h": b.get("unsplit_5h"),
                 }
             )
 
-        # 6. Run results, live notes, and concluded closeout summary (index ALL summaries; show top 15 + selected)
-        sum_dir = self.archive_root / ".cache/run-summaries"
-        available_runs: list[dict[str, Any]] = []
-        summary_paths: dict[str, Path] = {}
-        if sum_dir.is_dir():
-            cand_files = sorted(sum_dir.glob("*.json"), key=lambda p: p.stat().st_mtime, reverse=True)
-            for sf in cand_files:
-                summary_paths[sf.stem] = sf
-            for sf in cand_files[:15]:
-                rid = sf.stem
-                sdata, _ = _read_json_safe(sf)
-                ver = (sdata or {}).get("verdict") or {}
-                cur_s = (sdata or {}).get("current") or {}
-                available_runs.append(
-                    {
-                        "run_id": rid,
-                        "ts_utc": cur_s.get("captured_utc") or datetime.fromtimestamp(sf.stat().st_mtime, tz=timezone.utc).isoformat(timespec="seconds"),
-                        "grade": str(ver.get("grade") or ""),
-                        "verdict_label": str(ver.get("tier") or ""),
-                        "has_summary": True,
-                    }
-                )
+        # 6. Run results, live notes, and concluded closeout summary (mtime-cached directory index)
+        summary_paths, available_runs = self._get_summary_index()
 
         requested_run = (selected_run or "").strip()
         if requested_run:
@@ -1160,13 +1299,24 @@ class OpsStatusCollector:
             if eff_selected in summary_paths
             else None
         )
-        if selected_summary and eff_selected == _safe_run_id(active_run_id):
-            hm = selected_summary.get("headline_metrics") or {}
+        # Keep banner & run-stage bound to active/latest run — never let `?run=` history browsing overwrite them
+        latest_run_id = _safe_run_id(active_run_id) if active_run_id else (available_runs[0]["run_id"] if available_runs else "")
+        latest_summary = (
+            selected_summary
+            if (eff_selected == latest_run_id)
+            else (
+                _summarize_archived_report(latest_run_id, summary_paths[latest_run_id], configured_perspectives)
+                if latest_run_id in summary_paths
+                else None
+            )
+        )
+        if latest_summary and latest_run_id == _safe_run_id(active_run_id):
+            hm = latest_summary.get("headline_metrics") or {}
             if phase in {"completed", "closeout"} and not run_active:
-                if selected_summary.get("elapsed_hours") is not None:
-                    elapsed_min = round(float(selected_summary["elapsed_hours"]) * 60.0, 1)
-                if timed_wave is None and selected_summary.get("waves") is not None:
-                    timed_wave = selected_summary["waves"]
+                if latest_summary.get("elapsed_hours") is not None:
+                    elapsed_min = round(float(latest_summary["elapsed_hours"]) * 60.0, 1)
+                if timed_wave is None and latest_summary.get("waves") is not None:
+                    timed_wave = latest_summary["waves"]
                 deltas_out = {
                     "available": True,
                     "people_delta": hm.get("total_delta"),
@@ -1174,11 +1324,15 @@ class OpsStatusCollector:
                     "ceilings_delta": hm.get("ceilings_delta"),
                     "originals_delta": hm.get("evidence_delta"),
                     "portraits_delta": hm.get("portraits_delta"),
+                    "bio_portraits_delta": hm.get("portraits_delta"),
+                    "total_portraits_delta": tot_port_delta,
                     "sources_delta": None,
                 }
             else:
                 if deltas_out["bio_ancestors_delta"] is None and hm.get("bio_delta") is not None:
                     deltas_out["bio_ancestors_delta"] = hm["bio_delta"]
+                if deltas_out["bio_portraits_delta"] is None and hm.get("portraits_delta") is not None:
+                    deltas_out["bio_portraits_delta"] = hm["portraits_delta"]
 
         live_notes = (
             _parse_run_notes(self.archive_root / ".cache/run-notes" / f"{eff_selected}.jsonl")
@@ -1225,16 +1379,19 @@ class OpsStatusCollector:
             banner_headline = "Nothing needed — all clear"
             if run_active:
                 banner_subline = "Priority portals are healthy or in automatic cooldown; active run is moving."
-            elif selected_summary:
-                v_grade = selected_summary.get("verdict_grade") or ""
-                v_lbl = selected_summary.get("verdict_label") or "completed"
+            elif latest_summary:
+                v_grade = latest_summary.get("verdict_grade") or ""
+                v_lbl = latest_summary.get("verdict_label") or "completed"
                 v_tag = f"({v_lbl} {v_grade})".strip() if (v_lbl or v_grade) else ""
-                banner_subline = f"Latest run {eff_selected} finished {v_tag}; full results are below."
+                banner_subline = f"Latest run {latest_run_id} finished {v_tag}; full results are below."
             else:
                 banner_subline = "Priority portals are healthy or in automatic cooldown."
 
+        viz_ver = ops_status_viz.compute_viz_version(self.archive_root, self._readonly_blackboard_candidates())
+
         return {
             "generated_utc": now_dt.isoformat(timespec="seconds"),
+            "viz_version": viz_ver,
             "archive_title": arch_title,
             "banner": {
                 "state": banner_state,
@@ -1252,6 +1409,9 @@ class OpsStatusCollector:
                 "heartbeat_utc": hb_dt.isoformat(timespec="seconds") if hb_dt else None,
                 "heartbeat_age_minutes": hb_age_min,
                 "heartbeat_stale": hb_stale,
+                "last_activity_utc": last_act_dt.isoformat(timespec="seconds") if last_act_dt else None,
+                "last_activity_age_minutes": last_act_age_min,
+                "last_activity_source": last_act_src,
                 "heartbeat_note": hb.get("note"),
                 "next_step": hb.get("next_step"),
                 "waiting_on_user": hb.get("waiting_on_user"),
@@ -1282,6 +1442,7 @@ class OpsStatusCollector:
                     "run_id": sg_status.get("run_id") or "",
                     "remaining_minutes": sg_status.get("remaining_minutes"),
                     "expires_utc": sg_status.get("expires_utc"),
+                    "battery_risk": sg_battery_risk,
                     "note": "Sleep-guard 16h safety ceiling (not run end time)",
                 },
                 "power": pwr,
@@ -1299,6 +1460,14 @@ def collect_status(
     now: datetime | None = None,
 ) -> dict[str, Any]:
     return OpsStatusCollector(archive_root).collect(selected_run=selected_run, now=now)
+
+
+def collect_viz(
+    archive_root: Path | None = None,
+    *,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    return OpsStatusCollector(archive_root).collect_viz(now=now)
 
 
 def render_html() -> str:
@@ -1388,6 +1557,11 @@ def make_server(
                         err = json.dumps({"error": "unknown_run", "detail": str(exc)}).encode("utf-8")
                         self._send_bytes(err, "application/json; charset=utf-8", status=HTTPStatus.NOT_FOUND)
                         return
+                    raw = json.dumps(payload, ensure_ascii=False, allow_nan=False).encode("utf-8")
+                    self._send_bytes(raw, "application/json; charset=utf-8")
+                    return
+                if route == "/api/viz":
+                    payload = collector.collect_viz()
                     raw = json.dumps(payload, ensure_ascii=False, allow_nan=False).encode("utf-8")
                     self._send_bytes(raw, "application/json; charset=utf-8")
                     return

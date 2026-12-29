@@ -156,6 +156,44 @@ class OpsStatusEngineTests(unittest.TestCase):
         self.assertEqual(snap2["banner"]["items"][0]["owner"], "antigravity")
         self.assertIn("familysearch.org", snap2["banner"]["items"][0]["url"])
 
+    def test_stale_ok_portal_and_high_battery_do_not_raise_warning_banner(self) -> None:
+        psp = self.root / "project/portal-status.json"
+        for host in ("archion.de", "familysearch.org", "newspapers.com", "gpa.eastview.com"):
+            portal_status.clear_cooldown(host, path=psp, now=self.now - timedelta(minutes=10))
+        # Open-access portal (gpa.eastview.com) marked auth_expired must NEVER trigger a sign-in banner
+        portal_status.record_usage(
+            "gpa.eastview.com", queries=0, owner="agy-w1", status="auth_expired", path=psp, now=self.now - timedelta(minutes=5)
+        )
+        # Stale-TTL ok portal (>12h old, never auth_expired) must NOT raise a top Warning banner
+        portal_status.clear_cooldown("ancestry.com", path=psp, now=self.now - timedelta(hours=18))
+
+        high_batt = {
+            "supported": True,
+            "on_ac": False,
+            "battery_pct": 100,
+            "charging": False,
+            "warning": "On battery power.",
+        }
+        with mock.patch.object(session_guard, "power_status", return_value=high_batt):
+            snap_high = ops_status.collect_status(self.root, now=self.now)
+        self.assertEqual(snap_high["banner"]["state"], "all_clear")
+        self.assertEqual(snap_high["banner"]["items"], [])
+
+        # Low battery (<=25%) MUST still raise a warning banner
+        low_batt = {
+            "supported": True,
+            "on_ac": False,
+            "battery_pct": 20,
+            "charging": False,
+            "warning": "Low battery power.",
+        }
+        with mock.patch.object(session_guard, "power_status", return_value=low_batt):
+            snap_low = ops_status.collect_status(self.root, now=self.now)
+        self.assertEqual(snap_low["banner"]["state"], "warning")
+        self.assertEqual(len(snap_low["banner"]["items"]), 1)
+        self.assertEqual(snap_low["banner"]["items"][0]["kind"], "battery_warning")
+        self.assertIn("20%", snap_low["banner"]["items"][0]["title"])
+
     def test_blackboard_mtime_cache_avoids_reparse_until_modified(self) -> None:
         bb_path, _ = blackboard.blackboard_paths(self.root)
         bb_path.parent.mkdir(parents=True, exist_ok=True)
@@ -522,6 +560,242 @@ class OpsStatusEngineTests(unittest.TestCase):
             stopped = ops_status.stop_server(self.root)
             self.assertTrue(stopped["stopped"])
             self.assertIsNotNone(stopped["terminated_pid"])
+
+    def test_readonly_blackboard_never_writes_checkpoint_and_preserves_lease_age(self) -> None:
+        bb_file = self.root / ".cache/nexus-blackboard.jsonl"
+        lines = []
+        # Exceed 16 KB checkpoint threshold to prove readonly=True never creates checkpoint files
+        for i in range(120):
+            lines.append(
+                json.dumps(
+                    {
+                        "kind": "lease",
+                        "unit_id": f"old-{i}",
+                        "service": "codex",
+                        "run_id": "run-old",
+                        "person_id": f"person{i}",
+                        "archival_id": "ARCH-1",
+                        "band": f"p.{i}",
+                        "released": True,
+                        "ts_utc": (self.now - timedelta(hours=3)).isoformat(timespec="seconds"),
+                        "expires_utc": (self.now - timedelta(hours=2)).isoformat(timespec="seconds"),
+                        "clock": [i + 1, f"old-{i}"],
+                    }
+                )
+            )
+        lines.append(
+            json.dumps(
+                {
+                    "kind": "lease",
+                    "unit_id": "live-1",
+                    "service": "agy",
+                    "run_id": "run-live",
+                    "person_id": "branchAlpha",
+                    "archival_id": "ARCHION-99",
+                    "band": "1750-1770",
+                    "released": False,
+                    "ts_utc": (self.now - timedelta(minutes=8)).isoformat(timespec="seconds"),
+                    "expires_utc": (self.now + timedelta(minutes=30)).isoformat(timespec="seconds"),
+                    "clock": [999, "run-live"],
+                }
+            )
+        )
+        bb_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        self.assertGreater(bb_file.stat().st_size, 16384)
+
+        ac_pwr = {"supported": True, "on_ac": True, "battery_pct": 100, "charging": False, "warning": None}
+        with mock.patch.object(session_guard, "power_status", return_value=ac_pwr):
+            snap = ops_status.collect_status(self.root, now=self.now)
+
+        # Must NEVER write checkpoint or probe files on disk
+        self.assertFalse((self.root / ".cache/nexus-blackboard.checkpoint.json").exists())
+        self.assertFalse((self.root / ".git/nexus-blackboard.checkpoint.json").exists())
+        self.assertFalse((self.root / ".git/.bb-write-probe").exists())
+        leases = snap["agents"]["active_leases"]
+        self.assertEqual(len(leases), 1)
+        self.assertEqual(leases[0]["service"], "antigravity")
+        self.assertIsNotNone(leases[0]["age_minutes"])
+        self.assertAlmostEqual(leases[0]["age_minutes"], 8.0, delta=0.2)
+
+    def test_multi_signal_liveness_suppresses_false_stale_heartbeat_warning(self) -> None:
+        psp = self.root / "project/portal-status.json"
+        for host in ("archion.de", "familysearch.org", "ancestry.com", "newspapers.com", "gpa.eastview.com"):
+            portal_status.clear_cooldown(host, path=psp, now=self.now - timedelta(minutes=5))
+        # Active FamilySearch session started 4m ago
+        raw = json.loads(psp.read_text(encoding="utf-8"))
+        raw["portals"]["familysearch.org"]["active_session"] = {
+            "owner": "agy-run-live-w4",
+            "service": "agy",
+            "started_utc": (self.now - timedelta(minutes=4)).isoformat(timespec="seconds"),
+            "expires_utc": (self.now + timedelta(minutes=40)).isoformat(timespec="seconds"),
+            "planned_queries": 50,
+        }
+        psp.write_text(json.dumps(raw), encoding="utf-8")
+        # Coordinator heartbeat is 30m old, but portal session is 4m old
+        ops_status.write_heartbeat(
+            archive_root=self.root,
+            run_id="run-live",
+            phase="research",
+            wave=4,
+            now=self.now - timedelta(minutes=30),
+        )
+        ac_pwr = {"supported": True, "on_ac": True, "battery_pct": 100, "charging": False, "warning": None}
+        with mock.patch.object(session_guard, "power_status", return_value=ac_pwr):
+            snap = ops_status.collect_status(self.root, now=self.now)
+
+        self.assertFalse(snap["run"]["heartbeat_stale"])
+        self.assertAlmostEqual(snap["run"]["last_activity_age_minutes"], 4.0, delta=0.2)
+        self.assertEqual(snap["run"]["last_activity_source"], "FamilySearch session")
+        self.assertEqual(snap["banner"]["state"], "all_clear")
+
+    def test_velocity_includes_zeros_and_separates_cohorts(self) -> None:
+        rows = [
+            {"run_id": "r1", "resolved_per_hour": 0.0, "active_hours": 1.0, "metric": "frontier_v2"},
+            {"run_id": "r2", "resolved_per_hour": 0.0, "active_hours": 2.0, "metric": "frontier_v2"},
+            {"run_id": "r3", "resolved_per_hour": 0.0, "active_hours": 1.5, "metric": "frontier_v2"},
+            {"run_id": "r4", "resolved_per_hour": 1.2, "active_hours": 2.0, "metric": "frontier_v2"},
+            {"run_id": "r5", "leaves_per_hour": 2.0, "active_hours": 1.0},
+            {"run_id": "r6", "leaves_per_hour": 0.0, "active_hours": 1.0},
+        ]
+        (self.root / ".cache/run-velocity.jsonl").write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+        ac_pwr = {"supported": True, "on_ac": True, "battery_pct": 100, "charging": False, "warning": None}
+        with mock.patch.object(session_guard, "power_status", return_value=ac_pwr):
+            snap = ops_status.collect_status(self.root, now=self.now)
+        vel = snap["run"]["velocity"]
+        self.assertTrue(vel["available"])
+        self.assertEqual(vel["total_runs"], 6)
+        self.assertEqual(vel["zero_runs"], 4)
+        self.assertEqual(vel["positive_runs"], 2)
+        self.assertEqual(vel["cohorts"]["frontier_v2"]["count"], 4)
+        self.assertEqual(vel["cohorts"]["legacy"]["count"], 2)
+
+    def test_historical_run_selection_does_not_overwrite_live_banner(self) -> None:
+        psp = self.root / "project/portal-status.json"
+        for host in ("archion.de", "familysearch.org", "ancestry.com", "newspapers.com", "gpa.eastview.com"):
+            portal_status.clear_cooldown(host, path=psp, now=self.now - timedelta(minutes=5))
+        (self.root / ".cache/run-summaries/old-run.json").write_text(
+            json.dumps(
+                {
+                    "current": {"captured_utc": (self.now - timedelta(days=3)).isoformat(timespec="seconds"), "combined_closed_pct": 70.0},
+                    "verdict": {"tier": "Low-Yield", "grade": "C-", "summary": "Old summary."},
+                    "deltas": {"direct_ancestors": 0, "people": 0},
+                }
+            ),
+            encoding="utf-8",
+        )
+        ops_status.write_heartbeat(archive_root=self.root, run_id="live-run", phase="research", wave=2, now=self.now - timedelta(minutes=2))
+        ac_pwr = {"supported": True, "on_ac": True, "battery_pct": 100, "charging": False, "warning": None}
+        with mock.patch.object(session_guard, "power_status", return_value=ac_pwr):
+            snap = ops_status.collect_status(self.root, selected_run="old-run", now=self.now)
+
+        self.assertEqual(snap["run"]["run_id"], "live-run")
+        self.assertTrue(snap["run"]["active"])
+        self.assertEqual(snap["results"]["selected_run_id"], "old-run")
+        self.assertNotIn("old-run", snap["banner"]["subline"])
+
+    def test_active_run_on_battery_with_sleep_guard_raises_sleep_risk_warning(self) -> None:
+        psp = self.root / "project/portal-status.json"
+        for host in ("archion.de", "familysearch.org", "ancestry.com", "newspapers.com", "gpa.eastview.com"):
+            portal_status.clear_cooldown(host, path=psp, now=self.now - timedelta(minutes=5))
+        (self.root / ".cache/session-guard/awake.json").write_text(
+            json.dumps(
+                {
+                    "caffeinate_pid": 999999,
+                    "run_id": "run-batt",
+                    "started_utc": self.now.isoformat(timespec="seconds"),
+                    "expires_utc": (self.now + timedelta(hours=12)).isoformat(timespec="seconds"),
+                }
+            ),
+            encoding="utf-8",
+        )
+        ops_status.write_heartbeat(archive_root=self.root, run_id="run-batt", phase="research", wave=1, now=self.now - timedelta(minutes=2))
+        high_batt = {"supported": True, "on_ac": False, "battery_pct": 85, "charging": False, "warning": "On battery."}
+        with (
+            mock.patch.object(session_guard, "power_status", return_value=high_batt),
+            mock.patch.object(session_guard, "_pid_is_alive", return_value=True),
+        ):
+            snap_high = ops_status.collect_status(self.root, now=self.now)
+        self.assertEqual(snap_high["banner"]["state"], "all_clear")
+        self.assertTrue(snap_high["system"]["sleep_guard"]["battery_risk"])
+
+        low_batt = {"supported": True, "on_ac": False, "battery_pct": 20, "charging": False, "warning": None}
+        with (
+            mock.patch.object(session_guard, "power_status", return_value=low_batt),
+            mock.patch.object(session_guard, "_pid_is_alive", return_value=True),
+        ):
+            snap = ops_status.collect_status(self.root, now=self.now)
+        self.assertEqual(snap["banner"]["state"], "warning")
+        self.assertTrue(any(it["kind"] == "battery_sleep_risk" for it in snap["banner"]["items"]))
+        self.assertTrue(snap["system"]["sleep_guard"]["battery_risk"])
+
+    def test_viz_endpoint_returns_lineage_runway_portraits_campaign_geo(self) -> None:
+        (self.root / "archive.config.json").write_text(
+            json.dumps(
+                {
+                    "archive": {"title": "Test Archive"},
+                    "perspectives": [{"id": "perspA", "label": "Alpha"}, {"id": "perspB", "label": "Beta"}],
+                    "secondary_roots": [{"id": "secLine1", "root_id": "secRoot1", "name": "SecLine", "lineage_type": "step_family"}],
+                    "worlds": [{"id": "region1", "name": "Region One", "short": "Region One", "country": "Central Europe", "side": "perspB", "color": "#42c478"}],
+                    "anchor_labels": {"legalAnchor1": {"anchor": "Legal parent", "world": "region1", "lineage": "adoptive_legal"}},
+                }
+            ),
+            encoding="utf-8",
+        )
+        (self.root / ".cache/run-summaries/r1.json").write_text(
+            json.dumps(
+                {
+                    "current": {
+                        "captured_utc": "2026-12-27T12:00:00+00:00",
+                        "combined_closed_pct": 85.0,
+                        "perspectives": [{"id": "perspA", "label": "Alpha", "closed_pct": 99.0}, {"id": "perspB", "label": "Beta", "closed_pct": 71.0}],
+                        "direct_ancestors": 1000,
+                        "bio_portraits_covered": 21,
+                        "bio_portraits_eligible": 96,
+                        "ceilings_count": 500,
+                        "ceilings_by_state": {"historical_floor": 200, "offline_wall": 250, "online_exhausted": 50},
+                        "evidence_files": 40000,
+                        "bio_ggps": [
+                            {"id": "branchAlpha", "name": "Branch Alpha", "short_name": "Branch Alpha", "side": "perspB", "closed_pct": 36.8, "hard_closed_pct": 36.8, "soft_exhausted_pct": 0.0, "needs_proof_pct": 10.0, "open_pct": 53.2, "open_leaves": 48, "needs_proof": 9, "walls_closed_leaves": 20, "ancestors": 126, "avg_gen": 7.0, "max_gen": 13, "earliest_year": 1628}
+                        ],
+                        "inlaw_lines": [
+                            {"id": "secLine1", "name": "SecLine", "short_name": "SecLine", "closed_pct": 0.4, "hard_closed_pct": 0.0, "soft_exhausted_pct": 0.4, "needs_proof_pct": 20.4, "open_pct": 79.1, "open_leaves": 109, "needs_proof": 22, "walls_closed_leaves": 16, "ancestors": 264, "avg_gen": 6.1, "max_gen": 22, "earliest_year": 1460}
+                        ],
+                    },
+                    "verdict": {"tier": "Strong", "grade": "A"},
+                    "deltas": {"direct_ancestors": 5, "ceilings": 10, "evidence_files": 50},
+                }
+            ),
+            encoding="utf-8",
+        )
+        (self.root / "project/progress-history.jsonl").write_text(
+            json.dumps({"date": "2026-12-27", "people": 5000, "perspa_closed_pct": 99.0, "perspb_closed_pct": 71.0}) + "\n",
+            encoding="utf-8",
+        )
+        (self.root / "site/places.json").write_text(
+            json.dumps({"places": [{"id": "muster", "name": "Musterstadt", "modern": "Musterstadt", "region": "Central Europe", "setting": "region1", "lat": 51.0, "lon": 10.0}]}),
+            encoding="utf-8",
+        )
+        srv = ops_status.make_server(self.root, host="127.0.0.1", port=0)
+        port = srv.server_address[1]
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/status", timeout=3) as r1:
+                st = json.loads(r1.read().decode("utf-8"))
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/viz", timeout=3) as r2:
+                self.assertEqual(r2.status, 200)
+                vz = json.loads(r2.read().decode("utf-8"))
+            self.assertEqual(st["viz_version"], vz["viz_version"])
+            self.assertEqual(len(vz["lineage"]["bio_lines"]), 1)
+            self.assertEqual(len(vz["lineage"]["priority_lines"]), 1)
+            self.assertEqual(len(vz["lineage"]["adoptive_legal_anchors"]), 1)
+            self.assertEqual(vz["archion_runway"]["open_bio_leaves"], 48)
+            self.assertEqual(vz["portraits"]["bio_covered"], 21)
+            self.assertEqual(len(vz["geography"]["places"]), 1)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            th.join(timeout=2)
 
 
 if __name__ == "__main__":
