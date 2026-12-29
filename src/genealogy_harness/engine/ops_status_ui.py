@@ -1237,7 +1237,7 @@ function renderLiveFleet(fleet, opts) {
           return h`<li class="f-cols f-row ${dim ? 'dimmed' : ''}" data-key="thr-${t.worker_id}">
             <div class="f-agent">
               <div class="f-agent-top">${tag(cap(t.provider || 'agent'), provTone(t.provider))}${tag('P' + (t.plane || 2), 'line')}</div>
-              <span class="small muted num">${[t.model, t.role].filter(Boolean).join(' · ')}</span>
+              <span class="small muted num">${[...new Set([t.model, t.role].filter(Boolean))].join(' · ')}</span>
             </div>
             <div class="f-task">
               <strong>${t.task || 'Active research task'}</strong>
@@ -1249,7 +1249,7 @@ function renderLiveFleet(fleet, opts) {
         })}</ul>
       ` : h`<p class="empty">No active worker threads detected right now (between waves or idle). Check recent activity below.</p>`}
 
-      ${recent.length > 0 && h`<details class="recent-strip" data-key="recent-35m-${showDaemons ? 'ops' : 'today'}" ${threads.length === 0 ? 'open' : ''}>
+      ${recent.length > 0 && h`<details class="recent-strip" data-key="recent-35m-${showDaemons ? 'ops' : 'today'}">
         <summary>${icon('chev')}<span>Recent thread activity (last 35m · ${recent.length} finished/staged)</span></summary>
         <ul style="margin-top:6px;">${recent.slice(0, 8).map(r => h`<li class="f-cols f-row" data-key="rec-${r.id}">
           <div class="f-agent"><div class="f-agent-top">${tag(cap(r.provider || 'agent'), provTone(r.provider))}${tag(r.stage || 'done', r.stage === 'integrated' || r.stage === 'verified' ? 'sage' : 'line')}</div></div>

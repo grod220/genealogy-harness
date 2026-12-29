@@ -530,8 +530,13 @@ def scan_live_processes(archive_root: Path) -> tuple[list[dict[str, Any]], list[
     for pid, ppid, etime_min, cmd in raw_rows:
         cmd_low = cmd.lower()
 
-        # Skip GUI Electron helper apps & unrelated system processes
-        if "/applications/claude.app/" in cmd_low or "/applications/chatgpt.app/" in cmd_low or "helper.app/" in cmd_low:
+        # Skip GUI Electron helper apps, wrapper shells, & unrelated system processes
+        if (
+            "/applications/claude.app/" in cmd_low
+            or "/applications/chatgpt.app/" in cmd_low
+            or "helper.app/" in cmd_low
+            or re.match(r"^(?:/bin/|/usr/bin/)?(?:ba|z)?sh\s+-[a-z]*c\b", cmd_low)
+        ):
             continue
 
         # 1. Background support daemons
@@ -937,6 +942,15 @@ def collect_live_fleet(
                 }
             )
 
+    # Deduplicate daemons by (name, detail)
+    dedup_daemons: list[dict[str, Any]] = []
+    seen_daemons: set[tuple[str, str]] = set()
+    for d in daemons:
+        dk = (str(d.get("name") or ""), str(d.get("detail") or ""))
+        if dk not in seen_daemons:
+            seen_daemons.add(dk)
+            dedup_daemons.append(d)
+
     return {
         "running_count": len(threads),
         "by_provider": dict(by_provider),
@@ -944,5 +958,5 @@ def collect_live_fleet(
         "active_lines": active_lines,
         "threads": threads,
         "recent_35m": recent_finished[:10],
-        "daemons": daemons,
+        "daemons": dedup_daemons,
     }
