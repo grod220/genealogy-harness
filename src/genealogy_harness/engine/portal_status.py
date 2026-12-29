@@ -1933,7 +1933,12 @@ def _record_usage_unlocked(
         now=now,
     )
     eff_status = status
-    if status == "blocked" and not site_wide:
+    _is_transient_403 = bool(
+        status == "blocked"
+        and not site_wide
+        and re.search(r"\b(403|tile|forbidden|transient|waf|edge|access\s+denied)\b", note or "", re.I)
+    )
+    if _is_transient_403:
         hits_403 = int(rec.get("consecutive_403_hits", 0) or 0) + 1
         rec["consecutive_403_hits"] = hits_403
         cls_403 = cg.classify_403_backoff(origin, hits_403, note=note, site_wide=site_wide)
@@ -1996,7 +2001,7 @@ def _record_usage_unlocked(
         cd_hours = _down_cooldown_hours(down_hits)
         rec["cooldown_until_utc"] = (now + timedelta(hours=cd_hours)).isoformat(timespec="seconds")
     elif status == "blocked":
-        if site_wide:
+        if not _is_transient_403:
             rec["cooldown_until_utc"] = (now + timedelta(hours=72)).isoformat(timespec="seconds")
     else:
         if status == "ok":

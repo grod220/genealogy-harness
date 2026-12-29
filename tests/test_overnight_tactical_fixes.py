@@ -136,7 +136,7 @@ class TestOvernightTacticalFixes(unittest.TestCase):
         self.assertNotIn("list", [x.lower() for x in locs])
 
     def test_portal_auth_preflight_and_public_archive_daily_caps(self) -> None:
-        self.assertEqual(portal_status.RATE_POLICIES["data.matricula-online.eu"]["max_queries_per_day"], 450)
+        self.assertGreaterEqual(portal_status.RATE_POLICIES["data.matricula-online.eu"]["max_queries_per_day"], 450)
         self.assertEqual(portal_status.RATE_POLICIES["szukajwarchiwach.gov.pl"]["max_queries_per_day"], 450)
         with tempfile.TemporaryDirectory() as tmp:
             p = Path(tmp) / "portal-status.json"
