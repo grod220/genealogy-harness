@@ -9,7 +9,7 @@ This playbook works identically across **Antigravity**, **Claude Code**, **Codex
   - `strongly_supported` / `likely` (`basis: "indirect_records"` or `"family_memory"`) — strong convergence or oral history / GEDCOM intake pending primary verification.
   - `candidate` (`basis: "secondary_compilation"` or `"provisional_reading"`) — plausible hypothesis or unverified pre-1750 compilation link; kept explicitly qualified.
   - `disputed` — conflicting primary evidence recorded transparently.
-- **Separate literal reading from interpretation.** Record exact original-language text and English translation alongside uncertainties.
+- **Separate literal reading from interpretation.** Record exact original-language text and English translation alongside uncertainties. Mark hard-to-read ink inline (`[?word]`, `[A|B]`, `[illegible]`) rather than guessing; `check-contrib` blocks promoting claims to `verified`/`documented` while unresolved uncertainty markers remain.
 - **Never collapse biological, adoptive, and legal links.** Always tag non-biological parent edges with `parent_kind: "adoptive"` or `"legal"`.
 
 ## 2. Complete Research Loop (Zero Wasted Effort)

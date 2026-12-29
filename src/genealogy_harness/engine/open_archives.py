@@ -16,16 +16,20 @@ Archive owners can register additional custom adapters or gated hosts in `archiv
 from __future__ import annotations
 
 import argparse
+import csv
 from dataclasses import asdict, dataclass
+import html as _html
 from html.parser import HTMLParser
 import json
 import math
 from pathlib import Path
 import re
 import sys
+import tarfile
 import tempfile
 from typing import Any
 from urllib.parse import parse_qs, quote, urlencode, urljoin, urlparse
+import xml.etree.ElementTree as ET
 
 from genealogy_harness.config import ARCHIVE_CONFIG_FILENAME, resolve_archive_root
 
@@ -145,9 +149,46 @@ OPEN_ARCHIVES: tuple[OpenArchiveAdapter, ...] = (
         keywords=("chronicling america", "library of congress", "loc", "historic newspaper", "us newspaper"),
         host="www.loc.gov",
         endpoint="https://www.loc.gov/collections/chronicling-america/?fo=json&q=<query> & https://www.loc.gov/item/<id>/?fo=json",
-        access_method="Open official JSON API & public-domain newspaper PDF/JP2 scans (no login/Turnstile)",
+        access_method="Open official JSON API & public-domain newspaper PDF/JP2 scans (if Cloudflare-challenged, use `sanborn`, `loc-labs`, or `american-stories`)",
         holdings="Historic US & Puerto Rico digitized newspapers (1756-1963) with full-text OCR & downloadable page scans",
         aliases=("loc.gov",),
+    ),
+    OpenArchiveAdapter(
+        id="loc-sanborn-s3",
+        name="Library of Congress Sanborn Fire Insurance Maps (AWS Open Data S3)",
+        regions=("us_general", "puerto_rico"),
+        keywords=(
+            "sanborn", "fire insurance", "city map", "street map", "ward", "block",
+            "new york", "massachusetts", "illinois", "indiana", "iowa", "ohio", "pennsylvania",
+            "california", "virginia", "maryland", "michigan", "wisconsin", "missouri", "texas",
+        ),
+        host="loc-sanborn-maps.s3.us-west-2.amazonaws.com",
+        endpoint="https://loc-sanborn-maps.s3.us-west-2.amazonaws.com/metadata.csv (`genealogy open-archives sanborn`)",
+        access_method="Zero-Cloudflare AWS Open Data S3 metadata CSV & direct JPEG sheet listing (no key required)",
+        holdings="50,600+ historic U.S. Sanborn Fire Insurance Map volumes (~440k street/lot-level JPEG sheets)",
+    ),
+    OpenArchiveAdapter(
+        id="loc-labs-open-data",
+        name="Library of Congress LC Labs Open Data Packages (Directories & Books)",
+        regions=("us_general", "puerto_rico"),
+        keywords=(
+            "lc labs", "telephone directory", "city directory", "digitized books", "stereographs",
+            "library of congress", "new york", "brooklyn", "boston", "chicago", "philadelphia",
+        ),
+        host="data.labs.loc.gov",
+        endpoint="https://data.labs.loc.gov/packages/ (`genealogy open-archives loc-labs`)",
+        access_method="Zero-Cloudflare open CSV metadata packages (no key required)",
+        holdings="3,500+ digitized U.S. telephone directory reels (1891-1988), U.S. city directory holdings, 90k digitized books, and 39k stereographs",
+    ),
+    OpenArchiveAdapter(
+        id="harvard-american-stories",
+        name="Harvard AmericanStories (Chronicling America OCR 1770-1964)",
+        regions=("us_general", "puerto_rico"),
+        keywords=("american stories", "chronicling america", "historic newspaper", "us newspaper", "obituary"),
+        host="huggingface.co",
+        endpoint="https://huggingface.co/datasets/dell-research-harvard/AmericanStories (`genealogy open-archives american-stories`)",
+        access_method="Zero-Cloudflare Hugging Face open dataset (CC-BY-4.0 yearly tarballs; inspect size with `--list-years`)",
+        holdings="~20M layout-parsed Chronicling America public-domain U.S. newspaper pages (1770-1964) searchable locally offline",
     ),
     OpenArchiveAdapter(
         id="nara-catalog-api",
@@ -1443,6 +1484,106 @@ def detect_http200_challenge(
     return {"is_challenge": False, "challenge_type": None, "reason": "ok"}
 
 
+_REFUSAL_LOOK_BYTES = 60_000
+_REFUSAL_SHORT_TEXT = 1_500
+_REFUSAL_STATUS_MAP: dict[int, str] = {
+    401: "login",
+    402: "paywall",
+    403: "blocked",
+    407: "blocked",
+    408: "error",
+    451: "blocked",
+}
+_REFUSAL_LABELS: dict[str, str] = {
+    "captcha": "a human-verification / bot challenge",
+    "too_many": "HTTP 429 / rate limit",
+    "login": "a login or expired-session wall",
+    "paywall": "a subscription / payment wall",
+    "blocked": "an access-denied / block page",
+    "error": "a server or timeout error",
+}
+_REFUSAL_MARKS: tuple[tuple[str, re.Pattern[str] | None, re.Pattern[str]], ...] = (
+    (
+        "captcha",
+        re.compile(r"cf-challenge|_cf_chl_opt|captcha-delivery\.com|px-captcha|anubis_challenge|incapsula incident id", re.I),
+        re.compile(
+            r"just a moment|attention required|captcha|challenges\.cloudflare\.com|not a (?:ro)?bot\b"
+            r"|are you (?:a )?(?:human|robot)|you are (?:a )?human|human verification|security check"
+            r"|checking your browser|unusual traffic|pardon our interruption|\banubis\b|_incapsula_resource|datadome"
+            r"|javascript and cookies|sicherheitsüberprüfung|kein roboter|geen robot",
+            re.I,
+        ),
+    ),
+    (
+        "too_many",
+        None,
+        re.compile(r"too many requests|rate limit|request limit|quota (?:has been )?exceeded|zu viele anfragen", re.I),
+    ),
+    (
+        "login",
+        None,
+        re.compile(
+            r"""type=["']?password|(?:sign|log) ?in to (?:continue|view|see|access|read)|please (?:sign|log) ?in"""
+            r"|log ?in required|you must (?:be )?(?:sign|logg?)(?:ed)? ?in|session (?:has )?expired|anmeldung erforderlich",
+            re.I,
+        ),
+    ),
+    (
+        "paywall",
+        None,
+        re.compile(
+            r"subscribe to (?:view|continue|read|see|access)|subscription (?:is )?required|start (?:your|a) free trial"
+            r"|become a member to|upgrade to (?:view|see|access)|payment required|nur für abonnenten",
+            re.I,
+        ),
+    ),
+    (
+        "blocked",
+        re.compile(r"error code:? 10(?:06|07|08|10|12|15|20)\b|the requested url was rejected", re.I),
+        re.compile(
+            r"access (?:is |was |has been )?denied|forbidden|have been blocked|(?:is|was|been) (?:blocked|banned)"
+            r"|permission to access|request blocked|zugriff verweigert|toegang geweigerd",
+            re.I,
+        ),
+    ),
+    (
+        "error",
+        None,
+        re.compile(
+            r"\b50[0-4] (?:internal|bad|service|gateway)|error:? 50[0-4]\b|internal server error|bad gateway"
+            r"|service (?:is )?(?:temporarily )?unavailable|gateway time-?out|temporarily unavailable|serverfehler",
+            re.I,
+        ),
+    ),
+)
+
+
+def detect_refusal(*, status: int | None = None, body: bytes | str = "") -> dict[str, Any]:
+    """Classify an HTTP status + page snippet into a typed refusal so blocks are never logged as 'not found'."""
+    if status in (404, 410):
+        return {"is_refusal": False, "kind": None, "reason": "ok"}
+    if status == 429:
+        return {"is_refusal": True, "kind": "too_many", "reason": _REFUSAL_LABELS["too_many"]}
+    text = (
+        body[:_REFUSAL_LOOK_BYTES].decode("utf-8", errors="replace")
+        if isinstance(body, (bytes, bytearray))
+        else str(body or "")[:_REFUSAL_LOOK_BYTES]
+    )
+    if text:
+        title_m = re.search(r"<title[^>]*>(.*?)</title>", text, re.I | re.S)
+        title_txt = _html.unescape(title_m.group(1)) if title_m else ""
+        stripped = re.sub(r"<(script|style|noscript)\b.*?</\1>", " ", text, flags=re.I | re.S)
+        visible = _html.unescape(re.sub(r"<[^>]*>", " ", stripped))
+        is_short = len("".join(visible.split())) <= _REFUSAL_SHORT_TEXT
+        for kind, sure_pat, words_pat in _REFUSAL_MARKS:
+            if (sure_pat and sure_pat.search(text)) or (title_txt and words_pat.search(title_txt)) or (is_short and words_pat.search(text)):
+                return {"is_refusal": True, "kind": kind, "reason": _REFUSAL_LABELS[kind]}
+    fallback = _REFUSAL_STATUS_MAP.get(status or 0) or ("error" if (status or 0) >= 500 else None)
+    if fallback:
+        return {"is_refusal": True, "kind": fallback, "reason": f"HTTP {status} ({_REFUSAL_LABELS[fallback]})"}
+    return {"is_refusal": False, "kind": None, "reason": "ok"}
+
+
 class _StdlibHtmlExtractor(HTMLParser):
     """Zero-dependency stdlib HTML link & visible-text extractor."""
 
@@ -1615,12 +1756,25 @@ def _polite_fetch_text(url: str, *, min_interval_sec: float = 1.05, timeout: int
             if chal["is_challenge"]:
                 refused = True
                 raise RuntimeError(f"{chal['reason']} ({url})")
+            ref = detect_refusal(status=getattr(resp, "status", 200), body=raw)
+            if ref["is_refusal"]:
+                refused = True
+                raise RuntimeError(
+                    f"Refusal ({ref['kind']}): {ref['reason']} from {url} (stopped immediately with 0 retries)"
+                )
             charset = resp.headers.get_content_charset() or "utf-8"
             text = raw.decode(charset, errors="replace")
     except urllib.error.HTTPError as exc:
-        if exc.code in (403, 429, 503):
+        err_body = b""
+        try:
+            err_body = exc.read(_REFUSAL_LOOK_BYTES) if hasattr(exc, "read") else b""
+        except Exception:
+            err_body = b""
+        ref = detect_refusal(status=exc.code, body=err_body)
+        if exc.code in (403, 429, 503) or ref["is_refusal"]:
             refused = True
-        raise RuntimeError(f"HTTP {exc.code} from {url} (stopped immediately with 0 retries)") from exc
+        kind_tag = f" [{ref['kind']}]" if ref["is_refusal"] else ""
+        raise RuntimeError(f"HTTP {exc.code}{kind_tag} from {url} (stopped immediately with 0 retries)") from exc
     finally:
         latency_ms = (time.monotonic() - t0) * 1000.0
         try:
@@ -1729,6 +1883,413 @@ def query_ia_address(
     res = query_ia_fulltext(q, limit=limit, fetch_fn=fetch_fn)
     res["address_inputs"] = {"number": street_number, "street": street_name, "city": city}
     return res
+
+
+# ---------------------------------------------------------------------------
+# Zero-Cloudflare LoC Open Data Channels (Sanborn S3, LC Labs, AmericanStories)
+# ---------------------------------------------------------------------------
+
+SANBORN_S3_BASE = "https://loc-sanborn-maps.s3.us-west-2.amazonaws.com"
+HF_AMERICAN_STORIES_API = "https://huggingface.co/api/datasets/dell-research-harvard/AmericanStories/tree/main"
+HF_AMERICAN_STORIES_RESOLVE = "https://huggingface.co/datasets/dell-research-harvard/AmericanStories/resolve/main"
+LOC_LABS_PACKAGES: dict[str, dict[str, str]] = {
+    "digitized-books": {
+        "title": "Selected Digitized Books (90k+ books)",
+        "metadata_csv": "https://data.labs.loc.gov/digitized-books/metadata.csv",
+        "portal": "https://data.labs.loc.gov/digitized-books/",
+    },
+    "telephone": {
+        "title": "Digitized Telephone Directories, 1891-1988 (3,511 reels)",
+        "metadata_csv": "https://data.labs.loc.gov/telephone/metadata.csv",
+        "portal": "https://data.labs.loc.gov/telephone/",
+    },
+    "city-directories": {
+        "title": "U.S. City Directory Holdings Inventory",
+        "metadata_csv": "https://data.labs.loc.gov/directories/by-directory-type/City%20Directories/metadata.csv",
+        "portal": "https://data.labs.loc.gov/directories/",
+    },
+    "stereographs": {
+        "title": "Stereograph Card Images, 1850s-1924 (39k+ views)",
+        "metadata_csv": "https://data.labs.loc.gov/stereographs/metadata.csv",
+        "portal": "https://data.labs.loc.gov/stereographs/",
+    },
+    "free-to-use": {
+        "title": "Free to Use and Reuse Sets",
+        "metadata_csv": "https://data.labs.loc.gov/free-to-use/metadata.csv",
+        "portal": "https://data.labs.loc.gov/free-to-use/",
+    },
+}
+
+
+def _open_archives_cache_dir(cache_dir: Path | str | None = None) -> Path:
+    if cache_dir is not None:
+        d = Path(cache_dir).expanduser().resolve()
+    else:
+        try:
+            d = resolve_archive_root() / ".cache" / "open_archives"
+        except Exception:
+            d = Path(tempfile.gettempdir()) / "genealogy_harness_open_archives"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def _polite_download_file(url: str, dest: Path, *, timeout: int = 180) -> Path:
+    """Stream an open-data CSV or tarball to disk atomically with refusal detection (0 retries on 403/429)."""
+    import urllib.error
+    import urllib.request
+
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dest.with_suffix(dest.suffix + ".part")
+    req = urllib.request.Request(url, headers={"User-Agent": _POLITE_UA})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            status = getattr(resp, "status", 200)
+            first = b""
+            with open(tmp, "wb") as out_f:
+                while True:
+                    chunk = resp.read(65536)
+                    if not chunk:
+                        break
+                    if not first:
+                        first = chunk[:4096]
+                        ref = detect_refusal(status=status, body=first)
+                        if ref["is_refusal"]:
+                            tmp.unlink(missing_ok=True)
+                            raise RuntimeError(f"Refusal ({ref['kind']}): {ref['reason']} from {url}")
+                    out_f.write(chunk)
+    except urllib.error.HTTPError as exc:
+        tmp.unlink(missing_ok=True)
+        err_body = exc.read(_REFUSAL_LOOK_BYTES) if hasattr(exc, "read") else b""
+        ref = detect_refusal(status=exc.code, body=err_body)
+        kind_tag = f" [{ref['kind']}]" if ref["is_refusal"] else ""
+        raise RuntimeError(f"HTTP {exc.code}{kind_tag} downloading {url} (stopped immediately with 0 retries)") from exc
+    except Exception:
+        tmp.unlink(missing_ok=True)
+        raise
+    tmp.replace(dest)
+    return dest
+
+
+def _extract_year(text: str | None) -> int | None:
+    m = re.search(r"\b(1[5-9]\d{2}|20\d{2})\b", str(text or ""))
+    return int(m.group(1)) if m else None
+
+
+def _year_in_range(date_text: str | None, y_from: int | None, y_to: int | None) -> bool:
+    if y_from is None and y_to is None:
+        return True
+    y = _extract_year(date_text)
+    if y is None:
+        return False
+    return (y_from is None or y >= y_from) and (y_to is None or y <= y_to)
+
+
+def _ensure_cached_csv(
+    url: str,
+    cache_name: str,
+    *,
+    cache_dir: Path | str | None = None,
+    refresh_cache: bool = False,
+    fetch_fn=None,
+    download_fn=None,
+) -> Path:
+    dest = _open_archives_cache_dir(cache_dir) / cache_name
+    if dest.is_file() and dest.stat().st_size > 0 and not refresh_cache:
+        return dest
+    if download_fn is not None:
+        download_fn(url, dest)
+    elif fetch_fn is not None:
+        dest.write_text(fetch_fn(url), encoding="utf-8")
+    else:
+        _polite_download_file(url, dest, timeout=180)
+    return dest
+
+
+def query_sanborn(
+    *,
+    state: str = "",
+    city: str = "",
+    county: str = "",
+    query: str = "",
+    year_from: int | None = None,
+    year_to: int | None = None,
+    list_sheets: str = "",
+    limit: int = 25,
+    refresh_cache: bool = False,
+    cache_dir: Path | str | None = None,
+    fetch_fn=None,
+    download_fn=None,
+) -> dict[str, Any]:
+    """Query zero-Cloudflare LoC Sanborn Fire Insurance Maps on AWS Open Data S3."""
+    if list_sheets:
+        if not state.strip():
+            raise ValueError("--list-sheets requires --state (e.g., --state Iowa)")
+        prefix = f"maps-by-state/{state.strip()}/data/{list_sheets.strip()}_"
+        url = f"{SANBORN_S3_BASE}/?{urlencode({'list-type': '2', 'prefix': prefix, 'max-keys': '1000'})}"
+        fetcher = fetch_fn or _polite_fetch_text
+        root = ET.fromstring(fetcher(url))
+        ns = {"s3": "http://s3.amazonaws.com/doc/2006-03-01/"}
+        sheets: list[dict[str, Any]] = []
+        for elem in root.findall("s3:Contents", ns):
+            key = elem.findtext("s3:Key", "", ns)
+            if not key.lower().endswith((".jpg", ".jpeg", ".png")):
+                continue
+            sheets.append({
+                "key": key,
+                "filename": Path(key).name,
+                "bytes": int(elem.findtext("s3:Size", "0", ns) or 0),
+                "url": f"{SANBORN_S3_BASE}/{quote(key, safe='/')}",
+            })
+        sheets.sort(
+            key=lambda item: (
+                int(m.group(1)) if (m := re.search(r"_(\d+)\.[a-z]+$", item["filename"].lower())) else 999999,
+                item["filename"],
+            )
+        )
+        return {
+            "adapter": "loc-sanborn-s3",
+            "sanborn_id": list_sheets.strip(),
+            "state": state.strip(),
+            "sheet_count": len(sheets),
+            "sheets": sheets,
+        }
+
+    csv.field_size_limit(min(sys.maxsize, 10_000_000))
+    csv_path = _ensure_cached_csv(
+        f"{SANBORN_S3_BASE}/metadata.csv",
+        "sanborn_metadata.csv",
+        cache_dir=cache_dir,
+        refresh_cache=refresh_cache,
+        fetch_fn=fetch_fn,
+        download_fn=download_fn,
+    )
+    st_q, ct_q, co_q, tx_q = (v.strip().lower() for v in (state, city, county, query))
+    matches: list[dict[str, Any]] = []
+    scanned = 0
+    with open(csv_path, "r", encoding="utf-8", errors="replace", newline="") as fh:
+        for row in csv.DictReader(fh):
+            scanned += 1
+            st_val = (row.get("State_text") or row.get("State_Region") or "").strip()
+            ct_val = (row.get("City_text") or "").strip()
+            co_val = (row.get("County_text") or row.get("County") or "").strip()
+            title = (row.get("Title") or "").strip()
+            dt = (row.get("Date") or "").strip()
+            if st_q and st_q not in st_val.lower():
+                continue
+            if ct_q and ct_q not in ct_val.lower() and ct_q not in title.lower():
+                continue
+            if co_q and co_q not in co_val.lower() and co_q not in title.lower():
+                continue
+            if not _year_in_range(dt, year_from, year_to):
+                continue
+            if tx_q and tx_q not in " ".join((title, st_val, ct_val, co_val, row.get("Notes") or "", row.get("Location_text") or "")).lower():
+                continue
+            sid_m = re.search(r"(sanborn[0-9A-Za-z_]+)", row.get("Id") or "")
+            sid = sid_m.group(1) if sid_m else ""
+            matches.append({
+                "sanborn_id": sid,
+                "title": title,
+                "date": dt,
+                "city": ct_val,
+                "county": co_val,
+                "state": st_val,
+                "sheets": int(float(row["Number_of_files"])) if row.get("Number_of_files") else None,
+                "loc_url": (row.get("Id") or "").replace("http://", "https://"),
+                "s3_prefix": f"{SANBORN_S3_BASE}/maps-by-state/{st_val}/data/{sid}_" if (sid and st_val) else None,
+            })
+    matches.sort(key=lambda r: (r["date"] or "9999", r["city"], r["sanborn_id"]))
+    return {
+        "adapter": "loc-sanborn-s3",
+        "cache_path": str(csv_path),
+        "total_scanned": scanned,
+        "total_matches": len(matches),
+        "results": matches[: max(1, int(limit))],
+    }
+
+
+def query_loc_labs(
+    package: str = "list",
+    *,
+    query: str = "",
+    state: str = "",
+    city: str = "",
+    year_from: int | None = None,
+    year_to: int | None = None,
+    limit: int = 25,
+    refresh_cache: bool = False,
+    cache_dir: Path | str | None = None,
+    fetch_fn=None,
+    download_fn=None,
+) -> dict[str, Any]:
+    """Query zero-Cloudflare LC Labs open metadata packages (telephone/city directories, books, stereographs)."""
+    pkg_key = (package or "list").strip().lower()
+    if pkg_key == "list":
+        return {"adapter": "loc-labs-open-data", "packages": LOC_LABS_PACKAGES}
+    if pkg_key not in LOC_LABS_PACKAGES:
+        raise ValueError(f"Unknown LC Labs package {package!r}; choose from: {', '.join(sorted(LOC_LABS_PACKAGES))}")
+    csv.field_size_limit(min(sys.maxsize, 10_000_000))
+    csv_path = _ensure_cached_csv(
+        LOC_LABS_PACKAGES[pkg_key]["metadata_csv"],
+        f"labs_{pkg_key}_metadata.csv",
+        cache_dir=cache_dir,
+        refresh_cache=refresh_cache,
+        fetch_fn=fetch_fn,
+        download_fn=download_fn,
+    )
+    tokens = [t.lower() for t in (query or "").split() if t.strip()]
+    st_q, ct_q = state.strip().lower(), city.strip().lower()
+    results: list[dict[str, Any]] = []
+    scanned = 0
+    total_matches = 0
+    with open(csv_path, "r", encoding="utf-8", errors="replace", newline="") as fh:
+        for row in csv.DictReader(fh):
+            scanned += 1
+            title = (row.get("Title") or row.get("title") or "").strip()
+            dt = (row.get("Date") or row.get("date") or row.get("Date_text") or "").strip()
+            loc_str = " | ".join(
+                filter(
+                    None,
+                    (
+                        row.get("Location_text"), row.get("Location_full_name"), row.get("location"),
+                        row.get("location_city"), row.get("location_state"), row.get("State_Region"),
+                        row.get("State_region"), row.get("Locality"), row.get("Location_State"),
+                    ),
+                )
+            )
+            if st_q and st_q not in loc_str.lower() and st_q not in title.lower():
+                continue
+            if ct_q and ct_q not in loc_str.lower() and ct_q not in title.lower():
+                continue
+            if not _year_in_range(dt, year_from, year_to):
+                continue
+            if tokens:
+                blob = " ".join(str(v or "") for v in row.values()).lower()
+                if not all(tok in blob for tok in tokens):
+                    continue
+            total_matches += 1
+            if len(results) < max(1, int(limit)):
+                item_url = (row.get("Id") or row.get("id") or row.get("url") or row.get("Item_URL") or "").replace("http://", "https://")
+                results.append({"title": title, "date": dt, "location": loc_str, "url": item_url})
+    return {
+        "adapter": "loc-labs-open-data",
+        "package": pkg_key,
+        "cache_path": str(csv_path),
+        "total_scanned": scanned,
+        "total_matches": total_matches,
+        "results": results,
+    }
+
+
+def query_american_stories(
+    *,
+    year: int | None = None,
+    query: str = "",
+    newspaper: str = "",
+    year_from: int | None = None,
+    year_to: int | None = None,
+    list_years: bool = False,
+    download_year: bool = False,
+    limit: int = 25,
+    cache_dir: Path | str | None = None,
+    fetch_fn=None,
+    download_fn=None,
+) -> dict[str, Any]:
+    """List or search Harvard AmericanStories Chronicling America OCR tarballs (1770-1964, zero Cloudflare)."""
+    if list_years or year is None:
+        fetcher = fetch_fn or _polite_fetch_text
+        items = json.loads(fetcher(HF_AMERICAN_STORIES_API))
+        years: list[dict[str, Any]] = []
+        for x in items:
+            m = re.match(r"^faro_(\d{4})\.tar\.gz$", str(x.get("path") or ""))
+            if not m:
+                continue
+            yr = int(m.group(1))
+            if (year_from is not None and yr < year_from) or (year_to is not None and yr > year_to):
+                continue
+            years.append({
+                "year": yr,
+                "file": x["path"],
+                "size_mib": round(int(x.get("size") or 0) / (1024 * 1024), 1),
+                "url": f"{HF_AMERICAN_STORIES_RESOLVE}/{x['path']}",
+            })
+        years.sort(key=lambda r: r["year"])
+        return {"adapter": "harvard-american-stories", "count": len(years), "years": years}
+
+    fname = f"faro_{int(year)}.tar.gz"
+    tar_path = _open_archives_cache_dir(cache_dir) / "american_stories" / fname
+    if not tar_path.is_file():
+        if not download_year:
+            raise ValueError(
+                f"{fname} is not cached at {tar_path}. Check size with `american-stories --list-years` "
+                "and re-run with `--download-year` to fetch this single year tarball."
+            )
+        url = f"{HF_AMERICAN_STORIES_RESOLVE}/{fname}"
+        if download_fn is not None:
+            download_fn(url, tar_path)
+        else:
+            _polite_download_file(url, tar_path, timeout=600)
+
+    if not query.strip():
+        return {
+            "adapter": "harvard-american-stories",
+            "year": int(year),
+            "cached_tarball": str(tar_path),
+            "size_mib": round(tar_path.stat().st_size / (1024 * 1024), 1),
+        }
+
+    tokens = [t.lower() for t in query.split() if t.strip()]
+    paper_q = newspaper.strip().lower()
+    hits: list[dict[str, Any]] = []
+    pages_scanned = 0
+    cap = max(1, int(limit))
+    with tarfile.open(tar_path, "r:gz") as tf:
+        for member in tf:
+            if not member.isfile() or not member.name.endswith(".json"):
+                continue
+            pages_scanned += 1
+            fobj = tf.extractfile(member)
+            if not fobj:
+                continue
+            try:
+                page = json.loads(fobj.read().decode("utf-8", errors="replace"))
+            except Exception:
+                continue
+            info = page.get("lccn") if isinstance(page.get("lccn"), dict) else {"lccn": page.get("lccn")}
+            ed = page.get("edition") if isinstance(page.get("edition"), dict) else {"edition": page.get("edition")}
+            page_no = page.get("page_number")
+            if page_no in (None, "", "na"):
+                pm = re.search(r"_p(\d+)_", member.name)
+                page_no = int(pm.group(1)) if pm else None
+            paper_name = str(page.get("newspaper_name") or info.get("title") or info.get("lccn") or "")
+            if paper_q and paper_q not in f"{paper_name} {info.get('lccn') or ''}".lower():
+                continue
+            for art in page.get("full articles", []) or []:
+                headline = str(art.get("headline") or "")
+                body_txt = str(art.get("article") or "")
+                combined = f"{headline} {body_txt}".lower()
+                if all(tok in combined for tok in tokens):
+                    hits.append({
+                        "date": ed.get("date") or page.get("date"),
+                        "newspaper": paper_name,
+                        "lccn": info.get("lccn"),
+                        "page": page_no,
+                        "headline": headline[:180],
+                        "snippet": body_txt[:400],
+                    })
+                    if len(hits) >= cap:
+                        break
+            if len(hits) >= cap:
+                break
+    return {
+        "adapter": "harvard-american-stories",
+        "route_scope": "ocr",
+        "year": int(year),
+        "query": query,
+        "pages_scanned": pages_scanned,
+        "returned": len(hits),
+        "hits": hits,
+        "note": "OCR hits/misses are discovery leads only; inspect original newspaper page scans to verify.",
+    }
 
 
 def _cognomix_slug(text: str) -> str:
@@ -2025,6 +2586,40 @@ def main(argv: list[str] | None = None) -> int:
     ilv.add_argument("--limit", type=int, default=25)
     ilv.add_argument("--json", action="store_true")
 
+    sb = sub.add_parser("sanborn", help="Search LoC Sanborn Fire Insurance Maps via AWS Open Data S3 (zero Cloudflare)")
+    sb.add_argument("--state", default="", help="U.S. state name (e.g. Iowa, Massachusetts)")
+    sb.add_argument("--city", default="", help="City or town name")
+    sb.add_argument("--county", default="", help="County name")
+    sb.add_argument("--query", default="", help="Optional free-text filter")
+    sb.add_argument("--year-from", type=int, default=None)
+    sb.add_argument("--year-to", type=int, default=None)
+    sb.add_argument("--list-sheets", default="", help="Sanborn volume ID (e.g. sanborn02552_004) to list S3 JPEG sheets")
+    sb.add_argument("--refresh-cache", action="store_true")
+    sb.add_argument("--limit", type=int, default=25)
+    sb.add_argument("--json", action="store_true")
+
+    ll = sub.add_parser("loc-labs", help="Search LC Labs open metadata packages (telephone/city directories, books, stereographs)")
+    ll.add_argument("package", nargs="?", default="list", choices=("list", *sorted(LOC_LABS_PACKAGES)))
+    ll.add_argument("--query", default="")
+    ll.add_argument("--state", default="")
+    ll.add_argument("--city", default="")
+    ll.add_argument("--year-from", type=int, default=None)
+    ll.add_argument("--year-to", type=int, default=None)
+    ll.add_argument("--refresh-cache", action="store_true")
+    ll.add_argument("--limit", type=int, default=25)
+    ll.add_argument("--json", action="store_true")
+
+    ams = sub.add_parser("american-stories", help="List or search Harvard AmericanStories Chronicling America OCR tarballs (1770-1964)")
+    ams.add_argument("--list-years", action="store_true", help="List available year tarballs and sizes from Hugging Face")
+    ams.add_argument("--year", type=int, default=None, help="Specific year tarball to search locally")
+    ams.add_argument("--download-year", action="store_true", help="Download the requested year tarball into local cache if missing")
+    ams.add_argument("--query", default="", help="All-tokens search query across article headlines & OCR text")
+    ams.add_argument("--newspaper", default="", help="Optional newspaper title or LCCN filter")
+    ams.add_argument("--year-from", type=int, default=None)
+    ams.add_argument("--year-to", type=int, default=None)
+    ams.add_argument("--limit", type=int, default=25)
+    ams.add_argument("--json", action="store_true")
+
     args = parser.parse_args(argv)
     if args.command == "ia-fulltext":
         res = query_ia_fulltext(" ".join(args.query), limit=args.limit)
@@ -2072,6 +2667,82 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Italy Liste di Leva [{res['archive']}] ({res['rows_returned']} row(s) from {res['url']}):")
         for row in res["rows"]:
             print(f"  - {row}")
+        return 0
+
+    if args.command == "sanborn":
+        res = query_sanborn(
+            state=args.state,
+            city=args.city,
+            county=args.county,
+            query=args.query,
+            year_from=args.year_from,
+            year_to=args.year_to,
+            list_sheets=args.list_sheets,
+            limit=args.limit,
+            refresh_cache=args.refresh_cache,
+        )
+        if args.json:
+            print(json.dumps(res, indent=2, ensure_ascii=False))
+            return 0
+        if "sheets" in res:
+            print(f"Sanborn S3 sheets for {res['sanborn_id']} ({res['state']}): {res['sheet_count']} sheet(s)")
+            for sh in res["sheets"]:
+                print(f"  - {sh['filename']} ({sh['bytes']} B): {sh['url']}")
+            return 0
+        print(f"Sanborn Maps ({res['total_matches']} matches across {res['total_scanned']} rows; showing {len(res['results'])}):")
+        for r in res["results"]:
+            print(f"  - [{r['date'] or '?'}] {r['city']}, {r['state']} — {r['sanborn_id']} ({r['sheets'] or '?'} sheets) | {r['title']}")
+        return 0
+
+    if args.command == "loc-labs":
+        res = query_loc_labs(
+            args.package,
+            query=args.query,
+            state=args.state,
+            city=args.city,
+            year_from=args.year_from,
+            year_to=args.year_to,
+            limit=args.limit,
+            refresh_cache=args.refresh_cache,
+        )
+        if args.json:
+            print(json.dumps(res, indent=2, ensure_ascii=False))
+            return 0
+        if "packages" in res:
+            print("LC Labs Open Data Packages (zero Cloudflare):")
+            for k, meta in res["packages"].items():
+                print(f"  - {k}: {meta['title']} ({meta['portal']})")
+            return 0
+        print(f"LC Labs [{res['package']}] ({res['total_matches']} matches across {res['total_scanned']} rows; showing {len(res['results'])}):")
+        for r in res["results"]:
+            print(f"  - [{r['date'] or '?'}] {r['title']} ({r['location']}) | {r['url']}")
+        return 0
+
+    if args.command == "american-stories":
+        res = query_american_stories(
+            year=args.year,
+            query=args.query,
+            newspaper=args.newspaper,
+            year_from=args.year_from,
+            year_to=args.year_to,
+            list_years=args.list_years,
+            download_year=args.download_year,
+            limit=args.limit,
+        )
+        if args.json:
+            print(json.dumps(res, indent=2, ensure_ascii=False))
+            return 0
+        if "years" in res:
+            print(f"Harvard AmericanStories ({res['count']} year tarball(s)):")
+            for y in res["years"]:
+                print(f"  - {y['year']}: {y['file']} ({y['size_mib']} MiB)")
+            return 0
+        if "hits" in res:
+            print(f"Harvard AmericanStories {res['year']} ({res['returned']} hit(s) across {res['pages_scanned']} pages):")
+            for h in res["hits"]:
+                print(f"  - [{h['date'] or '?'}] {h['newspaper']} p.{h['page'] or '?'} — {h['headline'] or '(no headline)'}")
+            return 0
+        print(f"Cached {res['cached_tarball']} ({res['size_mib']} MiB)")
         return 0
 
     if args.command == "parse-links":

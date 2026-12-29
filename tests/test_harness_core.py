@@ -267,6 +267,31 @@ class TestPiiGuard(unittest.TestCase):
             )
             self.assertIn("synthetic" + private_domain, emails())
 
+    def test_pii_guard_living_person_canary(self) -> None:
+        import secrets
+
+        with tempfile.TemporaryDirectory() as tmp:
+            archive = Path(tmp) / "archive"
+            out_repo = Path(tmp) / "public-export"
+            (archive / "family").mkdir(parents=True)
+            out_repo.mkdir()
+            token = secrets.token_hex(3).upper()
+            given = f"Soren{token}"
+            surname = f"Kestrel{token}"
+            (archive / "family/tree.json").write_text(
+                json.dumps({"people": [{"id": "liv1", "name": f"{given} {surname}", "living": True, "born": "1998"}]}),
+                encoding="utf-8",
+            )
+            denylist = Path(tmp) / "canary-deny.txt"
+            pii_guard.export_denylist_from_archive(archive, denylist)
+
+            sample = out_repo / "notes.md"
+            sample.write_text(f"Exported record mentioning {given} {surname}.\n", encoding="utf-8")
+            self.assertEqual(pii_guard.main([str(out_repo), "--denylist", str(denylist)]), 1)
+
+            sample.write_text("Exported record with living people redacted.\n", encoding="utf-8")
+            self.assertEqual(pii_guard.main([str(out_repo), "--denylist", str(denylist)]), 0)
+
     def test_harness_repo_passes_builtin_pii_guard(self) -> None:
         repo_root = Path(__file__).resolve().parents[1]
         findings = pii_guard.scan_directory(repo_root)

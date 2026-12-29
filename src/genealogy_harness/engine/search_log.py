@@ -93,8 +93,35 @@ def missing_positive_control_error(entry: dict) -> str | None:
     return None
 
 
+def refusal_contradiction(entry: dict, *, http_status: int | None = None, body: bytes | str = "") -> str | None:
+    """Block logging a bot-challenge, login wall, paywall, rate limit, or server error as negative coverage."""
+    status = str(entry.get("status") or "").strip().lower()
+    if status not in {"exhausted_negative", "gap_confirmed"}:
+        return None
+    kind = str(entry.get("refusal_kind") or "").strip().lower()
+    if kind:
+        return (
+            f"status='{status}' contradicts refusal_kind='{kind}': a refusal/block/error is never "
+            "a negative search; log status='access_blocked' instead"
+        )
+    eff_status = http_status if http_status is not None else entry.get("http_status")
+    if eff_status is not None or body:
+        from genealogy_harness.engine.open_archives import detect_refusal
+
+        ref = detect_refusal(status=int(eff_status) if eff_status is not None else None, body=body)
+        if ref["is_refusal"]:
+            return (
+                f"status='{status}' contradicts detected refusal ({ref['kind']}: {ref['reason']}): "
+                "a refusal/block/error is never a negative search; log status='access_blocked' instead"
+            )
+    return None
+
+
 def negative_evidence_contradiction(entry: dict) -> str | None:
-    """Return an error message if an exhausted_negative/gap_confirmed entry describes OCR/triage screening instead of visual full reading, or lacks a required positive control."""
+    """Return an error message if an exhausted_negative/gap_confirmed entry describes OCR/triage screening instead of visual full reading, contradicts a refusal, or lacks a required positive control."""
+    ref_err = refusal_contradiction(entry)
+    if ref_err:
+        return ref_err
     ctrl_err = missing_positive_control_error(entry)
     if ctrl_err:
         return ctrl_err
@@ -299,6 +326,21 @@ def _add_locked(args):
     positive_control = (getattr(args, "positive_control", None) or "").strip()
     if positive_control:
         entry["positive_control"] = positive_control
+    http_status = getattr(args, "http_status", None)
+    body_file = getattr(args, "body_file", None)
+    body_bytes = Path(body_file).expanduser().read_bytes()[:60_000] if body_file else b""
+    if http_status is not None or body_bytes:
+        from genealogy_harness.engine.open_archives import detect_refusal
+
+        ref = detect_refusal(status=http_status, body=body_bytes)
+        if ref["is_refusal"]:
+            if entry["status"] in ("exhausted_negative", "gap_confirmed"):
+                raise ValueError(
+                    f"{eid}: status='{entry['status']}' contradicts detected refusal "
+                    f"({ref['kind']}: {ref['reason']}); log status='access_blocked' instead"
+                )
+            if entry["status"] == "access_blocked":
+                entry["refusal_kind"] = ref["kind"]
     level = getattr(args, "evidence_level", None)
     if entry["status"] in ("exhausted_negative", "gap_confirmed"):
         eff_level = level or entry.get("evidence_level")
@@ -407,6 +449,8 @@ def build_parser():
     p_add.add_argument("--url", default=None, help="Optional collection or record URL (preserved on update if omitted)")
     p_add.add_argument("--people", default=None, help="Optional comma-separated canonical person IDs (preserved on update if omitted)")
     p_add.add_argument("--checked-date", default=None)
+    p_add.add_argument("--http-status", type=int, default=None, help="Optional HTTP status returned by the archive (refusals cannot log exhausted_negative)")
+    p_add.add_argument("--body-file", default=None, help="Optional saved HTML/response file to check for captcha/login/block refusals")
     p_add.add_argument("--notes", default="")
     p_add.set_defaults(func=cmd_add)
 

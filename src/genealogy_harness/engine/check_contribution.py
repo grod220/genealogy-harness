@@ -199,6 +199,25 @@ _OCR_MIXED_SPOT_RE = re.compile(
     r"\b(?:ocr\s+(?:search|screen|scan|text)|djvu\.txt)\b",
     re.IGNORECASE,
 )
+UNCERTAIN_TOKEN_RE = re.compile(
+    r"\[(?:\?[^\]\r\n]+|[^\]\r\n]+\|[^\]\r\n]+|illegible(?::[^\]\r\n]+)?)\]",
+    re.IGNORECASE,
+)
+_QUOTE_TEXT_KEYS = ("quote", "literal_quote", "literal_reading", "transcription", "excerpt", "text")
+
+
+def find_uncertain_tokens(text: str | None) -> list[str]:
+    """Return unresolved inline paleography uncertainty markers (`[?word]`, `[A|B]`, `[illegible]`)."""
+    return UNCERTAIN_TOKEN_RE.findall(str(text or ""))
+
+
+def _record_uncertain_tokens(obj: dict) -> list[str]:
+    found: list[str] = []
+    for key in _QUOTE_TEXT_KEYS:
+        val = obj.get(key)
+        if isinstance(val, str):
+            found.extend(find_uncertain_tokens(val))
+    return list(dict.fromkeys(found))
 _SECONDARY_ONLY_GRADES = frozenset({"secondary_compiled", "member_tree"})
 
 
@@ -332,6 +351,39 @@ def preverify_lint(patch: dict, root: Path | None = None, *, delta_name: str = "
                     f"{delta_name}: {op_name}[{idx}] grades relationship '{status}' using only "
                     f"secondary_compiled/member_tree source(s) ({', '.join(sids)}); downgrade to 'candidate'/'likely' "
                     f"or cite a primary_original / primary_derivative source"
+                )
+            uncertain_hits = _record_uncertain_tokens(rel) + find_uncertain_tokens(rel.get("notes"))
+            for sid in sids:
+                sobj = patch_sources.get(sid) or sources_by_id.get(sid)
+                if isinstance(sobj, dict):
+                    uncertain_hits.extend(_record_uncertain_tokens(sobj))
+            if uncertain_hits:
+                uniq = ", ".join(dict.fromkeys(uncertain_hits))
+                issues.append(
+                    f"{delta_name}: {op_name}[{idx}] grades relationship '{status}' while supporting "
+                    f"transcription/quote still contains unresolved uncertainty marker(s) ({uniq}); "
+                    "resolve the reading first or downgrade to 'likely'/'candidate'"
+                )
+
+    # 3b. Block verified/documented person records whose own/cited quotes contain unresolved uncertainty markers
+    for op_name in ("add_people", "update_people"):
+        for idx, person in enumerate(patch.get(op_name) or []):
+            if not isinstance(person, dict):
+                continue
+            status = str(person.get("status") or person.get("confidence") or "").strip().lower()
+            if status not in {"documented", "verified"}:
+                continue
+            uncertain_hits = _record_uncertain_tokens(person)
+            for sid in (list(person.get("sources") or []) + list(person.get("add_sources") or [])):
+                sobj = patch_sources.get(str(sid).strip()) or sources_by_id.get(str(sid).strip())
+                if isinstance(sobj, dict):
+                    uncertain_hits.extend(_record_uncertain_tokens(sobj))
+            if uncertain_hits:
+                uniq = ", ".join(dict.fromkeys(uncertain_hits))
+                issues.append(
+                    f"{delta_name}: {op_name}[{idx}] grades person '{status}' while supporting "
+                    f"transcription/quote still contains unresolved uncertainty marker(s) ({uniq}); "
+                    "resolve the reading first or downgrade to 'likely'/'candidate'"
                 )
 
     # 4. Full-read coverage row describing OCR/index search + spot check (warning)

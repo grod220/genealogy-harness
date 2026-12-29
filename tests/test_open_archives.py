@@ -244,6 +244,156 @@ class TestOpenArchivesEngine(unittest.TestCase):
             self.assertIn("Open Non-Browser Archives:", brief)
             self.assertIn("sok.riksarkivet.se", brief)
 
+    def test_detect_refusal_and_search_log_blocking(self) -> None:
+        from genealogy_harness.engine import search_log
+
+        self.assertEqual(
+            open_archives.detect_refusal(status=403, body="<title>Just a moment...</title><div id='cf-challenge'></div>")["kind"],
+            "captcha",
+        )
+        self.assertEqual(open_archives.detect_refusal(status=429, body="")["kind"], "too_many")
+        self.assertEqual(
+            open_archives.detect_refusal(status=200, body="<html><title>Sign in to continue</title><input type='password'></html>")["kind"],
+            "login",
+        )
+        self.assertEqual(
+            open_archives.detect_refusal(status=200, body="<html><title>Subscribe to view</title><p>Subscription required</p></html>")["kind"],
+            "paywall",
+        )
+        self.assertEqual(open_archives.detect_refusal(status=503, body="Service Unavailable")["kind"], "error")
+        # 404/410 and long normal pages with a login link in the nav are NOT refusals
+        self.assertFalse(open_archives.detect_refusal(status=404, body="Not found")["is_refusal"])
+        long_normal = "<html><title>Parish Register 1880</title><body><a href='/login'>Sign in</a>" + (" entry data " * 300) + "</body></html>"
+        self.assertFalse(open_archives.detect_refusal(status=200, body=long_normal)["is_refusal"])
+
+        # search_log refuses to record a refusal as exhausted_negative
+        with tempfile.TemporaryDirectory() as tmp:
+            cov_path = Path(tmp) / "search-coverage.json"
+            html_block = Path(tmp) / "block.html"
+            html_block.write_text("<html><title>Just a moment...</title><div>Checking your browser</div></html>", encoding="utf-8")
+            with self.assertRaises(ValueError) as ctx:
+                search_log.main([
+                    "--file", str(cov_path), "add",
+                    "--repository", "State Archive", "--locality", "Albany, NY",
+                    "--series", "Vital Index", "--years", "1880-1890",
+                    "--names", "Alderford", "--status", "exhausted_negative",
+                    "--evidence-level", "full_read", "--scope", "Index 1880-1890",
+                    "--run-id", "test-refusal", "--http-status", "403", "--body-file", str(html_block),
+                ])
+            self.assertIn("captcha", str(ctx.exception))
+            # Logging access_blocked succeeds and captures refusal_kind
+            search_log.main([
+                "--file", str(cov_path), "add",
+                "--repository", "State Archive", "--locality", "Albany, NY",
+                "--series", "Vital Index", "--years", "1880-1890",
+                "--names", "Alderford", "--status", "access_blocked",
+                "--scope", "Index 1880-1890", "--run-id", "test-refusal",
+                "--http-status", "403", "--body-file", str(html_block),
+            ])
+            saved = json.loads(cov_path.read_text(encoding="utf-8"))["entries"][0]
+            self.assertEqual(saved["refusal_kind"], "captcha")
+
+    def test_zero_cloudflare_loc_adapters_offline(self) -> None:
+        import tarfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cache = Path(tmp)
+            # 1. Sanborn CSV search + S3 XML sheet listing
+            fake_sanborn_csv = (
+                "Id,Title,Date,City_text,County_text,State_text,Number_of_files,Notes\n"
+                "http://www.loc.gov/item/sanborn02552_004/,Sanborn Map of Dubuque,1891,Dubuque,Dubuque,Iowa,12,Key map\n"
+                "http://www.loc.gov/item/sanborn09999_001/,Sanborn Map of Utica,1884,Utica,Oneida,New York,6,\n"
+            )
+            sb_res = open_archives.query_sanborn(
+                state="Iowa", city="Dubuque", year_from=1885, year_to=1900,
+                cache_dir=cache, fetch_fn=lambda _u: fake_sanborn_csv,
+            )
+            self.assertEqual(sb_res["total_matches"], 1)
+            self.assertEqual(sb_res["results"][0]["sanborn_id"], "sanborn02552_004")
+
+            fake_s3_xml = (
+                '<?xml version="1.0" encoding="UTF-8"?>'
+                '<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">'
+                '<Contents><Key>maps-by-state/Iowa/data/sanborn02552_004_10.jpg</Key><Size>200</Size></Contents>'
+                '<Contents><Key>maps-by-state/Iowa/data/sanborn02552_004_2.jpg</Key><Size>150</Size></Contents>'
+                '</ListBucketResult>'
+            )
+            sheets = open_archives.query_sanborn(
+                state="Iowa", list_sheets="sanborn02552_004", fetch_fn=lambda _u: fake_s3_xml,
+            )
+            self.assertEqual([s["filename"] for s in sheets["sheets"]], [
+                "sanborn02552_004_2.jpg", "sanborn02552_004_10.jpg",
+            ])
+
+            # 2. LC Labs list & CSV filtering
+            self.assertIn("telephone", open_archives.query_loc_labs("list")["packages"])
+            fake_labs_csv = (
+                "Id,Title,Date,Location_text\n"
+                "http://www.loc.gov/item/tel001/,Brooklyn Telephone Directory,1915,Brooklyn New York\n"
+            )
+            labs_res = open_archives.query_loc_labs(
+                "telephone", city="Brooklyn", year_from=1910, year_to=1920,
+                cache_dir=cache, fetch_fn=lambda _u: fake_labs_csv,
+            )
+            self.assertEqual(labs_res["total_matches"], 1)
+            self.assertTrue(labs_res["results"][0]["url"].startswith("https://"))
+
+            # 3. Harvard AmericanStories list-years & cached tarball search
+            fake_hf = json.dumps([
+                {"path": "faro_1885.tar.gz", "size": 10 * 1024 * 1024},
+                {"path": "README.md", "size": 100},
+            ])
+            yrs = open_archives.query_american_stories(list_years=True, fetch_fn=lambda _u: fake_hf)
+            self.assertEqual(yrs["count"], 1)
+            self.assertEqual(yrs["years"][0]["year"], 1885)
+
+            tar_dir = cache / "american_stories"
+            tar_dir.mkdir(parents=True, exist_ok=True)
+            tar_path = tar_dir / "faro_1885.tar.gz"
+            page_json = json.dumps({
+                "lccn": {"lccn": "sn84000001", "title": "Cedar Valley Gazette"},
+                "edition": {"date": "1885-04-12"},
+                "page_number": "na",
+                "full articles": [{"headline": "Estate Notice", "article": "Executors of Thomas Bramwell met Monday."}],
+            }).encode("utf-8")
+            with tarfile.open(tar_path, "w:gz") as tf:
+                ti = tarfile.TarInfo("1885_p3_scan.json")
+                ti.size = len(page_json)
+                tf.addfile(ti, io.BytesIO(page_json))
+            am_res = open_archives.query_american_stories(year=1885, query="Bramwell estate", cache_dir=cache)
+            self.assertEqual(am_res["returned"], 1)
+            self.assertEqual(am_res["hits"][0]["page"], 3)
+
+    def test_check_contribution_blocks_unresolved_uncertainty_on_promoted_claims(self) -> None:
+        from genealogy_harness.engine import check_contribution
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            delta_bad = {
+                "add_sources": [
+                    {
+                        "id": "S999",
+                        "source_grade": "primary_original",
+                        "literal_quote": "son of Johan [?Alderford] and Anna [Bramwell|Bramwel]",
+                    }
+                ],
+                "add_relationships": [
+                    {"parent": "p1", "child": "p2", "type": "parent", "status": "documented", "sources": ["S999"]}
+                ],
+            }
+            issues, _ = check_contribution.preverify_lint(delta_bad, root=root)
+            self.assertTrue(any("unresolved uncertainty marker" in i for i in issues), issues)
+
+            # Candidate/likely claims may retain inline uncertainty markers
+            delta_ok = {
+                "add_sources": delta_bad["add_sources"],
+                "add_relationships": [
+                    {"parent": "p1", "child": "p2", "type": "parent", "status": "candidate", "sources": ["S999"]}
+                ],
+            }
+            issues_ok, _ = check_contribution.preverify_lint(delta_ok, root=root)
+            self.assertFalse(any("unresolved uncertainty marker" in i for i in issues_ok), issues_ok)
+
 
 if __name__ == "__main__":
     unittest.main()
