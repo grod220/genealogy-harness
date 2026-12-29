@@ -258,7 +258,6 @@ PRIORITY_AUTH_PORTALS: tuple[tuple[str, str, str], ...] = (
     ("archion.de", "Archion", "https://www.archion.de/en/"),
     ("ancestry.com", "Ancestry", "https://www.ancestry.com/search/"),
     ("newspapers.com", "Newspapers.com", "https://www.newspapers.com/search/"),
-    ("gpa.eastview.com", "GPA EastView", "https://gpa.eastview.com/"),
 )
 
 DNA_AUTH_PORTALS: tuple[tuple[str, str, str], ...] = (

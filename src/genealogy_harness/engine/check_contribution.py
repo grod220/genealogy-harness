@@ -1,5 +1,7 @@
 """Pre-integration epistemic and handoff checker for a research contribution folder."""
 
+from __future__ import annotations
+
 import argparse
 from genealogy_harness.engine import integrity
 from genealogy_harness.engine.search_log import negative_evidence_contradiction

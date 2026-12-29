@@ -160,7 +160,7 @@ class TestOvernightTacticalFixes(unittest.TestCase):
             self.assertTrue(res["has_user_action"])
             self.assertEqual([r["origin"] for r in res["action_required"]], ["familysearch.org"])
             self.assertEqual(sorted(r["origin"] for r in res["verify_live"]), ["archion.de", "newspapers.com"])
-            self.assertEqual(sorted(r["origin"] for r in res["ready"]), ["ancestry.com", "gpa.eastview.com"])
+            self.assertEqual(sorted(r["origin"] for r in res["ready"]), ["ancestry.com"])
 
             # Default auth_preflight (no stale_ok_hours override) must match each portal's own ttl_hours (6h).
             res_default = portal_status.auth_preflight(
@@ -169,8 +169,10 @@ class TestOvernightTacticalFixes(unittest.TestCase):
             )
             self.assertEqual(
                 sorted(r["origin"] for r in res_default["verify_live"]),
-                ["ancestry.com", "archion.de", "familysearch.org", "gpa.eastview.com", "newspapers.com"],
+                ["ancestry.com", "archion.de", "familysearch.org", "newspapers.com"],
             )
+            self.assertNotIn("gpa.eastview.com", {r["origin"] for r in res_default["verify_live"]})
+            self.assertNotIn("gpa.eastview.com", {r["origin"] for r in res_default["action_required"]})
             self.assertEqual(res_default["ready"], [])
 
     def test_auth_preflight_defers_active_security_cooldown_until_single_probe(self) -> None:
