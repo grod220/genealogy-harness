@@ -1384,16 +1384,23 @@ def main():
         return
 
     if args.command == "check":
-        records = json.loads(MANIFEST.read_text())["files"]
-        expected = evidence_path_index(
-            (relative_path(record["path"]).as_posix() for record in records), source="manifest"
-        )
-        verify(records, ROOT, use_stat_cache=not args.full)
-        current = evidence_path_index(
-            (path.relative_to(ROOT).as_posix() for path in evidence_files(ROOT)), source="filesystem"
-        )
+        with evidence_lock(ROOT):
+            records = json.loads(MANIFEST.read_text())["files"]
+            expected = evidence_path_index(
+                (relative_path(record["path"]).as_posix() for record in records), source="manifest"
+            )
+            ignore_untracked = bool(getattr(args, "ignore_untracked_contributions", False))
+            drifted_prov = verify(
+                records,
+                ROOT,
+                skip_provenance_drift=ignore_untracked,
+                use_stat_cache=not args.full,
+            )
+            current = evidence_path_index(
+                (path.relative_to(ROOT).as_posix() for path in evidence_files(ROOT)), source="filesystem"
+            )
         extra = [path for key, path in current.items() if key not in expected]
-        if getattr(args, "ignore_untracked_contributions", False) and extra:
+        if ignore_untracked and extra:
             media_dir = Path(_contributions_media_dir(ROOT)).as_posix()
             contrib_prefix = media_dir + "/"
             tracked_runs: set[str] = set()

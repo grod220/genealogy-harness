@@ -664,10 +664,40 @@ def collect_recent_contrib_activity(
         prov = _infer_provider_from_slug(slug)
         resolved = resolver.extract_from_slug(slug)
         integrated = (cdir / ".integrated.json").is_file()
-        has_second = (cdir / "second-reading.md").is_file()
-        has_delta = (cdir / "proposed-delta.json").is_file() or (cdir / "delta.json").is_file()
+        second_path = cdir / "second-reading.md"
+        has_second = second_path.is_file()
+        delta_path = cdir / "proposed-delta.json"
+        has_delta = delta_path.is_file() or (cdir / "delta.json").is_file()
         has_report = (cdir / "report.md").is_file()
-        stage = "integrated" if integrated else ("verified" if has_second else ("staged" if has_delta else ("writing" if has_report else "started")))
+        if integrated:
+            stage = "integrated"
+        elif has_second:
+            stage = "verified"
+            try:
+                sec_txt = second_path.read_text(encoding="utf-8", errors="replace")
+                m_disp = re.search(r"(?im)^(?:Integration\s+disposition|Disposition):[ \t]*(\S.*?)\s*$", sec_txt)
+                disp = m_disp.group(1).strip().lower() if m_disp else ""
+                if disp.startswith("revise") or disp.startswith("reject"):
+                    stage = "revise"
+                elif disp.startswith("qualif"):
+                    stage = "qualified"
+                elif delta_path.is_file():
+                    from genealogy_harness.engine import integrity as _intg
+                    delta_obj = json.loads(delta_path.read_text(encoding="utf-8"))
+                    cur_sha = _intg.digest(delta_obj)
+                    m_sha = re.search(r"(?im)^Proposal\s+SHA256:[ \t]*([0-9a-f]{64})\s*$", sec_txt)
+                    if m_sha and m_sha.group(1).lower() != cur_sha.lower():
+                        stage = "stale_review"
+                    elif disp and not disp.startswith("verified"):
+                        stage = "revise"
+            except (OSError, ValueError):
+                stage = "staged"
+        elif has_delta:
+            stage = "staged"
+        elif has_report:
+            stage = "writing"
+        else:
+            stage = "started"
         out.append(
             {
                 "slug": slug,

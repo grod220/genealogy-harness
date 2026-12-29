@@ -109,13 +109,26 @@ VR_SECTION_RE = re.compile(r"(?:[\w.'’ -]+ )?(BIRTHS|MARRIAGES|DEATHS)", re.I)
 VR_HEADER_WORDS_RE = re.compile(r"\b(?:BIRTHS|MARRIAGES|DEATHS|RECORDS|MASSACHUSETTS|TO THE YEAR|VITAL)\b")
 COUNTY_RE = re.compile(r"\s+\b(?:Co\.?|County)$", re.I)
 NAME = r"[^\W\d_][^\d,|:;]*"
-PARENT_RE = re.compile(r"^(?:\d+(?:st|nd|rd|th)\s+)?(?:s\.|d\.|dau\.|son|daughter|child)\s+(?:of\s+)?(.+)$", re.I)
+PARENT_RE = re.compile(r"^(?:\d+(?:st|nd|rd|th)\s+)?(?:s\.|d\.|dau\.|son|daughter|child|ch\.|of)\s+(?:of\s+|to\s+)?(.+)$", re.I)
 SPOUSE_RE = re.compile(r"^(?:and|m\.|married|w\.|husb\.|wife|husband)\s+(?:of\s+)?(.+)$", re.I)
 BARBOUR_REF_RE = re.compile(r"(?:,\s*|\s{2,})\[?(\d+\s*:\s*\d+)\]?\.?$")
+VR_LIST_PREFIX_RE = re.compile(r"^(?:\[?\d{1,3}\s*[-:]\s*\d{1,4}\]?|\d{1,2}\s+\d{1,4})\s+")
+VR_LIST_DITTO_RE = re.compile(r"^(?:[\"“”']{1,2}|u)\s+(.+)$")
+CT_NARRATIVE_RE = re.compile(
+    r"^(?:\[\d+\]\s*)?(?:(?P<year1>[12]\d{3})\s+)?(?P<child>[A-Z][A-Za-z.'’-]+(?:\s+[A-Z][A-Za-z.'’-]+){1,2})\s+"
+    r"(?:(?:was\s+)?(?:born|baptized)\s+)?(?P<rel>son|daughter|dau\.?|child)\s+(?:of|to)\s+"
+    r"(?P<parents>.+?)(?:\s+his\s+wife|\s+their\s+wife)?\s+"
+    r"(?:was\s+)?(?P<ev>born|baptized|bapt\.?|died|buried)\b(?P<date_rest>.*)$",
+    re.I,
+)
 MONTH = r"Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?"
 DATE_START = rf"(?:\d{{1,2}}\s+(?:{MONTH})\b|(?:{MONTH})\b|\d{{1,2}}[-/.]\d{{1,2}}[-/.]|\[?\d{{4}}\b)"
 BARBOUR_RE = re.compile(rf"\b(?:(?:b|d|m|bap|bapt|bur)\.|born|died|married|baptized|buried)\s*(?={DATE_START})", re.I)
 DATE_TAIL_RE = re.compile(rf"(?:,\s*|^)(?={DATE_START})(.+)$", re.I)
+VR_LIST_MARR_RE = re.compile(
+    rf"^(?P<given>{NAME}),\s*(?:of\s+(?P<father>[^,;]+?),\s*)?(?:and|&)\s+(?P<spouse>[^;]+?)(?:;\s*|\s+)m\.\s*(?:by\s+[^,]+,\s*)?(?P<date>(?:{MONTH})\.?.*?\d{{4}})",
+    re.I,
+)
 SOURCE_ID_RE = re.compile(r"\b(?:S\d{3,}|SRC-[\w-]+)\b")
 
 
@@ -319,11 +332,91 @@ def _clean(text: str) -> str:
     return text.strip().replace("**", "").replace("`", "").strip()
 
 
+def _split_parents(raw_parents: str) -> tuple[str, str]:
+    cleaned = re.sub(r"\s+(?:his|her|their)\s+wife\b.*$", "", raw_parents.strip(), flags=re.I)
+    cleaned = re.sub(rf"\s+(?:{MONTH})\.?\s+\d{{1,2}}(?:st|nd|rd|th)?\b.*$", "", cleaned, flags=re.I).strip(" ,.;:")
+    split = re.split(r"\s+(?:and|&)\s+", cleaned, maxsplit=1, flags=re.I)
+    if len(split) == 2:
+        return split[0].strip(" ,.;:"), split[1].strip(" ,.;:")
+    return cleaned, ""
+
+
+def _narrative_ct_line(line: str, section: str) -> dict[str, str]:
+    """Parse narrative New England town-record birth/baptism lines (e.g. '1774 Sample Daughter of Parent & Spouse was Born')."""
+    m = CT_NARRATIVE_RE.match(line.strip())
+    if not m:
+        return {}
+    child_tokens = m.group("child").strip().split()
+    if len(child_tokens) < 2:
+        return {}
+    surname = child_tokens[-1]
+    given = " ".join(child_tokens[:-1])
+    if not (re.fullmatch(NAME, surname) and re.fullmatch(NAME, given)):
+        return {}
+    ev_word = (m.group("ev") or section or "birth").strip().rstrip(".")
+    date_bits = [b.strip(" ,.;") for b in (m.group("date_rest") or "", m.group("year1") or "") if b and b.strip(" ,.;")]
+    date_str = " ".join(date_bits)
+    if not _year(date_str):
+        return {}
+    father, mother = _split_parents(m.group("parents") or "")
+    return {
+        "surname": surname,
+        "given_name": given,
+        "type": ev_word,
+        "date": date_str,
+        "father": father,
+        "mother": mother,
+    }
+
+
 def _vr_line(line: str, heading: str, section: str) -> dict[str, str]:
     line = re.sub(r"^(?:[-*]\s+|>\s+)", "", _clean(line))
+    vol_page = ""
+    if pref := VR_LIST_PREFIX_RE.match(line):
+        vol_page = pref.group(0).strip()
+        line = line[pref.end():].strip()
+    if heading and (ditto := VR_LIST_DITTO_RE.match(line)):
+        ditto_body = ditto.group(1).strip()
+        if m_list := VR_LIST_MARR_RE.match(ditto_body):
+            date_str = m_list.group("date").strip()
+            if _year(date_str):
+                father, mother = _split_parents(m_list.group("father") or "") if m_list.group("father") else ("", "")
+                return {
+                    "surname": heading,
+                    "given_name": m_list.group("given").strip(),
+                    "type": "marriage",
+                    "date": date_str,
+                    "father": father,
+                    "mother": mother,
+                    "spouse": m_list.group("spouse").strip(),
+                    **({"page": vol_page} if vol_page else {}),
+                }
+        line = f"{heading}, {ditto_body}"
+    elif heading and (m_list := VR_LIST_MARR_RE.match(line)):
+        date_str = m_list.group("date").strip()
+        if _year(date_str):
+            father, mother = _split_parents(m_list.group("father") or "") if m_list.group("father") else ("", "")
+            return {
+                "surname": heading,
+                "given_name": m_list.group("given").strip(),
+                "type": "marriage",
+                "date": date_str,
+                "father": father,
+                "mother": mother,
+                "spouse": m_list.group("spouse").strip(),
+                **({"page": vol_page} if vol_page else {}),
+            }
+    if nar := _narrative_ct_line(line, section):
+        if vol_page:
+            nar["page"] = vol_page
+        return nar
     labeled = re.match(rf"^({LABEL})\.?\s*:\s*(.+)", line, re.I)
     if labeled:
         section, line = labeled[1], labeled[2]
+    # Support space-separated UPPERCASE surname before given name: 'SURNAME Given, of Father and Mother, b. ...'
+    m_upper = re.match(r"^([A-ZÀ-Þ][A-ZÀ-Þ’'-]{1,24})\s+([A-Z][A-Za-z.'’-]+(?: [A-Z][A-Za-z.'’-]+)?),(.+)$", line)
+    if m_upper and not VR_HEADER_WORDS_RE.search(m_upper.group(1)):
+        line = f"{m_upper.group(1)}, {m_upper.group(2)},{m_upper.group(3)}"
     first, comma, rest = line.partition(",")
     if not comma:
         return {}
@@ -341,6 +434,8 @@ def _vr_line(line: str, heading: str, section: str) -> dict[str, str]:
     if not (re.fullmatch(NAME, surname.strip()) and re.fullmatch(NAME, given.strip())):
         return {}
     data = {"surname": surname.strip(), "given_name": given.strip(), "type": section}
+    if vol_page:
+        data["page"] = vol_page
     tail = tail.strip()
     if locator := BARBOUR_REF_RE.search(tail):
         data["page"] = locator[1]
@@ -354,9 +449,11 @@ def _vr_line(line: str, heading: str, section: str) -> dict[str, str]:
         return data
     data["date"] = date.strip()
     if parents := PARENT_RE.fullmatch(details):
-        split = re.split(r"\s+(?:and|&)\s+", parents[1], maxsplit=1, flags=re.I)
-        if len(split) == 2:
-            data["father"], data["mother"] = split
+        father, mother = _split_parents(parents[1])
+        if father:
+            data["father"] = father
+        if mother:
+            data["mother"] = mother
         if not data["type"]:
             data["type"] = "birth"
     elif spouse := SPOUSE_RE.fullmatch(details):
@@ -379,10 +476,26 @@ def parse_vr_entries(text: str, *, town: str, volume_id: str) -> list[Event]:
     def rows() -> Iterator[Event]:
         section = heading = page = ""
         columns: list[str] = []
-        for raw in text.splitlines():
+        raw_lines = text.splitlines()
+        idx = 0
+        while idx < len(raw_lines):
+            raw = raw_lines[idx]
+            idx += 1
             line = raw.strip()
             if not line:
                 continue
+            # Join 2-line wrapped narrative birth/baptism entries (e.g.
+            # '[175] 1774 Sample Daughter of Parent & Spouse' + 'July 10th his wife was Born')
+            if (
+                idx < len(raw_lines)
+                and re.search(r"\b(?:son|daughter|dau\.?|child)\s+(?:of|to)\b", line, re.I)
+                and not re.search(r"\b(?:was\s+)?(?:born|baptized|bapt\.?|died|buried)\b", line, re.I)
+            ):
+                nxt = raw_lines[idx].strip()
+                if nxt and re.search(r"\b(?:his\s+wife|was\s+born|born|baptized|bapt\.?)\b", nxt, re.I):
+                    line = f"{line} {nxt}"
+                    raw = f"{raw} {nxt}"
+                    idx += 1
             if location := PAGE_LINE_RE.fullmatch(line.strip("# .")):
                 page = location[1]
                 continue
@@ -940,9 +1053,50 @@ def _frontier_parent_names(root: Path) -> dict[str, dict[str, set[str]]]:
     return names
 
 
+def _inflight_person_ids(root: Path) -> set[str]:
+    """Return person IDs currently leased on the blackboard or staged in unintegrated contributions."""
+    excluded: set[str] = set()
+    try:
+        from genealogy_harness.engine import blackboard as bb
+
+        state = bb.load_state(root, readonly=True)
+        excluded.update(state.active_leased_persons())
+    except Exception:
+        pass
+    contrib_root = root / "research/contributions"
+    if contrib_root.is_dir():
+        try:
+            for entry in os.scandir(contrib_root):
+                if not entry.is_dir() or entry.name.startswith("."):
+                    continue
+                cdir = Path(entry.path)
+                if (cdir / ".integrated.json").is_file():
+                    continue
+                dp = cdir / "proposed-delta.json"
+                if not dp.is_file():
+                    continue
+                try:
+                    delta = json.loads(dp.read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    continue
+                if not isinstance(delta, dict):
+                    continue
+                for rel in delta.get("add_relationships") or []:
+                    if isinstance(rel, dict) and rel.get("child"):
+                        excluded.add(str(rel["child"]))
+                for upd in delta.get("update_people") or []:
+                    if isinstance(upd, dict) and upd.get("id"):
+                        excluded.add(str(upd["id"]))
+        except OSError:
+            pass
+    return excluded
+
+
 def match_frontier(conn: sqlite3.Connection, root: str | Path, *, limit: int = 50,
                    leaves: Iterable[FrontierLeaf] | None = None,
-                   max_per_leaf: int | None = None) -> list[Match]:
+                   max_per_leaf: int | None = None,
+                   exclude_people: Iterable[str] | None = None,
+                   exclude_inflight: bool = False) -> list[Match]:
     """Rank plausible surname, town and year matches for open leaves as lead_only."""
     if limit < 0:
         raise ValueError("limit must be nonnegative")
@@ -959,7 +1113,13 @@ def match_frontier(conn: sqlite3.Connection, root: str | Path, *, limit: int = 5
                 phonetic_spellings[code].add(spelling)
     if not canonical_spellings:
         return []
-    targets = list(leaves) if leaves is not None else load_frontier(root)
+    excluded_set: set[str] = {str(p) for p in (exclude_people or ()) if p}
+    if exclude_inflight:
+        excluded_set.update(_inflight_person_ids(root))
+    targets = [
+        lf for lf in (list(leaves) if leaves is not None else load_frontier(root))
+        if lf.person_id not in excluded_set
+    ]
     parent_names = _frontier_parent_names(root)
     ranked: list[tuple[float, Match]] = []
     for leaf in targets:
@@ -1160,6 +1320,7 @@ def main(argv: Sequence[str] | None = None, *, root: str | Path | None = None) -
     vr.add_argument("--volume-id", required=True)
     match = commands.add_parser("match-frontier")
     match.add_argument("--limit", type=_limit, default=50)
+    match.add_argument("--exclude-inflight", action="store_true", help="Skip people leased on the blackboard or staged in unintegrated contributions")
     match.add_argument("--json", action="store_true")
     counts = commands.add_parser("stats")
     counts.add_argument("--json", action="store_true")
@@ -1185,7 +1346,7 @@ def main(argv: Sequence[str] | None = None, *, root: str | Path | None = None) -
                     for cluster in report["towns"]:
                         print(f"{cluster['leaf_count']:>6}  {cluster['town']}, {cluster['region']}")
             elif args.command == "match-frontier":
-                matches = match_frontier(conn, args.root, limit=args.limit)
+                matches = match_frontier(conn, args.root, limit=args.limit, exclude_inflight=args.exclude_inflight)
                 if args.json:
                     print(json.dumps(matches, indent=2, ensure_ascii=False))
                 else:

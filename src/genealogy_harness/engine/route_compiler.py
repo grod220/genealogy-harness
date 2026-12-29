@@ -75,12 +75,22 @@ def _load_volume_spans(root: Path) -> dict[str, tuple[int, int]]:
     for ent in entries:
         if not isinstance(ent, dict):
             continue
-        vid = str(ent.get("id") or ent.get("volume_id") or "").strip().upper()
-        if not vid:
+        raw_id = str(ent.get("id") or ent.get("volume_id") or ent.get("dgs") or "").strip()
+        if not raw_id:
             continue
-        yrs = il.parse_year_intervals(str(ent.get("years") or ent.get("series") or ""))
-        if yrs:
-            spans[vid] = (min(a for a, _ in yrs), max(b for _, b in yrs))
+        yrs = il.parse_year_intervals(str(ent.get("years") or ent.get("series") or ent.get("title") or ""))
+        if not yrs:
+            continue
+        span = (min(a for a, _ in yrs), max(b for _, b in yrs))
+        spans[raw_id.upper()] = span
+        canon_id = il.canonical_volume_id(
+            raw_id,
+            repo=str(ent.get("repository") or ent.get("portal") or ""),
+            series=str(ent.get("title") or ent.get("series") or ""),
+            url=str(ent.get("url") or ""),
+        )
+        if canon_id and not canon_id.endswith(":unscoped"):
+            spans[canon_id.upper()] = span
     return spans
 
 
@@ -206,13 +216,33 @@ def compile_routes(root: Path | None = None, *, include_blackboard: bool = True)
         exp_total = ps.explicit_total if ps else 0
         exp_fr_neg = ps.explicit_full_read_negatives if ps else 0
         exp_gap_wall = ps.explicit_gap_or_wall if ps else 0
+        exp_gap_confirmed = ps.explicit_gap_confirmed if ps else 0
         exp_partial = ps.explicit_partial if ps else 0
+        fr_classes = set(ps.full_read_record_classes) if ps else set()
 
         win_lo, win_hi = _target_year_window(est_birth, gen)
         vols = [v for v in _extract_volume_refs(hint, ps) if _volume_overlaps_window(v, win_lo, win_hi, volume_spans)]
         primary_portal, alt_portals = _classify_portal_route(item, vols)
 
-        # Evaluate unread intervals across linked volumes
+        # Filter out alternative portals whose only referenced volumes for this leaf are access_blocked
+        usable_alt_portals: list[str] = []
+        for ap in alt_portals:
+            ap_vols = [
+                v for v in vols
+                if (ap == "familysearch.org" and v.startswith("DGS-"))
+                or (ap == "ancestry.com" and v.startswith("ANC-"))
+                or (ap == "data.matricula-online.eu" and v.startswith("MAT-"))
+                or (ap == "archion.de" and v.startswith("ARCHION-"))
+            ]
+            if ap_vols and all(
+                any(vr.access_blocked for vr in ledger.by_volume.get(v, []))
+                for v in ap_vols
+            ):
+                continue
+            usable_alt_portals.append(ap)
+        alt_portals = usable_alt_portals
+
+        # Evaluate unread intervals across ALL linked volumes (no arbitrary [:4] cap)
         route_items: list[dict[str, Any]] = []
         # Prefer volume IDs belonging to the primary portal when keying docket cards
         matching_vols = [
@@ -224,19 +254,22 @@ def compile_routes(root: Path | None = None, *, include_blackboard: bool = True)
         ]
         primary_vol = matching_vols[0] if matching_vols else ""
         if vols:
-            for vid in vols[:4]:
+            for vid in vols:
                 rem_yrs = ledger.remaining_years(vid, win_lo, win_hi)
                 vrs = ledger.by_volume.get(vid, [])
                 cov_yrs = il.merge_intervals([iv for v in vrs for iv in v.full_read_years])
+                gap_conf = any(v.gap_confirmed for v in vrs)
+                acc_blk = any(v.access_blocked for v in vrs)
                 route_items.append({
                     "volume_id": vid,
                     "repo": vrs[0].repo if vrs else primary_portal,
                     "target_years": [win_lo, win_hi],
                     "covered_full_read_years": [list(x) for x in cov_yrs],
                     "remaining_years": [list(x) for x in rem_yrs],
-                    "gap_confirmed": any(v.gap_confirmed for v in vrs),
-                    "access_blocked": any(v.access_blocked for v in vrs),
-                    "satisfied": (not rem_yrs) or any(v.gap_confirmed or v.access_blocked for v in vrs),
+                    "gap_confirmed": gap_conf,
+                    "access_blocked": acc_blk,
+                    # access_blocked is NOT read — only unblocked full interval coverage or confirmed register gap satisfies a route
+                    "satisfied": ((not rem_yrs) and not acc_blk) or gap_conf,
                 })
         else:
             top_loc = locs[0].lower() if locs else "unknown"
@@ -252,14 +285,16 @@ def compile_routes(root: Path | None = None, *, include_blackboard: bool = True)
             })
 
         all_routes_satisfied = bool(route_items) and all(r["satisfied"] for r in route_items)
-        # Ready-to-close criteria: explicit person-linked full_read evidence (never guessed keyword hits!)
+        has_core_vital_class = bool(fr_classes & {"baptism_birth", "marriage", "mixed"})
+        missing_classes = [c for c in ("baptism_birth", "marriage") if c not in fr_classes and "mixed" not in fr_classes]
+        # Ready-to-close criteria: EVERY linked route must be satisfied (full_read or gap_confirmed)
+        # AND explicit person-linked full_read coverage must include a core vital register class
+        # (baptism/birth or marriage) or a confirmed register gap — never 3 unrelated tax/print rows!
         is_ready_close = (
             cstate == "online_open"
-            and (
-                exp_fr_neg >= 3
-                or (exp_fr_neg >= 2 and exp_gap_wall >= 1)
-                or (all_routes_satisfied and exp_fr_neg >= 1)
-            )
+            and all_routes_satisfied
+            and exp_fr_neg >= 1
+            and (has_core_vital_class or exp_gap_confirmed >= 1)
         )
 
         checklist_entry = {
@@ -275,7 +310,10 @@ def compile_routes(root: Path | None = None, *, include_blackboard: bool = True)
             "explicit_coverage_rows": exp_total,
             "explicit_full_read_negatives": exp_fr_neg,
             "explicit_gap_or_wall": exp_gap_wall,
+            "explicit_gap_confirmed": exp_gap_confirmed,
             "explicit_partial_rows": exp_partial,
+            "full_read_record_classes": sorted(fr_classes),
+            "missing_record_classes": missing_classes,
             "guessed_keyword_hits": guessed_cov,
             "full_read_neg_ids": list(ps.full_read_neg_ids[:12]) if ps else [],
             "target_window": [win_lo, win_hi],
@@ -310,6 +348,7 @@ def compile_routes(root: Path | None = None, *, include_blackboard: bool = True)
                 "portal": primary_portal,
                 "volume_or_town": docket_key,
                 "alt_portals": set(),
+                "alt_leaf_count": 0,
                 "localities": Counter(),
                 "leaves": [],
                 "target_intervals": [],
@@ -321,6 +360,8 @@ def compile_routes(root: Path | None = None, *, include_blackboard: bool = True)
             docket_groups[gkey] = grp
 
         grp["alt_portals"].update(alt_portals)
+        if primary_portal == "archion.de" and (set(alt_portals) - {"archion.de"}):
+            grp["alt_leaf_count"] += 1
         for l in locs[:3]:
             grp["localities"][l.lower()] += 1
         grp["leaves"].append({
@@ -352,7 +393,13 @@ def compile_routes(root: Path | None = None, *, include_blackboard: bool = True)
         # Conservative load estimate: ~1.5 loads per unread year for churchbooks, capped [12, 180]
         est_loads = max(12, min(180, int(round(unread_years_span * 1.4))))
         leaf_count = len(grp["leaves"])
-        has_non_archion_alt = bool(grp["alt_portals"] - {"archion.de"}) if grp["portal"] == "archion.de" else False
+        # Defer an Archion docket ONLY when a strict majority (>50%) of its leaves have a usable
+        # non-Archion alternative — one leaf with an alt must never demote an entire Archion parish!
+        has_non_archion_alt = (
+            bool(grp["alt_portals"] - {"archion.de"}) and (grp["alt_leaf_count"] * 2 > leaf_count)
+            if grp["portal"] == "archion.de"
+            else False
+        )
         exclusivity_mult = 0.65 if (grp["portal"] == "archion.de" and has_non_archion_alt) else 1.0
         q_per_100_loads = round((grp["bio_weight_sum"] / max(1, est_loads)) * 100.0 * exclusivity_mult, 2)
 

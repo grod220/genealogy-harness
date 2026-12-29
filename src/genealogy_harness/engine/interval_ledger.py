@@ -288,11 +288,13 @@ class PersonCoverageSummary:
     explicit_total: int = 0
     explicit_full_read_negatives: int = 0
     explicit_gap_or_wall: int = 0
+    explicit_gap_confirmed: int = 0
     explicit_partial: int = 0
     coverage_ids: list[str] = field(default_factory=list)
     full_read_neg_ids: list[str] = field(default_factory=list)
     volumes_full_read: set[str] = field(default_factory=set)
     repos_full_read: set[str] = field(default_factory=set)
+    full_read_record_classes: set[str] = field(default_factory=set)
 
 
 @dataclass
@@ -450,8 +452,11 @@ def build_interval_ledger(root: Path | None = None, *, include_blackboard: bool 
                     ps.full_read_neg_ids.append(cid)
                     ps.volumes_full_read.add(vid)
                     ps.repos_full_read.add(repo)
+                    ps.full_read_record_classes.add(rclass)
                     if status in {"gap_confirmed", "access_blocked"}:
                         ps.explicit_gap_or_wall += 1
+                    if status == "gap_confirmed":
+                        ps.explicit_gap_confirmed += 1
 
     # 3. Also fold in blackboard negative bands (read-only)
     if include_blackboard:
