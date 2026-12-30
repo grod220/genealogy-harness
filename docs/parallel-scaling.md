@@ -16,3 +16,18 @@ Long autonomous runs must never drain an AI subscription window to `0%` remainin
 - **Soft-throttle & automatic provider load balancing:** Between `80%` and `89.9%`, background fan-out clamps to `<= 2` workers and spills remaining slots to the highest-headroom provider (for example, shifting primary Plane 2 focus to **Gemini** when **Codex** is capped or throttled, or shifting to **Codex**/**Claude** if **Gemini** hits a recorded cooldown via `genealogy subscriptions record-limit gemini --cooldown-minutes 60`).
 - **Background worker efficiency defaults:** Automated Codex CLI waves should override interactive priority/high-reasoning profiles with `-c service_tier="default"` and `-c model_reasoning_effort="medium"` and check live read-only `rate_limits` before and after each wave.
 - **Machine-local configuration:** Override per-provider caps, weights, or pause flags in gitignored `<LOCAL_STATE_ROOT>/sub-budget.json` via `genealogy subscriptions configure <provider> ...` (no account IDs or credentials are stored).
+
+## Three-Axis Model Selection, Thinking Effort & Cross-Model Independence
+
+Treat model selection, independent second looks, and subscription capacity as **three separate axes** rather than hard-coding arbitrary provider exclusions:
+
+1. **Axis 1 — Task-to-Model Fit & Thinking Effort:**
+   - *High-step browser UI navigation (Plane 1):* fast multimodal models (low latency for DOM inspection and viewer paging).
+   - *Mechanical local indexing, OCR screening, and deterministic staging (Plane 3):* deterministic Python tools first, or lightweight/low-effort tiers (`flash_lite`, `haiku`, scout-tier models at `low` effort).
+   - *Open-archive research, synthesis, forensic audits, and ceiling closures (Plane 2):* balanced workhorse models at `medium` thinking effort across all healthy primary providers (Codex, Claude, Gemini).
+   - *Hard paleography, degraded scans, and blind visual second readings (Plane 4):* vision-capable, high-precision models at `medium`–`high` effort (such as a vision-specialist Codex verifier or Claude Opus), reserving flagship tiers / `xhigh` effort strictly for genuinely disputed readings or complex multi-source identity proofs.
+2. **Axis 2 — Cross-Model Independence (Second Looks):**
+   - Never run a blind second reading with the same model family that produced the primary reading. Browser readings from one family should be blind-verified by a different family; primary CLI sweeps from one family should be audited by another.
+   - Escalate to a third model family only when a specific paleographic or identity reading remains `disputed` after the second look.
+3. **Axis 3 — Live Subscription Capacity (`genealogy subscriptions recommend`):**
+   - Within the model tier eligible for a task (Axis 1) and independent of the primary reader (Axis 2), dispatch strictly by live remaining subscription headroom against the 90% hard cap and rolling-window pace guard so no provider sits idle while another approaches throttling.
