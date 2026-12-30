@@ -913,11 +913,16 @@ def _load_manifest_seed(manifest_path: Path) -> tuple[int | None, dict[str, tupl
         return None, {}
 
 
-def inventory(root=None, manifest_path=None, *, full: bool = False):
+def inventory(root=None, manifest_path=None, *, full: bool = False, exclude_prefixes=None):
     target_root = Path(root) if root is not None else ROOT
     target_manifest = Path(manifest_path) if manifest_path is not None else (
         target_root / "project/private-evidence-manifest.json" if root is not None else MANIFEST
     )
+    norm_excludes = [
+        p.strip().lstrip("./").rstrip("/")
+        for p in (exclude_prefixes or [])
+        if str(p).strip()
+    ]
     cache_path = _stat_cache_path(target_root)
     with evidence_lock(target_root):
         stat_cache = {} if full else _load_stat_cache(cache_path)
@@ -926,6 +931,7 @@ def inventory(root=None, manifest_path=None, *, full: bool = False):
         records = []
         reused = 0
         hashed = 0
+        excluded = 0
         for path in evidence_files(target_root):
             try:
                 st = path.stat()
@@ -934,6 +940,9 @@ def inventory(root=None, manifest_path=None, *, full: bool = False):
             except FileNotFoundError:
                 continue
             rel = path.relative_to(target_root).as_posix()
+            if norm_excludes and any(rel == pref or rel.startswith(pref + "/") for pref in norm_excludes):
+                excluded += 1
+                continue
             sha: str | None = None
             if not full:
                 cached = stat_cache.get(rel)
@@ -1592,6 +1601,12 @@ def main():
     commands = parser.add_subparsers(dest="command", required=True)
     inv = commands.add_parser("inventory", help="Inventory private evidence files (incremental by default)")
     inv.add_argument("--full", action="store_true", help="Ignore stat cache and re-hash every file from scratch")
+    inv.add_argument(
+        "--exclude-prefix",
+        action="append",
+        default=[],
+        help="Repeatable repo-relative path prefix to skip (e.g. active in-flight worker contribution directories)",
+    )
     save = commands.add_parser("acquire", help="Save an original straight into a run's evidence folder")
     save.add_argument("--run-id", required=True)
     save.add_argument("--name", required=True, help="Descriptive file name, e.g. SanMarco_Morti_1822_p46_act86.jpg")
@@ -1666,7 +1681,7 @@ def main():
         return
 
     if args.command == "inventory":
-        inventory(full=args.full)
+        inventory(full=args.full, exclude_prefixes=args.exclude_prefix)
         return
 
     if args.command == "verify-artifact":
