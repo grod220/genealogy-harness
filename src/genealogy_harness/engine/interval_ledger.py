@@ -218,7 +218,7 @@ def canonical_volume_id(raw_id: str = "", *, repo: str = "", series: str = "", s
         m = _ANC_COLL_RE.search(blob)
         if m:
             return f"ANC-{m.group(1)}"
-    # Fallback: normalized series/locality signature
+    # Descriptive fallback keys use a colon to distinguish them from stable IDs.
     base = (raw_id or series or "").strip().lower()
     base = re.sub(r"[^a-z0-9]+", "_", base).strip("_")
     return f"{c_repo}:{base[:56]}" if base else f"{c_repo}:unscoped"
@@ -334,6 +334,7 @@ class PersonCoverageSummary:
     volumes_full_read: set[str] = field(default_factory=set)
     repos_full_read: set[str] = field(default_factory=set)
     full_read_record_classes: set[str] = field(default_factory=set)
+    volumes_partial: set[str] = field(default_factory=set)
 
 
 @dataclass
@@ -438,6 +439,7 @@ def build_interval_ledger(root: Path | None = None, *, include_blackboard: bool 
             scope=scope,
             url=url,
         )
+        has_stable_volume = ":" not in vid
         if vid.endswith(":unscoped"):
             rows_unscoped_volume += 1
         rclasses = canonical_record_classes(series, scope)
@@ -508,13 +510,16 @@ def build_interval_ledger(root: Path | None = None, *, include_blackboard: bool 
                 ps.coverage_ids.append(cid)
                 if status == "partial_band":
                     ps.explicit_partial += 1
+                    if has_stable_volume:
+                        ps.volumes_partial.add(vid)
                 if ev_lvl == "full_read" and status in NEGATIVE_CLOSURE_STATUSES:
                     ps.explicit_full_read_negatives += 1
                     ps.full_read_neg_ids.append(cid)
-                    ps.volumes_full_read.add(vid)
                     ps.repos_full_read.add(repo)
-                    if status != "access_blocked":
-                        ps.full_read_record_classes.update(rclasses)
+                    if has_stable_volume:
+                        ps.volumes_full_read.add(vid)
+                        if status != "access_blocked":
+                            ps.full_read_record_classes.update(rclasses)
                     if status in {"gap_confirmed", "access_blocked"}:
                         ps.explicit_gap_or_wall += 1
                     if status == "gap_confirmed":

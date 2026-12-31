@@ -34,6 +34,72 @@ class TestRound4IntervalAndRouteCompiler(unittest.TestCase):
         self.assertIn("marriage", comb)
         self.assertIn("mixed", comb)
 
+    def test_composite_series_without_stable_id_cannot_support_closure(self) -> None:
+        entries = [
+            {
+                "id": "COV-COMPOSITE", "repository": "Archion",
+                "series": "Baptisms and marriages 1640-1675", "years": "1640-1675",
+                "status": "exhausted_negative", "evidence_level": "full_read",
+                "people": ["compositeOnly", "stableBaptisms"],
+            },
+            {
+                "id": "COV-STABLE-BAP", "repository": "Archion", "volume_id": "ARCHION-9876501",
+                "series": "Baptisms 1640-1675", "years": "1640-1675",
+                "status": "exhausted_negative", "evidence_level": "full_read",
+                "people": ["stableBaptisms"],
+            },
+        ]
+        frontier = [
+            {"person_id": pid, "est_birth_year": 1670}
+            for pid in ("compositeOnly", "stableBaptisms")
+        ]
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "project").mkdir()
+            (root / "project/search-coverage.json").write_text(json.dumps({"entries": entries}), encoding="utf-8")
+            with patch.object(rc, "_load_online_frontier", return_value=frontier):
+                compiled = rc.compile_routes(root, include_blackboard=False)
+
+        composite = compiled["checklists"]["compositeOnly"]
+        self.assertEqual(composite["explicit_full_read_negatives"], 1)
+        self.assertFalse(composite["routes"][0]["satisfied"])
+        stable = compiled["checklists"]["stableBaptisms"]
+        self.assertEqual([route["volume_id"] for route in stable["routes"]], ["ARCHION-9876501"])
+        self.assertTrue(stable["routes"][0]["satisfied"])
+        self.assertEqual(stable["missing_record_classes"], ["marriage"])
+        self.assertEqual(compiled["ready_to_close"], [])
+
+    def test_explicit_partial_volume_stays_on_its_leaf_checklist(self) -> None:
+        entries = [
+            {
+                "id": "COV-BASE", "repository": "FamilySearch", "volume_id": "DGS-900800111",
+                "series": "Baptisms and marriages 1640-1675", "years": "1640-1675",
+                "status": "exhausted_negative", "evidence_level": "full_read",
+                "people": ["needsContinuation", "closedLeaf"],
+            },
+            {
+                "id": "COV-CONTINUATION", "repository": "FamilySearch",
+                "series": "Marriages", "scope": "DGS 900800112 frames 11-20", "years": "1650-1654",
+                "status": "partial_band", "person_id": "needsContinuation",
+            },
+        ]
+        frontier = [
+            {"person_id": pid, "est_birth_year": 1670, "pivot_hint": "DGS-900800111"}
+            for pid in ("needsContinuation", "closedLeaf")
+        ]
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "project").mkdir()
+            (root / "project/search-coverage.json").write_text(json.dumps({"entries": entries}), encoding="utf-8")
+            with patch.object(rc, "_load_online_frontier", return_value=frontier):
+                compiled = rc.compile_routes(root, include_blackboard=False)
+
+        routes = compiled["checklists"]["needsContinuation"]["routes"]
+        self.assertEqual([route["volume_id"] for route in routes], ["DGS-900800111", "DGS-900800112"])
+        self.assertEqual(routes[1]["remaining_years"], [[1640, 1675]])
+        self.assertFalse(routes[1]["satisfied"])
+        self.assertEqual([leaf["person_id"] for leaf in compiled["ready_to_close"]], ["closedLeaf"])
+
     def test_years_field_beats_series_span_and_gap_window_is_bounded(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)

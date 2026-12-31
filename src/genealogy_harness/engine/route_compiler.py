@@ -132,9 +132,7 @@ def _extract_volume_refs(pivot_hint: str, person_summary: il.PersonCoverageSumma
         else:
             vols.append(re.sub(r"\s+", "-", raw))
     if person_summary:
-        for v in sorted(person_summary.volumes_full_read):
-            if not v.endswith(":unscoped") and v not in vols:
-                vols.append(v)
+        vols.extend(sorted(person_summary.volumes_full_read | person_summary.volumes_partial))
     return list(dict.fromkeys(vols))
 
 
