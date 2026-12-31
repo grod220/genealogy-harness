@@ -169,14 +169,14 @@ def export_docs(ref: str, target: Path, repo_root: Path = ROOT) -> str:
             archive.extractall(target, filter="data")
 
     digest = hashlib.sha256()
-    for p in sorted(f for f in target.rglob("*") if f.is_file()):
-        digest.update(f"{p.relative_to(target)}\0".encode() + p.read_bytes() + b"\0")
+    for p in sorted((f for f in target.rglob("*") if f.is_file()), key=lambda f: f.relative_to(target).as_posix()):
+        digest.update(f"{p.relative_to(target).as_posix()}\0".encode() + p.read_bytes() + b"\0")
     return digest.hexdigest()
 
 
 def changed_docs(old_dir: Path, new_dir: Path) -> list[str]:
     """Return Markdown doc paths in `new_dir` that differ from `old_dir`."""
-    names = sorted(str(p.relative_to(new_dir)) for p in new_dir.rglob("*.md"))
+    names = sorted(p.relative_to(new_dir).as_posix() for p in new_dir.rglob("*.md"))
     return [
         n for n in names
         if not (old_dir / n).is_file() or (old_dir / n).read_bytes() != (new_dir / n).read_bytes()
@@ -235,7 +235,7 @@ def _parse_claude_stream(text: str, cwd: Path) -> dict:
         if tid in failed or not fp:
             continue
         p = (root / fp).resolve()
-        rel = str(p.relative_to(root)) if p.is_relative_to(root) else str(p)
+        rel = p.relative_to(root).as_posix() if p.is_relative_to(root) else p.as_posix()
         if rel not in files:
             files.append(rel)
     return {"text": str(reply.get("result") or ""), "files": files}
@@ -345,7 +345,7 @@ def compare_versions(
                 old_trials.append(runner.evaluate_once(sc, old_dir, old_digest, f"t{idx}"))
                 nt = runner.evaluate_once(sc, new_dir, new_digest, f"t{idx}")
                 new_trials.append(nt)
-                opened_by_new.update(nt.get("files") or [])
+                opened_by_new.update(str(f).replace("\\", "/") for f in (nt.get("files") or []))
             old_avg = sum(t["rate"] for t in old_trials) / len(old_trials)
             new_avg = sum(t["rate"] for t in new_trials) / len(new_trials)
             fail_majority_new = sum(1 for t in new_trials if t["errors"]) > len(new_trials) / 2
