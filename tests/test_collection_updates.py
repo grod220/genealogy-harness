@@ -27,7 +27,7 @@ def _seed_synthetic_archive(root: Path) -> None:
                 "id": "pSomerset",
                 "name": "Thomas Thatcher",
                 "living": False,
-                "events": [{"type": "baptism", "date": "1782", "place": "Radstock, Somerset, England"}],
+                "events": [{"type": "baptism", "date": "1782", "place": "Sampleford, Somerset, England"}],
             },
             {
                 "id": "pHampshireMA",
@@ -57,7 +57,7 @@ def _seed_synthetic_archive(root: Path) -> None:
                 "id": "pPommern",
                 "name": "Johann Brandt",
                 "living": False,
-                "events": [{"type": "residence", "date": "1852", "place": "Greifenberg, Pommern, Preußen"}],
+                "events": [{"type": "residence", "date": "1852", "place": "Musterstadt, Pommern, Preußen"}],
             },
             {
                 "id": "pDone",
@@ -106,7 +106,7 @@ def _seed_synthetic_archive(root: Path) -> None:
             {
                 "person_id": "pSomerset",
                 "state": "offline_wall",
-                "reason": "Radstock, Somerset, England parish registers 1760-1830 checked on FreeREG only.",
+                "reason": "Sampleford, Somerset, England parish registers 1760-1830 checked on FreeREG only.",
             },
             {
                 "person_id": "pColonialVA",
@@ -116,7 +116,7 @@ def _seed_synthetic_archive(root: Path) -> None:
             {
                 "person_id": "pMendozaPR",
                 "state": "historical_floor",
-                "reason": "Carlos Mendoza of Ponce, Puerto Rico (1780).",
+                "reason": "Carlos Mendoza of Villa Ejemplo, Puerto Rico (1780).",
             },
         ],
     }
