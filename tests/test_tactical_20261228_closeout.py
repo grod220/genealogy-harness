@@ -53,6 +53,8 @@ class TestTactical20261228Closeout(unittest.TestCase):
             }
             for i in range(1, 10)
         ]
+        # An entry without an archival_id still names its book in the series text.
+        fake_cov.append({**fake_cov[0], "id": "COV-0", "archival_id": "", "series": "Burials 1650 (book 9988776)"})
         with tempfile.TemporaryDirectory() as tmp:
             tree_path = Path(tmp) / "tree.json"
             tree_path.write_text(
@@ -70,7 +72,8 @@ class TestTactical20261228Closeout(unittest.TestCase):
                     run_id="test-run",
                     tree_path=str(tree_path),
                 )
-        self.assertIn("More covered IDs (4 omitted):", brief)
+        self.assertIn("More covered IDs (5 omitted):", brief)
+        self.assertIn("`9988776`", brief)
         for i in range(1, 10):
             self.assertIn(f"ARCHIVE:MUST-{i:02d}", brief)
 

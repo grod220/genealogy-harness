@@ -134,6 +134,7 @@ FAN_ROLE_RE = re.compile(
 DEFAULT_TREE = ROOT / "family/tree.json"
 LEADS_PATH = ROOT / "project/research-leads.md"
 AUTO_LIFEPATH_MAX_BRIEF_TOKENS = 2750
+MAX_EXTRA_COVERED_IDS = 24
 
 
 def _format_rel_epistemic(rel: dict) -> str:
@@ -646,15 +647,21 @@ def compile_brief(
             extra_aids = []
             seen_extra = set()
             for c in omitted_cov:
-                aid = str(c.get("archival_id") or "").strip()
-                if aid and aid not in shown_aids and aid not in seen_extra:
-                    seen_extra.add(aid)
-                    short_aid = aid if len(aid) <= 24 else f"{aid[:21]}..."
-                    extra_aids.append(f"`{short_aid}`")
+                # Many entries carry the book or film number only in the series text.
+                aids = [str(c.get("archival_id") or "").strip()]
+                if not aids[0]:
+                    aids = re.findall(r"\b\d{5,9}\b", str(c.get("series") or ""))
+                for aid in aids:
+                    if aid and aid not in shown_aids and aid not in seen_extra:
+                        seen_extra.add(aid)
+                        extra_aids.append(f"`{aid if len(aid) <= 24 else aid[:21] + '...'}`")
             if extra_aids:
-                shown_extra = extra_aids[:6]
-                tail = f" (+{len(extra_aids) - 6} more)" if len(extra_aids) > 6 else ""
-                out.append(f"- **More covered IDs ({len(omitted_cov)} omitted):** {', '.join(shown_extra)}{tail}")
+                shown_extra = extra_aids[:MAX_EXTRA_COVERED_IDS]
+                tail = f" (+{len(extra_aids) - len(shown_extra)} more)" if len(extra_aids) > len(shown_extra) else ""
+                out.append(
+                    f"- **More covered IDs ({len(omitted_cov)} omitted):** {', '.join(shown_extra)}{tail}. "
+                    "Before opening any unit, run `genealogy coverage check --id ID`."
+                )
         out.append("")
     else:
         out.extend(["## 2. Exhausted Coverage: none logged (run `genealogy coverage check` first).", ""])
