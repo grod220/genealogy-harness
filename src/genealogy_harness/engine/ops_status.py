@@ -108,7 +108,8 @@ def resolve_local_stop_time(
 
     # 2. Local wall-clock specification resolved in the host OS timezone
     if target_local is None:
-        m = _LOCAL_TIME_RE.match(raw)
+        # "5pm today" means the same as "today 5pm".
+        m = _LOCAL_TIME_RE.match(re.sub(r"^(.+?)\s+(today|tomorrow)$", r"\2 \1", raw, flags=re.I))
         if not m:
             raise ValueError(
                 f"Could not parse local stop time {raw!r}; expected e.g. '17:00', '5:00 PM', "

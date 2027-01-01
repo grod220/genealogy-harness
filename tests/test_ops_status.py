@@ -1285,6 +1285,16 @@ class OpsStatusEngineTests(unittest.TestCase):
         head = ops_status_results.build_results_payload(self.root, run_id="old-run", now=self.now)["headline"]
         self.assertEqual((head["people_added"], head["portraits_added"]), (1, 0))
 
+    def test_resolve_local_stop_time_accepts_the_day_after_the_time(self) -> None:
+        now = datetime(2030, 3, 4, 13, 0, 0)
+        for trailing, leading in (("5pm today", "today 5pm"), ("8:30 am tomorrow", "tomorrow 8:30 am")):
+            self.assertEqual(
+                ops_status.resolve_local_stop_time(trailing, now=now)["planned_end_utc"],
+                ops_status.resolve_local_stop_time(leading, now=now)["planned_end_utc"],
+            )
+        with self.assertRaises(ValueError):
+            ops_status.resolve_local_stop_time("today 5pm tomorrow", now=now)
+
     def test_resolve_local_stop_time_uses_host_timezone_and_flags_overdue(self) -> None:
         cet = timezone(timedelta(hours=1), name="CET")
         now_cet = datetime(2026, 12, 29, 13, 0, 0, tzinfo=cet)
