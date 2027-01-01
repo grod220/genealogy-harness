@@ -797,7 +797,7 @@ OPEN_ARCHIVES: tuple[OpenArchiveAdapter, ...] = (
         keywords=("lithuania", "lithuanian", "vilnius", "kaunas", "klaipeda", "memel", "epaveldas", "metrikai"),
         host="www.epaveldas.lt",
         endpoint="https://www.epaveldas.lt/ & https://lvia.archyvai.lrv.lt/en/",
-        access_method="Open digitized Lithuanian Roman Catholic/other church metric books, historical press & archival catalogs",
+        access_method="Open digitized Lithuanian Catholic/other church metric books, historical press & archival catalogs",
         holdings="Digitized 17th-20th century Lithuanian parish baptism/marriage/burial registers (Metrikai), manuscripts, and state archive finding aids",
         aliases=("epaveldas.lt", "lvia.archyvai.lrv.lt"),
     ),
@@ -831,7 +831,7 @@ OPEN_ARCHIVES: tuple[OpenArchiveAdapter, ...] = (
         host="searcharchives.net.ua",
         endpoint="https://searcharchives.net.ua/ & https://libraria.ua/",
         access_method="Open centralized search across digitized Ukrainian state archive fondos, metric books, confession lists & revision tales",
-        holdings="Orthodox, Greek-Catholic, Roman-Catholic, and Jewish metric books, revision lists, and Ukrainian historical newspapers",
+        holdings="Orthodox, Greek Catholic, Latin Catholic, and Jewish metric books, revision lists, and Ukrainian historical newspapers",
         aliases=("www.searcharchives.net.ua", "libraria.ua", "www.libraria.ua"),
     ),
     OpenArchiveAdapter(
