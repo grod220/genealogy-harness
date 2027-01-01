@@ -46,6 +46,7 @@ class TestConfigAndInit(unittest.TestCase):
             self.assertTrue((dest / "archive.config.json").is_file())
             self.assertTrue((dest / "family/tree.json").is_file())
             self.assertTrue((dest / "AGENTS.md").is_file())
+            self.assertIn("openancestry.org/agent.md", (dest / "AGENTS.md").read_text(encoding="utf-8"))
             self.assertTrue((dest / "CLAUDE.md").is_file())
             self.assertTrue((dest / ".ledger/local/portals.json").is_file())
 
