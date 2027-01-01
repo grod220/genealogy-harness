@@ -91,6 +91,32 @@ class BlindStageEngineTests(unittest.TestCase):
                 self.assertNotIn(b"LEAK_JPG_MORALES", raw)
                 self.assertNotIn(b"LEAK_WEBP_VANCE", raw)
 
+    def test_stages_only_the_scans_listed_for_the_blind_reader(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            contrib = root / "research/contributions/run-a"
+            media = root / "documents/family-history/contributions/run-a"
+            contrib.mkdir(parents=True)
+            media.mkdir(parents=True)
+            for name in ("page_left.png", "page_left_crop.png"):
+                (media / name).write_bytes(_make_png_with_metadata(name))
+            report = contrib / "report.md"
+
+            def staged() -> set[str]:
+                bundle = blind_stage.stage_contribution_blind_bundle(root, contrib)
+                return {Path(item["original_path"]).name for item in bundle["items"].values()}
+
+            report.write_text("# Report\n\n## For the blind reader\n\nEvery saved page.\n", encoding="utf-8")
+            self.assertEqual(staged(), {"page_left.png", "page_left_crop.png"})
+
+            report.write_text(
+                "## For the blind reader\n\n- `page_left_crop.png` is entry 4.\n\n## Other saved pages\n\n- page_left.png\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(staged(), {"page_left_crop.png"})
+            key = json.loads((root / ".cache/blind-stage/run-a/key.json").read_text(encoding="utf-8"))
+            self.assertEqual([Path(p).name for p in key["not_staged"]], ["page_left.png"])
+
 
 class PositiveControlCoverageTests(unittest.TestCase):
     def test_indexed_and_api_negative_searches_require_positive_control(self) -> None:

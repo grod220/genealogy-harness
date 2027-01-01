@@ -14,6 +14,7 @@ import hashlib
 import json
 from pathlib import Path
 import random
+import re
 import shutil
 import struct
 import sys
@@ -285,6 +286,20 @@ def discover_contribution_visuals(
     return found
 
 
+def visuals_named_for_blind_reader(contrib_dir: Path, visuals: list[Path]) -> list[Path]:
+    """Visuals whose file names appear under the report's `## For the blind reader` heading, or all of them if none do."""
+    report = Path(contrib_dir) / "report.md"
+    if not report.is_file():
+        return visuals
+    text = report.read_text(encoding="utf-8", errors="replace")
+    section = re.search(r"(?ims)^##+[ \t]+For the blind reader[ \t]*$(.*?)(?=^#|\Z)", text)
+    if section is None:
+        return visuals
+    return [
+        path for path in visuals if re.search(rf"(?<![\w.-]){re.escape(path.name)}(?!\w)", section.group(1))
+    ] or visuals
+
+
 def stage_contribution_blind_bundle(
     root: Path,
     contrib_dir: Path,
@@ -294,7 +309,7 @@ def stage_contribution_blind_bundle(
     seed: int | str | None = None,
     allow_passthrough: bool = True,
 ) -> dict[str, Any] | None:
-    """Stage all visual scans for `contrib_dir` into `.cache/blind-stage/<run_id>/images/` with an external `key.json`."""
+    """Stage the scans the report lists for the blind reader, or every scan, for `contrib_dir` into `.cache/blind-stage/<run_id>/images/` with an external `key.json`."""
     root_resolved = Path(root).expanduser().resolve()
     contrib_resolved = Path(contrib_dir).expanduser().resolve()
     visuals = discover_contribution_visuals(
@@ -305,12 +320,13 @@ def stage_contribution_blind_bundle(
     )
     if not visuals:
         return None
+    chosen = visuals_named_for_blind_reader(contrib_resolved, visuals)
     base = (Path(stage_base).expanduser().resolve() if stage_base is not None else (root_resolved / ".cache/blind-stage"))
     bundle_dir = base / contrib_resolved.name
     images_dir = bundle_dir / "images"
     key_path = bundle_dir / "key.json"
-    return stage_blind_images(
-        visuals,
+    bundle = stage_blind_images(
+        chosen,
         images_dir,
         key_path,
         root=root_resolved,
@@ -318,6 +334,12 @@ def stage_contribution_blind_bundle(
         overwrite=True,
         allow_passthrough=allow_passthrough,
     )
+    if len(chosen) < len(visuals):
+        # The author picked these scans, so the key names the rest for the comparison step.
+        key = json.loads(key_path.read_text(encoding="utf-8"))
+        key["not_staged"] = [str(path) for path in visuals if path not in chosen]
+        key_path.write_text(json.dumps(key, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    return bundle
 
 
 def render_phase1_blind_prompt(staged_paths: list[str]) -> str:
