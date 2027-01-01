@@ -10,7 +10,7 @@ import os
 from pathlib import Path
 import re
 import sys
-from typing import Any, Iterator
+from typing import Any, Iterable, Iterator
 from urllib.parse import urlparse
 from uuid import uuid4
 
@@ -271,8 +271,14 @@ DNA_AUTH_PORTALS: tuple[tuple[str, str, str], ...] = (
     ("familytreedna.com", "FamilyTreeDNA", "https://www.familytreedna.com/"),
 )
 
+# Other sites the owner signs in to. They raise an alert only when they have a problem.
+ACCOUNT_AUTH_PORTALS: tuple[tuple[str, str, str], ...] = (
+    ("fold3.com", "Fold3", "https://www.fold3.com/"),
+)
+
 _AUTH_PORTAL_META: dict[str, tuple[str, str]] = {
-    origin: (label, url) for origin, label, url in (*PRIORITY_AUTH_PORTALS, *DNA_AUTH_PORTALS)
+    origin: (label, url)
+    for origin, label, url in (*PRIORITY_AUTH_PORTALS, *DNA_AUTH_PORTALS, *ACCOUNT_AUTH_PORTALS)
 }
 
 BROWSER_FAMILY_ALIASES: dict[str, str] = {
@@ -347,6 +353,38 @@ def configured_browser_owner(origin_or_url: str, local_cfg: dict[str, Any] | Non
     return None
 
 
+def save_site_needs(needs: dict[str, dict[str, int]], path: Path = DEFAULT_PATH, *, now: datetime | None = None) -> None:
+    """Save how many queued targets use each site, as `{origin: {"uses": n, "only": n}}`.
+
+    `only` counts the targets that list no other site.
+    """
+    target = _archive_root_for_status_path(path) / SITE_NEEDS_REL
+    target.parent.mkdir(parents=True, exist_ok=True)
+    now_dt = now or datetime.now(timezone.utc)
+    tmp = target.with_name(f".{target.name}.{os.getpid()}.tmp")
+    tmp.write_text(json.dumps({"saved_utc": now_dt.isoformat(timespec="seconds"), "sites": needs}), encoding="utf-8")
+    os.replace(tmp, target)
+
+
+def load_site_needs(path: Path = DEFAULT_PATH, *, now: datetime | None = None) -> dict[str, dict[str, int]] | None:
+    """Return the saved counts, or None when they are missing, unreadable or too old to trust."""
+    try:
+        data = json.loads((_archive_root_for_status_path(path) / SITE_NEEDS_REL).read_text(encoding="utf-8"))
+        saved = _parse_iso(data["saved_utc"])
+        if saved is None or (now or datetime.now(timezone.utc)) - saved > timedelta(hours=SITE_NEEDS_MAX_AGE_HOURS):
+            return None
+        return {str(o): {k: int(c.get(k, 0)) for k in ("uses", "only")} for o, c in data["sites"].items()}
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return None
+
+
+def site_is_needed(origin: str, needs: dict[str, dict[str, int]] | None) -> bool:
+    """Whether queued work uses the site. Without counts, only the priority sites qualify."""
+    if needs is None:
+        return origin in {o for o, _, _ in PRIORITY_AUTH_PORTALS}
+    return (needs.get(origin) or {}).get("uses", 0) > 0
+
+
 def _maybe_notify_auth_expired(
     origin: str,
     note: str,
@@ -356,6 +394,8 @@ def _maybe_notify_auth_expired(
     """Best-effort, deduplicated operator alert when a priority portal enters `auth_expired`."""
     canon = normalize_origin(origin)
     if canon not in _AUTH_PORTAL_META and canon not in RATE_POLICIES:
+        return None
+    if not site_is_needed(canon, load_site_needs(path, now=now)):
         return None
     local_cfg = _local_portals_for_status_path(path)
     notif_cfg = (local_cfg.get("preferences") or {}).get("notifications") or {}
@@ -480,6 +520,125 @@ def evaluate_keepalive(
     }
 
 
+def sign_in_portals(local_cfg: dict[str, Any] | None = None) -> list[tuple[str, str, str]]:
+    """Every site the owner signs in to: the built-in lists plus active local subscriptions."""
+    rows = {origin: (origin, label, url) for origin, (label, url) in _AUTH_PORTAL_META.items()}
+    for name, sub in ((local_cfg or {}).get("subscriptions") or {}).items():
+        origin = normalize_origin(str(name))
+        if origin and origin not in rows and isinstance(sub, dict) and sub.get("active", True):
+            rows[origin] = (origin, origin, CANONICAL_RECHECK_URLS.get(origin, f"https://{origin}/"))
+    return list(rows.values())
+
+
+def _current_status(rec: dict, now: datetime, origin: str) -> tuple[str, datetime | None]:
+    """Return the status in effect now and the end of its cooldown."""
+    cooldown = _parse_iso(rec.get("cooldown_until_utc"))
+    if rec.get("status") == "turnstile":
+        cooldown = _turnstile_effective_cooldown(rec, cooldown, origin=origin) or cooldown
+    elif rec.get("status") == "down":
+        cooldown = _down_effective_cooldown(rec, cooldown) or cooldown
+    return _effective_status(rec, now, cooldown, origin=origin), cooldown
+
+
+def due_rechecks(
+    path: Path = DEFAULT_PATH,
+    *,
+    waiting: Iterable[str] = (),
+    now: datetime | None = None,
+) -> list[dict[str, Any]]:
+    """List sites that need one live page load before anyone treats them as closed.
+
+    Covers sign-in sites that queued work uses and whose pause has ended, plus any site
+    where the owner just reported signing in. `waiting` names sites with waiting targets,
+    so it also catches one whose last good check has expired. A row is `held` once it has
+    been due for RECHECK_GRACE_MINUTES and nobody has checked it or put it off with a
+    reason. Blocked sites never appear: a block is a decision, not a pause.
+    """
+    now_dt = now or datetime.now(timezone.utc)
+    portals = load_status(path).get("portals", {})
+    sites = {o: (label, url) for o, label, url in sign_in_portals(_local_portals_for_status_path(path))}
+    waiting_set = {normalize_origin(o) for o in waiting}
+    needs = load_site_needs(path, now=now_dt)
+    lapsed = set(evaluate_portals(origins=sorted(waiting_set), path=path, now=now_dt)["stale"]) if waiting_set else set()
+    rows: list[dict[str, Any]] = []
+    for origin in [*sites, *sorted(waiting_set - set(sites))]:
+        rec = portals.get(origin)
+        if not isinstance(rec, dict):
+            continue
+        status, cooldown = _current_status(rec, now_dt, origin)
+        reported = status == "auth_recheck" and bool(rec.get("user_signed_in_utc"))
+        if not reported and origin not in waiting_set and not site_is_needed(origin, needs):
+            continue
+        checked = _parse_iso(rec.get("checked_utc"))
+        if status == "turnstile_recheck":
+            due, reason = cooldown, "the pause after its last bot check has ended"
+        elif status == "down_recheck":
+            due, reason = cooldown, "the pause after its last outage has ended"
+        elif reported:
+            due, reason = _parse_iso(rec["user_signed_in_utc"]), "you reported signing in"
+        elif status == "auth_recheck":
+            due = checked + timedelta(hours=DEFAULT_AUTH_RECHECK_HOURS) if checked else None
+            reason = "it was signed out when last checked"
+        elif origin in lapsed:
+            status = "check_lapsed"
+            ttl_end = checked + timedelta(hours=float(rec.get("ttl_hours", 6) or 6)) if checked else None
+            due = max((d for d in (ttl_end, cooldown) if d is not None), default=None)
+            reason = "its last good check has expired"
+        else:
+            continue
+        put_off = rec.get("recheck_put_off") or {}
+        until, since = _parse_iso(put_off.get("until_utc")), _parse_iso(put_off.get("set_utc"))
+        # A newer check or a reported sign-in cancels an older decision to wait.
+        waiting_by_choice = bool(until and until > now_dt and since and (checked is None or since >= checked))
+        overdue = max(0.0, (now_dt - due).total_seconds() / 60.0) if due else 0.0
+        label, url = sites.get(origin, (origin, CANONICAL_RECHECK_URLS.get(origin, f"https://{origin}/")))
+        rows.append(
+            {
+                "origin": origin,
+                "label": label,
+                "url": url,
+                "kind": status,
+                "reason": reason,
+                "due_utc": due.isoformat(timespec="seconds") if due else None,
+                "overdue_minutes": round(overdue, 1),
+                "put_off_until_utc": until.isoformat(timespec="seconds") if waiting_by_choice and until else None,
+                "put_off_reason": str(put_off.get("reason") or "") if waiting_by_choice else "",
+                "waiting_targets": ((needs or {}).get(origin) or {}).get("uses", 0),
+                "held": overdue >= RECHECK_GRACE_MINUTES and not waiting_by_choice,
+            }
+        )
+    return sorted(rows, key=lambda r: (not r["held"], -r["overdue_minutes"], r["origin"]))
+
+
+def put_off_recheck(
+    origin: str,
+    reason: str,
+    *,
+    hours: float = 6.0,
+    path: Path = DEFAULT_PATH,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """Record why a due recheck is waiting, so it stops holding browser work."""
+    canon = normalize_origin(origin)
+    if not reason.strip():
+        raise ValueError("Give a reason for putting off the recheck")
+    if not 0 < hours <= MAX_RECHECK_PUT_OFF_HOURS:
+        raise ValueError(f"Hours must be above 0 and at most {MAX_RECHECK_PUT_OFF_HOURS:g}")
+    now_dt = now or datetime.now(timezone.utc)
+    with _portal_status_lock(path):
+        data = load_status(path)
+        rec = data.setdefault("portals", {}).get(canon)
+        if not isinstance(rec, dict):
+            raise ValueError(f"No recorded status for {canon}")
+        rec["recheck_put_off"] = {
+            "reason": reason.strip(),
+            "set_utc": now_dt.isoformat(timespec="seconds"),
+            "until_utc": (now_dt + timedelta(hours=hours)).isoformat(timespec="seconds"),
+        }
+        save_status(data, path)
+        return dict(rec["recheck_put_off"], origin=canon)
+
+
 def auth_preflight(
     path: Path = DEFAULT_PATH,
     *,
@@ -488,7 +647,11 @@ def auth_preflight(
     stale_auth_hours: float = 1.0,
     now: datetime | None = None,
 ) -> dict[str, Any]:
-    """Check auth status of priority portals right before a run starts.
+    """Check sign-in status right before a run starts.
+
+    Priority portals always appear. Any other sign-in site appears when it has a problem.
+    A signed-out site asks for the owner only when queued work uses it. The rest go in
+    `signed_out_idle`.
 
     Returns structured `action_required`, `verify_live`, `deferred`, and `ready` lists so
     the agent can immediately tell the user on turn 1 whether any portal login
@@ -496,10 +659,19 @@ def auth_preflight(
     """
     now_dt = now or datetime.now(timezone.utc)
     targets = list(PRIORITY_AUTH_PORTALS) + (list(DNA_AUTH_PORTALS) if include_dna else [])
-    origins = [o for o, _, _ in targets]
-    ev = evaluate_portals(origins=origins, path=path, now=now_dt)
     data = load_status(path)
     raw_portals = data.get("portals", {})
+    listed = {o for o, _, _ in targets}
+    for row in sign_in_portals(_local_portals_for_status_path(path)):
+        rec = raw_portals.get(row[0])
+        if row[0] not in listed and isinstance(rec, dict) and _current_status(rec, now_dt, row[0])[0] in {
+            "auth_expired", "auth_recheck", "turnstile_recheck", "down_recheck",
+        }:
+            targets.append(row)
+    origins = [o for o, _, _ in targets]
+    needs = load_site_needs(path, now=now_dt)
+    signed_out_idle: list[dict[str, Any]] = []
+    ev = evaluate_portals(origins=origins, path=path, now=now_dt)
 
     by_origin: dict[str, dict[str, Any]] = {}
     for item in ev["needs_user"]:
@@ -533,6 +705,8 @@ def auth_preflight(
             "status": eff_status,
             "note": note,
             "checked_age_hours": age_hours,
+            "waiting_targets": None if needs is None else (needs.get(origin) or {}).get("uses", 0),
+            "only_here_targets": None if needs is None else (needs.get(origin) or {}).get("only", 0),
         }
         ttl_hours = float(rec.get("ttl_hours", 6.0) or 6.0)
         eff_stale_ok = ttl_hours if stale_ok_hours is None else float(stale_ok_hours)
@@ -544,6 +718,13 @@ def auth_preflight(
             entry["cooldown_until_utc"] = cd_raw
             entry["action"] = "Wait for the portal cooldown or availability to change"
             deferred.append(entry)
+        elif (
+            eff_status in {"auth_expired", "auth_recheck"}
+            and not rec.get("user_signed_in_utc")
+            and not site_is_needed(origin, needs)
+        ):
+            entry["action"] = "None. No queued work uses this site"
+            signed_out_idle.append(entry)
         elif eff_status == "turnstile_recheck":
             entry["action"] = f"Run one live check on {login_url} after the expired security cooldown"
             verify_live.append(entry)
@@ -577,6 +758,7 @@ def auth_preflight(
         "action_required": action_required,
         "verify_live": verify_live,
         "deferred": deferred,
+        "signed_out_idle": signed_out_idle,
         "ready": ready,
         "keepalive_due": keepalive["due"],
         "enforce_single_browser_owner": bool((local_cfg.get("preferences") or {}).get("enforce_single_browser_owner")),
@@ -1164,6 +1346,10 @@ def diagnose_browser_pipe(
 
 DEFAULT_TURNSTILE_COOLDOWN_HOURS = 6.0
 DEFAULT_AUTH_RECHECK_HOURS = 12.0
+RECHECK_GRACE_MINUTES = 30.0
+SITE_NEEDS_REL = Path(".cache/site-needs.json")
+SITE_NEEDS_MAX_AGE_HOURS = 72.0
+MAX_RECHECK_PUT_OFF_HOURS = 72.0
 VALID_CLIENTS = {"browser", "cli", "private_browser"}
 
 CANONICAL_RECHECK_URLS: dict[str, str] = {
@@ -2387,6 +2573,16 @@ def main(argv: list[str] | None = None) -> int:
     apf.add_argument("--path", type=Path, default=DEFAULT_PATH)
     apf.add_argument("--json", action="store_true")
 
+    rd = sub.add_parser("recheck-due", help="List sites that need one live page load now (exit 2 when any is overdue)")
+    rd.add_argument("--path", type=Path, default=DEFAULT_PATH)
+    rd.add_argument("--json", action="store_true")
+
+    po = sub.add_parser("put-off-recheck", help="Record why a due recheck is waiting, so it stops holding browser work")
+    po.add_argument("origin")
+    po.add_argument("--reason", required=True)
+    po.add_argument("--hours", type=float, default=6.0)
+    po.add_argument("--path", type=Path, default=DEFAULT_PATH)
+
     st = sub.add_parser("set", help="Record an observed portal status")
     st.add_argument("origin")
     st.add_argument("status", choices=sorted(VALID_STATUSES))
@@ -2496,6 +2692,29 @@ def main(argv: list[str] | None = None) -> int:
     cfg_p.add_argument("--json", action="store_true")
 
     args = parser.parse_args(raw_argv)
+    if args.command == "recheck-due":
+        due = due_rechecks(args.path)
+        if args.json:
+            print(json.dumps(due, indent=2, ensure_ascii=False))
+        else:
+            for row in due:
+                state = (
+                    f"put off until {row['put_off_until_utc']}: {row['put_off_reason']}" if row["put_off_until_utc"]
+                    else "OVERDUE" if row["held"] else "due"
+                )
+                print(f"  - {row['label']} ({row['origin']}): {row['reason']} [{state}]. Load {row['url']} once.")
+            if not due:
+                print("No site is waiting for a recheck.")
+        return 2 if any(row["held"] for row in due) else 0
+
+    if args.command == "put-off-recheck":
+        try:
+            res = put_off_recheck(args.origin, args.reason, hours=args.hours, path=args.path)
+        except ValueError as error:
+            parser.error(str(error))
+        print(f"{res['origin']} recheck put off until {res['until_utc']}: {res['reason']}")
+        return 0
+
     if args.command == "auth-preflight":
         res = auth_preflight(path=args.path, include_dna=args.include_dna, stale_ok_hours=args.stale_hours)
         if args.json:
@@ -2506,7 +2725,8 @@ def main(argv: list[str] | None = None) -> int:
                 for row in res["action_required"]:
                     note_bit = f" — {row['note'][:110]}" if row["note"] else ""
                     action = "LOGIN NEEDED" if row["status"] == "auth_expired" else "ACCESS BLOCKED"
-                    print(f"  - [{action}] {row['label']} ({row['origin']}, {row['status']}): {row['login_url']}{note_bit}")
+                    queued = f", {row['waiting_targets']} queued target(s) use it" if row["waiting_targets"] else ""
+                    print(f"  - [{action}] {row['label']} ({row['origin']}, {row['status']}{queued}): {row['login_url']}{note_bit}")
             elif res["verify_live"] or res["deferred"]:
                 print("PORTAL AUTH PREFLIGHT — no confirmed login action needed.")
             else:
@@ -2519,6 +2739,9 @@ def main(argv: list[str] | None = None) -> int:
             for row in res["deferred"]:
                 until = f" until {row['cooldown_until_utc']}" if row["cooldown_until_utc"] else ""
                 print(f"  - [DEFERRED] {row['label']} ({row['origin']}, {row['status']}){until}")
+            if res["signed_out_idle"]:
+                names = ", ".join(r["label"] for r in res["signed_out_idle"])
+                print(f"  Signed out, but no queued work uses it: {names}")
             if res["ready"]:
                 ok_list = ", ".join(f"{r['label']} ({r['status']})" for r in res["ready"])
                 print(f"  Ready: {ok_list}")

@@ -135,7 +135,8 @@ class OpsStatusEngineTests(unittest.TestCase):
             snap = ops_status.collect_status(self.root, now=self.now)
 
         self.assertEqual(snap["banner"]["state"], "all_clear")
-        self.assertEqual(snap["banner"]["items"], [])
+        # No queued work uses the signed-out site, so it is a quiet note and nothing more
+        self.assertEqual([(i["kind"], i["severity"]) for i in snap["banner"]["items"]], [("signed_out_idle", "info")])
         self.assertEqual(snap["run"]["clock_mode"], "open_ended")
         self.assertIsNone(snap["run"]["planned_end_utc"])
         self.assertTrue(snap["system"]["sleep_guard"]["active"])
@@ -152,9 +153,9 @@ class OpsStatusEngineTests(unittest.TestCase):
         ):
             snap2 = ops_status.collect_status(self.root, now=self.now)
         self.assertEqual(snap2["banner"]["state"], "action_needed")
-        self.assertEqual(len(snap2["banner"]["items"]), 1)
-        self.assertEqual(snap2["banner"]["items"][0]["owner"], "antigravity")
-        self.assertIn("familysearch.org", snap2["banner"]["items"][0]["url"])
+        (ask,) = [i for i in snap2["banner"]["items"] if i["severity"] != "info"]
+        self.assertEqual(ask["owner"], "antigravity")
+        self.assertIn("familysearch.org", ask["url"])
 
     def test_stale_ok_portal_and_high_battery_do_not_raise_warning_banner(self) -> None:
         psp = self.root / "project/portal-status.json"

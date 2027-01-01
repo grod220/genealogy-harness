@@ -1120,11 +1120,11 @@ class OpsStatusCollector:
                 }
             )
             auto_retry_tag = (
-                f"No action needed · Auto-retry in {int(round(cd_rem_min))}m"
+                f"No action needed · Can be checked in {int(round(cd_rem_min))}m"
                 if cd_rem_min and cd_rem_min > 0
-                else "No action needed · Auto-retry ready"
+                else "No action needed"
             )
-            if eff_status in {"down", "down_recheck"}:
+            if eff_status == "down":
                 banner_items.append(
                     {
                         "kind": eff_status,
@@ -1132,7 +1132,7 @@ class OpsStatusCollector:
                         "severity": "info",
                         "badge": auto_retry_tag,
                         "title": f"{label} temporarily paused (upstream error)",
-                        "detail": "Transient upstream error (HTTP 503/504). The harness will retry automatically.",
+                        "detail": "Transient upstream error (HTTP 503/504). Agents check it again when the pause ends.",
                         "url": "",
                         "owner": browser_owner,
                         "owner_label": browser_owner_label,
@@ -1162,22 +1162,7 @@ class OpsStatusCollector:
                         "severity": "info",
                         "badge": auto_retry_tag,
                         "title": f"{label} cooling down (security check)",
-                        "detail": "First-hit security verification cooldown; harness will recheck automatically.",
-                        "url": "",
-                        "owner": browser_owner,
-                        "owner_label": browser_owner_label,
-                        "age_label": _format_age(checked_age_sec),
-                    }
-                )
-            elif eff_status == "auth_recheck" and user_signed_in_utc:
-                banner_items.append(
-                    {
-                        "kind": "signin_reported",
-                        "origin": origin,
-                        "severity": "info",
-                        "badge": "Sign-in reported",
-                        "title": f"{label}: Sign-in reported — verifying live on next wave",
-                        "detail": f"Reported in {browser_owner_label}; agents will verify live automatically.",
+                        "detail": "Paused after one security check. Agents check it again when the pause ends.",
                         "url": "",
                         "owner": browser_owner,
                         "owner_label": browser_owner_label,
@@ -1185,6 +1170,27 @@ class OpsStatusCollector:
                     }
                 )
 
+        def queued_work(row: dict[str, Any]) -> str:
+            uses, only = row.get("waiting_targets"), row.get("only_here_targets")
+            if not uses:
+                return ""
+            tail = f", and {only} {'has' if only == 1 else 'have'} no other site" if only else ""
+            return f" {uses} queued task{'' if uses == 1 else 's'} can use it{tail}."
+
+        for row in apf.get("signed_out_idle") or []:
+            banner_items.append(
+                {
+                    "kind": "signed_out_idle",
+                    "origin": str(row.get("origin") or ""),
+                    "severity": "info",
+                    "badge": "No action needed",
+                    "title": f"{row.get('label') or row.get('origin')} is signed out",
+                    "detail": "No queued task uses it.",
+                    "url": "",
+                    "owner": "",
+                    "age_label": f"{row.get('checked_age_hours')}h ago" if row.get("checked_age_hours") is not None else "",
+                }
+            )
         # Confirmed priority login/block actions -> Top Action Banner
         for row in apf.get("action_required") or []:
             orig = str(row.get("origin") or "")
@@ -1196,7 +1202,7 @@ class OpsStatusCollector:
                 detail_s = f"Check access state in the {owner_lbl}; other lanes continue automatically."
             else:
                 title_s = f"{row.get('label') or orig} sign-in needed"
-                detail_s = f"Sign in inside the {owner_lbl}. Other lanes continue running automatically."
+                detail_s = f"Sign in inside the {owner_lbl}.{queued_work(row)} Other lanes continue running automatically."
             banner_items.append(
                 {
                     "kind": row_st,
@@ -1215,17 +1221,32 @@ class OpsStatusCollector:
         for row in auth_verify_rows:
             orig = str(row.get("origin") or "")
             rec_v = raw_portals.get(orig) or {}
-            if str(row.get("status") or "") == "auth_recheck" and rec_v.get("user_signed_in_utc"):
-                continue
             owner_fam = portal_status.configured_browser_owner(orig, local_cfg) or str(local_prefs.get("browser_mode") or "browser")
             owner_lbl = format_browser_owner(owner_fam)
+            if str(row.get("status") or "") == "auth_recheck" and rec_v.get("user_signed_in_utc"):
+                banner_items.append(
+                    {
+                        "kind": "signin_reported",
+                        "origin": orig,
+                        "severity": "info",
+                        "badge": "Sign-in reported",
+                        "title": f"{row.get('label') or orig}: Sign-in reported — verifying live on next wave",
+                        "detail": f"Reported in {owner_lbl}. Agents check it at the start of the next wave.",
+                        "url": "",
+                        "owner": owner_fam,
+                        "owner_label": owner_lbl,
+                        "age_label": f"{row.get('checked_age_hours')}h ago" if row.get("checked_age_hours") is not None else "",
+                    }
+                )
+                continue
+            confirmed = str(row.get("status") or "") == "auth_expired"
             banner_items.append(
                 {
                     "kind": "auth_recheck",
                     "origin": orig,
                     "severity": "action",
-                    "title": f"{row.get('label') or orig} sign-in unverified",
-                    "detail": f"Previously signed out ({row.get('checked_age_hours')}h ago); sign in inside the {owner_lbl}.",
+                    "title": f"{row.get('label') or orig} sign-in {'needed' if confirmed else 'unverified'}",
+                    "detail": f"Signed out when checked {row.get('checked_age_hours')}h ago. Sign in inside the {owner_lbl}.{queued_work(row)}",
                     "url": str(row.get("login_url") or ""),
                     "owner": owner_fam,
                     "owner_label": owner_lbl,
@@ -1649,6 +1670,36 @@ class OpsStatusCollector:
             else []
         )
 
+        # Due rechecks are work for the agents. They become a warning only when a live run skips one.
+        try:
+            due_rows = portal_status.due_rechecks(ps_path, now=now_dt)
+        except Exception as exc:
+            due_rows = []
+            sources_meta.append({"name": "site rechecks", "age_label": "now", "ok": False, "cached": False, "error": str(exc)[:120]})
+        for row in due_rows:
+            if row["kind"] == "auth_recheck":
+                continue  # already listed above as a sign-in item
+            skipped = bool(row["held"] and run_active)
+            if row["put_off_until_utc"]:
+                detail_s = f"Agents put this off: {row['put_off_reason']}"
+            elif skipped:
+                detail_s = f"Due {_format_age(row['overdue_minutes'] * 60)}. Browser work is held until an agent loads it once."
+            else:
+                detail_s = "The next wave loads it once before other browser work."
+            banner_items.append(
+                {
+                    "kind": row["kind"],
+                    "origin": row["origin"],
+                    "severity": "warning" if skipped else "info",
+                    "badge": "No action needed",
+                    "title": f"{row['label']} recheck {'overdue' if skipped else 'due'}",
+                    "detail": detail_s,
+                    "url": "",
+                    "owner": "",
+                    "age_label": _format_age(row["overdue_minutes"] * 60),
+                }
+            )
+
         # Surface any failed sources as a warning so the banner never claims "all clear" over broken reads
         failed_sources = [s["name"] for s in sources_meta if not s.get("ok")]
         if failed_sources and not any(i["kind"] == "portal_data_error" for i in banner_items):
@@ -1943,7 +1994,8 @@ def make_server(
                 body = json.loads(self.rfile.read(length).decode("utf-8"))
                 raw_origin = str((body if isinstance(body, dict) else {}).get("origin") or "").strip()
                 canon = portal_status.normalize_origin(raw_origin)
-                allowed_origins = {o for o, _lbl, _url in portal_status.PRIORITY_AUTH_PORTALS}
+                local_cfg = _load_local_portals(collector.archive_root)
+                allowed_origins = {o for o, _lbl, _url in portal_status.sign_in_portals(local_cfg)}
                 if not canon or canon not in allowed_origins:
                     self._send_bytes(b'{"error":"invalid_origin"}', "application/json; charset=utf-8", status=HTTPStatus.BAD_REQUEST)
                     return

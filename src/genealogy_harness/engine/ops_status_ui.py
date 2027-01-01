@@ -839,8 +839,13 @@ function watchItems(st, vz) {
   for (const p of list(st.portals)) {
     const tone = siteTone(p.status), cd = num(p.cooldown_remaining_min), pace = num(p.aimd_scale);
     if (tone === 'red' || (p.status === 'auth_recheck' && !p.user_signed_in_utc)) continue; // already listed as something the owner must do
-    if (tone === 'amber') out.push({ key: 'site-' + p.origin, site: p.origin, title: `${p.label}: ${siteLabel(p).toLowerCase()}`, text: cd > 0 ? `Tries again on its own in ${dur(cd)}.` : 'Tries again on its own.' });
+    if (tone === 'amber') out.push({ key: 'site-' + p.origin, site: p.origin, title: `${p.label}: ${siteLabel(p).toLowerCase()}`, text: cd > 0 ? `Can be checked again in ${dur(cd)}.` : 'The next wave checks it before other browser work.' });
     else if (pace && pace < 0.99) out.push({ key: 'site-' + p.origin, site: p.origin, quiet: true, title: `${p.label} slowed to ${Math.round(pace * 100)}%`, text: 'Speeds back up after clean sessions.' });
+  }
+  const tabled = new Set(list(st.portals).map(p => p.origin));
+  for (const i of list(obj(st.banner).items)) {
+    if (i.severity !== 'info' || !i.origin || (i.kind !== 'signed_out_idle' && tabled.has(i.origin))) continue;
+    out.push({ key: 'note-' + i.origin, go: 'sys-sites', quiet: true, title: i.title, text: i.detail || '' });
   }
   for (const v of list(obj(st.system).providers)) {
     const u = num(v.used_pct), soft = num(v.soft_cap_pct) || 80, hard = num(v.hard_cap_pct) || 90;

@@ -99,3 +99,9 @@ args = ["-y", "@playwright/mcp@latest", "--user-data-dir", ".ledger/local/browse
 3. Your agent works entirely via open public archives and IIIF/REST APIs (e.g., `genealogy antenati search` / `manifest` / `acquire`, `genealogy open-archives ia-fulltext` / `ia-address`, Library of Congress, Internet Archive, and national/regional open repositories).
 4. For gated commercial or login-required portals, the agent compiles exact search queries, film numbers, and direct catalog links for you to open in your own browser.
 5. Save downloaded scans locally via `genealogy acquire acquire <run-id> <filename> --file <path> --reference "..." --publisher "..." --url "..." --no-checkpoint` (stored gitignored under `documents/contributions/`), and let the agent transcribe, blind-verify, and patch your tree.
+
+## Sign-in alerts and rechecks
+
+The sign-in check and the status page cover every site you sign in to, including DNA sites, Fold3 and any active subscription in `portals.json`. A signed-out site asks for you only when queued work uses it, and the alert says how many targets are waiting. Other signed-out sites show as a quiet note. The wave planner saves the counts in `.cache/site-needs.json`. When that file is missing or more than 72 hours old, only the four priority sites raise an alert.
+
+When a pause after a bot check or outage ends, an agent must load that site once before treating it as closed, if queued work uses it. Run `genealogy portals recheck-due` to list what is waiting. It exits with code 2 when a recheck is more than 30 minutes late. Record the result with `genealogy portals set HOST ok`, or run `genealogy portals put-off-recheck HOST --reason "..."` to wait up to 72 hours. A blocked site is never due.
