@@ -951,10 +951,11 @@ class OpsStatusEngineTests(unittest.TestCase):
     def test_browser_owner_labels_and_auto_retry_info_banner(self) -> None:
         self.assertEqual(
             ops_status.format_browser_owner("antigravity"),
-            "Antigravity browser pane (separate cookies from desktop Chrome)",
+            "the Antigravity browser pane (Gemini)",
         )
-        self.assertEqual(ops_status.format_browser_owner("codex"), "Codex Chrome")
-        self.assertEqual(ops_status.format_browser_owner("desktop"), "Desktop Chrome")
+        self.assertEqual(ops_status.format_browser_owner("codex"), "the Codex Chrome profile")
+        for name in ("claude", "chrome", "desktop"):
+            self.assertEqual(ops_status.format_browser_owner(name), "your regular Chrome (used by Claude)")
 
         psp = self.root / "project/portal-status.json"
         for orig in ("archion.de", "ancestry.com", "newspapers.com", "gpa.eastview.com"):
@@ -972,7 +973,7 @@ class OpsStatusEngineTests(unittest.TestCase):
         self.assertEqual(snap_auth["banner"]["state"], "action_needed")
         fs_action = [i for i in snap_auth["banner"]["items"] if i["severity"] == "action" and i["origin"] == "familysearch.org"]
         self.assertEqual(len(fs_action), 1)
-        self.assertIn("Antigravity browser pane (separate cookies from desktop Chrome)", fs_action[0]["detail"])
+        self.assertIn("the Antigravity browser pane (Gemini)", fs_action[0]["detail"])
 
     def test_results_endpoint_and_ack_signin_loopback(self) -> None:
         # Seed baseline + new person + run notes + integrated delta

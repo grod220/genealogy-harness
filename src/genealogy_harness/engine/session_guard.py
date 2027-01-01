@@ -622,6 +622,8 @@ def notify_auth_expired(
     label: str = "",
     login_url: str = "",
     note: str = "",
+    browser: str = "",
+    browser_label: str = "",
     notifications_cfg: dict[str, Any] | None = None,
     state_dir: Path | None = None,
     cooldown_minutes: float | None = None,
@@ -629,7 +631,7 @@ def notify_auth_expired(
     dry_run: bool = False,
     now: datetime | None = None,
 ) -> dict[str, Any]:
-    """Send a deduplicated best-effort alert when a portal genuinely enters `auth_expired`."""
+    """Send a best-effort alert when a portal genuinely enters `auth_expired`, deduplicated per site and browser."""
     if os.environ.get("GENEALOGY_DISABLE_NOTIFICATIONS") == "1" and not force:
         return {"sent": False, "origin": origin, "reason": "disabled_by_env", "channels": {}}
 
@@ -650,8 +652,9 @@ def notify_auth_expired(
 
     display = (label or origin).strip()
     title = f"Portal login needed: {display}"
-    # Privacy rule: outbound alerts include ONLY portal label and canonical login URL (never free-form notes).
-    parts = [f"{display} ({origin}) session expired."]
+    # Privacy rule: outbound alerts include ONLY portal label, browser name and canonical login URL (never free-form notes).
+    parts = [f"{display} ({origin}) is signed out in {browser_label}." if browser_label else f"{display} ({origin}) session expired."]
+    dedup_key = f"{origin}|{browser}" if browser else origin
     if login_url:
         parts.append(f"Sign in: {login_url}")
     body = " ".join(parts)
@@ -660,7 +663,7 @@ def notify_auth_expired(
         state = _read_json(state_file) or {}
         raw_last_map = state.get("last_sent_utc")
         last_map: dict[str, Any] = raw_last_map if isinstance(raw_last_map, dict) else {}
-        last_dt = _parse_iso(last_map.get(origin))
+        last_dt = _parse_iso(last_map.get(dedup_key))
         if not force and last_dt is not None and (now_dt - last_dt) < timedelta(minutes=eff_cd):
             rem = round((timedelta(minutes=eff_cd) - (now_dt - last_dt)).total_seconds() / 60.0, 1)
             return {
@@ -708,7 +711,7 @@ def notify_auth_expired(
             any_ok = any_ok or ok
 
         if any_ok:
-            last_map[origin] = now_dt.isoformat(timespec="seconds")
+            last_map[dedup_key] = now_dt.isoformat(timespec="seconds")
             state["last_sent_utc"] = last_map
             _atomic_write_json(state_file, state)
 

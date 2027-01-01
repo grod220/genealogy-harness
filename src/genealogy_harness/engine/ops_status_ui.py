@@ -572,17 +572,17 @@ function dur(mins) {
 }
 function ownerFull(v) {
   const s = String(v || '').trim();
-  if (/^(antigravity|agy|antigravity_browser|built-?in)$/i.test(s)) return 'Antigravity browser pane (separate cookies from desktop Chrome)';
-  if (/^codex([ _-]?chrome)?$/i.test(s)) return 'Codex Chrome';
-  if (/^(desktop([ _-]?chrome)?|chrome)$/i.test(s)) return 'Desktop Chrome';
+  if (/^(antigravity|agy|antigravity_browser|built-?in)$/i.test(s)) return 'the Antigravity browser pane (Gemini)';
+  if (/^codex([ _-]?chrome)?$/i.test(s)) return 'the Codex Chrome profile';
+  if (/^(claude|desktop([ _-]?chrome)?|chrome|mcp)$/i.test(s)) return 'your regular Chrome (used by Claude)';
   return cap(s);
 }
 function ownerCompact(v, fullLabel) {
   const raw = String(fullLabel || ownerFull(v) || '');
-  if (/antigravity/i.test(raw)) return { short: 'Antigravity pane', note: 'Separate cookies' };
+  if (/antigravity/i.test(raw)) return { short: 'Antigravity pane', note: 'Gemini' };
   if (/codex/i.test(raw)) return { short: 'Codex Chrome', note: '' };
-  if (/desktop/i.test(raw)) return { short: 'Desktop Chrome', note: '' };
-  return { short: raw || 'Browser', note: '' };
+  if (/regular chrome/i.test(raw)) return { short: 'Your Chrome', note: 'Claude' };
+  return { short: cap(raw) || 'Browser', note: '' };
 }
 function cleanTaskLabel(raw) {
   const s = String(raw || '').trim();
@@ -790,9 +790,9 @@ function runSentence(r) {
 }
 function renderAsk(it) {
   const url = safeUrl(it.url), signIn = /auth|login|sign/i.test(it.kind || '');
-  const ack = it.origin ? state.ackState[it.origin] : null;
-  return h`<li data-key="ask-${it.kind}-${it.title}"><div><strong>${it.title || 'Needs a look'}</strong>${it.detail && h`<p class="s q">${it.detail}</p>`}${it.owner_label && h`<p class="s m">Use ${it.owner_label}</p>`}</div>
-    <div class="acts">${signIn && it.origin && h`<button type="button" class="btn" data-ack-signin="${it.origin}" ${ack === 'saving' ? h`disabled` : ''}>${ack === 'saving' ? 'Saving…' : ack === 'error' ? 'Could not save, try again' : 'I signed in'}</button>`}${url && h`<a class="btn ${it.severity === 'action' ? 'primary' : ''}" href="${url}" target="_blank" rel="noopener">${signIn ? 'Sign in at ' : 'Open '}${new URL(url).hostname.replace(/^www\./, '')}${icon('ext')}</a>`}</div></li>`;
+  const ackKey = `${it.origin}|${it.owner || ''}`, ack = it.origin ? state.ackState[ackKey] : null;
+  return h`<li data-key="ask-${it.kind}-${it.title}-${it.owner || ''}"><div><strong>${it.title || 'Needs a look'}</strong>${it.detail && h`<p class="s q">${it.detail}</p>`}${it.owner_label && h`<p class="s m">Use ${it.owner_label}</p>`}</div>
+    <div class="acts">${signIn && it.origin && h`<button type="button" class="btn" data-ack-signin="${ackKey}" ${ack === 'saving' ? h`disabled` : ''}>${ack === 'saving' ? 'Saving…' : ack === 'error' ? 'Could not save, try again' : 'I signed in'}</button>`}${url && h`<a class="btn ${it.severity === 'action' ? 'primary' : ''}" href="${url}" target="_blank" rel="noopener">${signIn ? 'Sign in at ' : 'Open '}${new URL(url).hostname.replace(/^www\./, '')}${icon('ext')}</a>`}</div></li>`;
 }
 function renderStatusHead(st) {
   if (!st) return h``;
@@ -1169,8 +1169,8 @@ function drawerContent(d) {
     const p = list(st.portals).find(x => x.origin === d.id), hm = list(obj(vz.ops_timeline).portal_heatmaps).find(x => x.origin === d.id), s = p && p.active_session, gov = list(obj(obj(st.rolling_v2).capacity_governor).portals).find(x => x.origin === d.id);
     if (!p) return ['Site', h`<p class="empty">No reading for this site.</p>`];
     const url = safeUrl(p.login_url), cd = num(p.cooldown_remaining_min);
-    return [p.label, h`${facts([['Status', siteLabel(p)], cd > 0 && ['Tries again in', dur(cd)], ['Last checked', p.checked_age_label], ['Lookups this hour', int(p.usage_last_hour) + (p.max_queries_per_hour ? ' of ' + int(p.max_queries_per_hour) : '')], ['Last 24 hours', int(p.usage_last_24h)], num(p.aimd_scale) < 0.99 && ['Current pace', Math.round(p.aimd_scale * 100) + '%'], gov && num(gov.governor_scale) !== null && num(gov.governor_scale) < 0.99 && ['Suggested pace', Math.round(gov.governor_scale * 100) + '%'], ['Browser', p.browser_owner_label || ownerFull(p.browser_owner)], s && ['In use by', h`<code>${s.owner}</code>`], s && ['Session', `${dur(s.age_minutes)} so far, ${dur(s.expires_in_minutes)} left`]])}
-      ${hm && block('Lookups by hour, last 7 days (UTC)', renderHeatStrip(hm))}<div class="acts">${url && h`<a class="btn" href="${url}" target="_blank" rel="noopener">Open ${p.label}${icon('ext')}</a>`}${/auth_expired|login_expired|auth_recheck/.test(p.status || '') && h`<button type="button" class="btn" data-ack-signin="${p.origin}">I signed in</button>`}</div>`];
+    return [p.label, h`${facts([['Status', siteLabel(p)], cd > 0 && ['Tries again in', dur(cd)], ['Last checked', p.checked_age_label], ['Lookups this hour', int(p.usage_last_hour) + (p.max_queries_per_hour ? ' of ' + int(p.max_queries_per_hour) : '')], ['Last 24 hours', int(p.usage_last_24h)], num(p.aimd_scale) < 0.99 && ['Current pace', Math.round(p.aimd_scale * 100) + '%'], gov && num(gov.governor_scale) !== null && num(gov.governor_scale) < 0.99 && ['Suggested pace', Math.round(gov.governor_scale * 100) + '%'], ['Browser', cap(p.browser_owner_label || ownerFull(p.browser_owner))], list(p.browsers).length > 1 && ['Sign-in by browser', list(p.browsers).map(b => cap(`${b.label}: ${b.status_label.toLowerCase()}`)).join('; ')], s && ['In use by', h`<code>${s.owner}</code>`], s && ['Session', `${dur(s.age_minutes)} so far, ${dur(s.expires_in_minutes)} left`]])}
+      ${hm && block('Lookups by hour, last 7 days (UTC)', renderHeatStrip(hm))}<div class="acts">${url && h`<a class="btn" href="${url}" target="_blank" rel="noopener">Open ${p.label}${icon('ext')}</a>`}${/auth_expired|login_expired|auth_recheck/.test(p.status || '') && h`<button type="button" class="btn" data-ack-signin="${p.origin}|${p.browser_owner || ''}">I signed in</button>`}</div>`];
   }
   if (d.type === 'line') {
     const ln = allLines().find(x => x.id === d.id);
@@ -1313,17 +1313,18 @@ async function load(force) {
   if (err) setStatusError(err.http ? `The status server reported an error (${err.http}).` : 'The status server is not responding.');
 }
 function refreshAll() { state.vizVersion = null; load(true); if (state.view === 'runs') loadResults(true); }
-async function handleAckSignin(origin) {
-  if (!origin || state.ackState[origin] === 'saving') return;
-  state.ackState[origin] = 'saving';
+async function handleAckSignin(key) {
+  const [origin, browser] = key.split('|');
+  if (!origin || state.ackState[key] === 'saving') return;
+  state.ackState[key] = 'saving';
   renderAll();
   try {
-    const res = await fetch('/api/portal/ack-signin', { method: 'POST', headers: { 'Content-Type': 'application/json', Accept: 'application/json' }, body: JSON.stringify({ origin }) });
+    const res = await fetch('/api/portal/ack-signin', { method: 'POST', headers: { 'Content-Type': 'application/json', Accept: 'application/json' }, body: JSON.stringify({ origin, browser }) });
     if (!res.ok) throw new Error('HTTP ' + res.status);
     await load(true);
-    delete state.ackState[origin];
-    state.notice = `Sign-in noted for ${origin}. The next worker will confirm it.`;
-  } catch (err) { state.ackState[origin] = 'error'; }
+    delete state.ackState[key];
+    state.notice = `Sign-in noted for ${origin}${browser ? ` in ${ownerFull(browser)}` : ''}. The next worker there will confirm it.`;
+  } catch (err) { state.ackState[key] = 'error'; }
   renderAll();
 }
 

@@ -195,14 +195,12 @@ def _parse_iso(raw: str | None) -> datetime | None:
 def format_browser_owner(raw: str | None) -> str:
     """Return a clear, user-facing browser owner label for sign-in prompts and portal cards."""
     s = (raw or "").strip().lower()
-    if s in {"antigravity", "agy", "antigravity_browser", "built-in", "builtin"}:
-        return "Antigravity browser pane (separate cookies from desktop Chrome)"
-    if s in {"codex", "codex_chrome", "codex chrome", "codex-chrome"}:
-        return "Codex Chrome"
-    if s in {"desktop", "chrome", "desktop_chrome", "desktop chrome", "desktop-chrome"}:
-        return "Desktop Chrome"
-    if not s:
-        return "browser"
+    if s.startswith("desktop"):
+        s = "chrome"
+    elif s in {"built-in", "builtin"}:
+        s = "antigravity"
+    if not s or portal_status.canonical_browser_family(s):
+        return portal_status.browser_name(s)
     return s.replace("_", " ").replace("-", " ").title()
 
 
@@ -988,7 +986,6 @@ class OpsStatusCollector:
         except Exception:
             arch_title = "Family Archive"
         local_cfg = _load_local_portals(self.archive_root)
-        local_prefs = local_cfg.get("preferences") or {}
 
         # 1. Portal status & auth preflight (priority portals ONLY — mtime-cached JSON read)
         ps_path = self.archive_root / "project/portal-status.json"
@@ -1035,8 +1032,10 @@ class OpsStatusCollector:
                     "age_label": "now",
                 }
             )
+        browser_scope = portal_status._browser_scope(ps_path, now_dt)
         for origin, label, login_url in portal_status.PRIORITY_AUTH_PORTALS:
-            rec = raw_portals.get(origin) or {}
+            site_rec = raw_portals.get(origin) or {}
+            family, rec = portal_status.sign_in_views(origin, site_rec, browser_scope, now_dt)[0]
             pol = portal_status.get_rate_policy(origin) or {}
             cd_dt = _parse_iso(rec.get("cooldown_until_utc"))
             if rec.get("status") == "turnstile":
@@ -1088,8 +1087,9 @@ class OpsStatusCollector:
                 "down": "Portal unavailable",
                 "down_recheck": "Outage recheck ready",
                 "blocked": "Access blocked",
+                "unknown": "Not checked yet",
             }
-            browser_owner = portal_status.configured_browser_owner(origin, local_cfg)
+            browser_owner = family or portal_status.configured_browser_owner(origin, local_cfg)
             browser_owner_label = format_browser_owner(browser_owner)
             aimd_scale = portal_status._aimd_scale(rec)
             raw_hr_cap = pol.get("max_queries_per_hour")
@@ -1104,6 +1104,10 @@ class OpsStatusCollector:
                     "status_label": status_labels.get(eff_status, eff_status),
                     "browser_owner": browser_owner,
                     "browser_owner_label": browser_owner_label,
+                    "browsers": [
+                        {"label": format_browser_owner(f), "status_label": status_labels.get(str(b.get("status")), "Not checked yet")}
+                        for f, b in (site_rec.get("browsers") or {}).items()
+                    ],
                     "login_url": login_url,
                     "checked_age_label": _format_age(checked_age_sec),
                     "cooldown_until_utc": cd_dt.isoformat(timespec="seconds") if (cd_dt and cd_dt > now_dt) else None,
@@ -1195,14 +1199,13 @@ class OpsStatusCollector:
         for row in apf.get("action_required") or []:
             orig = str(row.get("origin") or "")
             row_st = str(row.get("status") or "auth_expired")
-            owner_fam = portal_status.configured_browser_owner(orig, local_cfg) or str(local_prefs.get("browser_mode") or "browser")
-            owner_lbl = format_browser_owner(owner_fam)
+            owner_fam, owner_lbl = row["browser"], row["browser_label"]
             if row_st == "blocked":
                 title_s = f"{row.get('label') or orig} access blocked"
-                detail_s = f"Check access state in the {owner_lbl}; other lanes continue automatically."
+                detail_s = f"Check access state in {owner_lbl}; other lanes continue automatically."
             else:
                 title_s = f"{row.get('label') or orig} sign-in needed"
-                detail_s = f"Sign in inside the {owner_lbl}.{queued_work(row)} Other lanes continue running automatically."
+                detail_s = f"Sign in with {owner_lbl}.{queued_work(row)} Other lanes continue running automatically."
             banner_items.append(
                 {
                     "kind": row_st,
@@ -1220,10 +1223,8 @@ class OpsStatusCollector:
         auth_verify_rows = [r for r in verify_live_rows if str(r.get("status") or "") in {"auth_expired", "auth_recheck"}]
         for row in auth_verify_rows:
             orig = str(row.get("origin") or "")
-            rec_v = raw_portals.get(orig) or {}
-            owner_fam = portal_status.configured_browser_owner(orig, local_cfg) or str(local_prefs.get("browser_mode") or "browser")
-            owner_lbl = format_browser_owner(owner_fam)
-            if str(row.get("status") or "") == "auth_recheck" and rec_v.get("user_signed_in_utc"):
+            owner_fam, owner_lbl = row["browser"], row["browser_label"]
+            if str(row.get("status") or "") == "auth_recheck" and row.get("user_signed_in_utc"):
                 banner_items.append(
                     {
                         "kind": "signin_reported",
@@ -1246,7 +1247,7 @@ class OpsStatusCollector:
                     "origin": orig,
                     "severity": "action",
                     "title": f"{row.get('label') or orig} sign-in {'needed' if confirmed else 'unverified'}",
-                    "detail": f"Signed out when checked {row.get('checked_age_hours')}h ago. Sign in inside the {owner_lbl}.{queued_work(row)}",
+                    "detail": f"Signed out when checked {row.get('checked_age_hours')}h ago. Sign in with {owner_lbl}.{queued_work(row)}",
                     "url": str(row.get("login_url") or ""),
                     "owner": owner_fam,
                     "owner_label": owner_lbl,
@@ -1992,7 +1993,8 @@ def make_server(
                     self._send_bytes(b'{"error":"invalid_body"}', "application/json; charset=utf-8", status=HTTPStatus.BAD_REQUEST)
                     return
                 body = json.loads(self.rfile.read(length).decode("utf-8"))
-                raw_origin = str((body if isinstance(body, dict) else {}).get("origin") or "").strip()
+                body = body if isinstance(body, dict) else {}
+                raw_origin = str(body.get("origin") or "").strip()
                 canon = portal_status.normalize_origin(raw_origin)
                 local_cfg = _load_local_portals(collector.archive_root)
                 allowed_origins = {o for o, _lbl, _url in portal_status.sign_in_portals(local_cfg)}
@@ -2000,7 +2002,7 @@ def make_server(
                     self._send_bytes(b'{"error":"invalid_origin"}', "application/json; charset=utf-8", status=HTTPStatus.BAD_REQUEST)
                     return
                 ps_path = collector.archive_root / "project/portal-status.json"
-                res = portal_status.ack_signin(canon, path=ps_path)
+                res = portal_status.ack_signin(canon, browser=str(body.get("browser") or ""), path=ps_path)
                 raw = json.dumps({"ok": True, **res}, ensure_ascii=False).encode("utf-8")
                 self._send_bytes(raw, "application/json; charset=utf-8")
             except ValueError:

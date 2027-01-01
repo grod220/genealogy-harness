@@ -290,9 +290,23 @@ BROWSER_FAMILY_ALIASES: dict[str, str] = {
     "cx": "codex",
     "claude": "claude",
     "cl": "claude",
-    "chrome": "chrome",
-    "mcp": "chrome",
+    # Claude drives the owner's regular Chrome, so both names mean one set of cookies.
+    "chrome": "claude",
+    "mcp": "claude",
 }
+
+BROWSER_NAMES: dict[str, str] = {
+    "claude": "your regular Chrome (used by Claude)",
+    "codex": "the Codex Chrome profile",
+    "antigravity": "the Antigravity browser pane (Gemini)",
+}
+
+# Each browser keeps its own sign-in, so these statuses are judged per browser family.
+# Every other status (rate limits, bot checks, outages, blocks) belongs to the account or site.
+SIGN_IN_STATUSES = {"ok", "auth_expired", "auth_recheck", "unknown"}
+SIGNED_OUT_STATUSES = {"auth_expired", "auth_recheck"}
+_BROWSER_FIELDS = ("status", "checked_utc", "note", "user_signed_in_utc", "auth_alert_sent_utc")
+RECENT_BROWSER_HOURS = 12.0
 
 DEFAULT_KEEPALIVE_IDLE_MINUTES: dict[str, float] = {
     "familysearch.org": 20.0,
@@ -311,6 +325,11 @@ def canonical_browser_family(owner_or_service: str | None) -> str:
         return BROWSER_FAMILY_ALIASES[raw]
     head = re.split(r"[-_:/\s]+", raw, maxsplit=1)[0]
     return BROWSER_FAMILY_ALIASES.get(head, "")
+
+
+def browser_name(family: str | None) -> str:
+    """Name a browser family the way the owner would recognise it."""
+    return BROWSER_NAMES.get(canonical_browser_family(family), "your browser")
 
 
 def _archive_root_for_status_path(path: Path) -> Path:
@@ -385,19 +404,172 @@ def site_is_needed(origin: str, needs: dict[str, dict[str, int]] | None) -> bool
     return (needs.get(origin) or {}).get("uses", 0) > 0
 
 
+def _browser_scope(path: Path, now: datetime) -> tuple[dict[str, Any], datetime]:
+    """Return the local settings and how far back past work still shows which browser a site uses."""
+    since = now - timedelta(hours=RECENT_BROWSER_HOURS)
+    try:
+        run = json.loads((_archive_root_for_status_path(path) / ".cache/run-status.json").read_text(encoding="utf-8"))
+        started, beat = _parse_iso(run.get("started_utc")), _parse_iso(run.get("heartbeat_utc"))
+        if started and beat and beat >= since and run.get("phase") not in {"completed", "idle"}:
+            since = min(since, started)
+    except (OSError, ValueError, AttributeError):
+        pass
+    return _local_portals_for_status_path(path), since
+
+
+def _legacy_family(origin: str, rec: dict, local_cfg: dict[str, Any]) -> str:
+    """The browser an older record without `browsers` describes."""
+    return (
+        canonical_browser_family(rec.get("last_owner_service"))
+        or canonical_browser_family(rec.get("last_owner"))
+        or configured_browser_owner(origin, local_cfg)
+        or ""
+    )
+
+
+def browsers_in_use(origin: str, rec: dict, scope: tuple[dict[str, Any], datetime], now: datetime) -> list[str]:
+    """Return the browser families that will work the site next, most certain first.
+
+    An active or waiting session decides. Otherwise it is the family that worked the site
+    last, within this run or RECENT_BROWSER_HOURS, and then the configured owner.
+    """
+    local_cfg, since = scope
+    active = rec.get("active_session")
+    expires = _parse_iso(active.get("expires_utc")) if isinstance(active, dict) else None
+    owners = [active.get("owner")] if expires is not None and expires > now else []
+    owners += [w["owner"] for w in _prune_wait_queue(rec.get("wait_queue"), now)]
+    families = list(dict.fromkeys(f for f in map(canonical_browser_family, owners) if f))
+    if families:
+        return families
+    browsers = rec.get("browsers") or {}
+    worked = [(_parse_iso(b.get("checked_utc")), f) for f, b in browsers.items() if not b.get("user_signed_in_utc")]
+    worked += [
+        (_parse_iso(e.get("ts_utc")), canonical_browser_family(e.get("owner")))
+        for e in rec.get("usage_log") or []
+        if e.get("client", "browser") == "browser" and not e.get("ignored_transition")
+    ]
+    last = max(((ts, f) for ts, f in worked if ts and f), default=None)
+    if last and last[0] >= since:
+        return [last[1]]
+    if not browsers:
+        family = _legacy_family(origin, rec, local_cfg)
+    else:
+        family = configured_browser_owner(origin, local_cfg) or (last[1] if last else next(iter(browsers)))
+    family = family or canonical_browser_family((local_cfg.get("preferences") or {}).get("browser_mode"))
+    return [family] if family else []
+
+
+def _browser_view(origin: str, rec: dict, family: str, local_cfg: dict[str, Any], now: datetime) -> dict:
+    """Return the record as one browser sees it: its own sign-in state under the shared limits.
+
+    A browser nobody has checked reads as `unknown`, which asks for one live check.
+    """
+    if not family:
+        return rec
+    status = rec.get("status") or "unknown"
+    browsers = rec.get("browsers") or {}
+    own = browsers.get(family)
+    if status == "rate_limited":
+        pause_end = _parse_iso(rec.get("cooldown_until_utc"))
+        if pause_end is None or pause_end > now or (own or {}).get("status") not in SIGNED_OUT_STATUSES:
+            return rec
+    elif status not in SIGN_IN_STATUSES:
+        return rec
+    if not browsers and (
+        _legacy_family(origin, rec, local_cfg) in {"", family} or (status == "ok" and rec.get("auth_required") is False)
+    ):
+        return rec
+    own = own or {"status": "unknown"}
+    return {**rec, **{k: own.get(k) for k in _BROWSER_FIELDS}, "note": own.get("note") or ""}
+
+
+def _usable_view(
+    origin: str, rec: dict, scope: tuple[dict[str, Any], datetime], now: datetime, owner: str = ""
+) -> tuple[str, dict]:
+    """Return the caller's browser and its view, or without a caller the first browser in use that is not signed out."""
+    caller = canonical_browser_family(owner)
+    families = [caller] if caller else browsers_in_use(origin, rec, scope, now) or [""]
+    views = [(f, _browser_view(origin, rec, f, scope[0], now)) for f in families]
+    return next((v for v in views if v[1].get("status") not in SIGNED_OUT_STATUSES), views[0])
+
+
+def sign_in_views(
+    origin: str, rec: dict, scope: tuple[dict[str, Any], datetime], now: datetime, owner: str = ""
+) -> list[tuple[str, dict]]:
+    """Return the browsers to ask about: those in use and signed out, or else the one in use.
+
+    A browser whose sign-in the owner just reported stays listed until it is checked itself.
+    """
+    caller = canonical_browser_family(owner)
+    families = [caller] if caller else browsers_in_use(origin, rec, scope, now) or [""]
+    views = {f: _browser_view(origin, rec, f, scope[0], now) for f in families}
+    rows = [(f, v) for f, v in views.items() if v.get("status") in SIGNED_OUT_STATUSES] or [(families[0], views[families[0]])]
+    for family in [] if caller else rec.get("browsers") or {}:
+        view = _browser_view(origin, rec, family, scope[0], now)
+        if family not in dict(rows) and view.get("status") == "auth_recheck" and view.get("user_signed_in_utc"):
+            rows.append((family, view))
+    return rows
+
+
+def _record_sign_in(
+    origin: str, rec: dict, prev: dict, family: str, local_cfg: dict[str, Any], now: datetime, *,
+    status: str, note: str = "", reported: bool = False,
+) -> dict:
+    """Store one browser's sign-in state and return its state before this report.
+
+    `prev` is the record before this report. `reported` marks the owner's word, not a live check.
+    """
+    before = _browser_view(origin, prev, family, local_cfg, now)
+    if not family:
+        return before
+    if "browsers" not in rec:
+        if status == "ok" and not rec.get("auth_required") and origin not in {o for o, _, _ in sign_in_portals(local_cfg)}:
+            return before  # an open site has no sign-in to track
+        # Keep what an older record knew about the browser it described.
+        home = _legacy_family(origin, prev, local_cfg)
+        known = home and prev.get("status") in SIGN_IN_STATUSES - {"unknown"}
+        rec["browsers"] = {home: {k: prev[k] for k in _BROWSER_FIELDS if prev.get(k)}} if known else {}
+    now_iso = now.isoformat(timespec="seconds")
+    entry = {"status": status, "checked_utc": now_iso, "note": note, "user_signed_in_utc": now_iso if reported else ""}
+    if before.get("status") == status == "auth_expired":
+        entry["auth_alert_sent_utc"] = before.get("auth_alert_sent_utc")
+    rec["browsers"][family] = {k: v for k, v in entry.items() if v}
+    return before
+
+
+def _alert_signed_out(origin: str, family: str, note: str, path: Path, now: datetime) -> dict[str, Any] | None:
+    """Send the sign-out alert and remember it on that browser's entry."""
+    res = _maybe_notify_auth_expired(origin, note=note, path=path, now=now, family=family)
+    if res and res.get("sent"):
+        with _portal_status_lock(path):
+            data = load_status(path)
+            rec = data.get("portals", {}).get(origin)
+            target = (rec.get("browsers") or {}).get(family, rec) if isinstance(rec, dict) else {}
+            if target.get("status") == "auth_expired":
+                target["auth_alert_sent_utc"] = now.isoformat(timespec="seconds")
+                save_status(data, path)
+    return res
+
+
 def _maybe_notify_auth_expired(
     origin: str,
     note: str,
     path: Path,
     now: datetime | None = None,
+    family: str = "",
 ) -> dict[str, Any] | None:
-    """Best-effort, deduplicated operator alert when a priority portal enters `auth_expired`."""
+    """Best-effort, deduplicated operator alert when the browser in use finds itself signed out."""
     canon = normalize_origin(origin)
     if canon not in _AUTH_PORTAL_META and canon not in RATE_POLICIES:
         return None
     if not site_is_needed(canon, load_site_needs(path, now=now)):
         return None
-    local_cfg = _local_portals_for_status_path(path)
+    now_dt = now or datetime.now(timezone.utc)
+    scope = _browser_scope(path, now_dt)
+    in_use = browsers_in_use(canon, load_status(path).get("portals", {}).get(canon) or {}, scope, now_dt)
+    if family and in_use and family not in in_use:
+        return None
+    local_cfg = scope[0]
     notif_cfg = (local_cfg.get("preferences") or {}).get("notifications") or {}
     if not isinstance(notif_cfg, dict) or not notif_cfg.get("enabled"):
         return None
@@ -411,6 +583,8 @@ def _maybe_notify_auth_expired(
             label=label,
             login_url=login_url,
             note=note,
+            browser=family,
+            browser_label=browser_name(family) if family else "",
             notifications_cfg=notif_cfg,
             state_dir=archive_root / ".cache/session-guard",
             now=now,
@@ -429,7 +603,8 @@ def evaluate_keepalive(
     now_dt = now or datetime.now(timezone.utc)
     data = load_status(path)
     portals = data.get("portals", {})
-    local_cfg = _local_portals_for_status_path(path)
+    scope = _browser_scope(path, now_dt)
+    local_cfg = scope[0]
     prefs = local_cfg.get("preferences") or {}
 
     thresholds: dict[str, float] = dict(DEFAULT_KEEPALIVE_IDLE_MINUTES)
@@ -453,7 +628,7 @@ def evaluate_keepalive(
         thresh = float(thresholds.get(origin, 0.0) or 0.0)
         if thresh <= 0:
             continue
-        rec = portals.get(origin) or {}
+        family, rec = _usable_view(origin, portals.get(origin) or {}, scope, now_dt)
         status = str(rec.get("status") or "unknown").lower()
         if status != "ok":
             skipped.append({"origin": origin, "reason": f"status={status}"})
@@ -496,7 +671,7 @@ def evaluate_keepalive(
             continue
 
         url = CANONICAL_RECHECK_URLS.get(origin) or _AUTH_PORTAL_META.get(origin, (origin, f"https://{origin}/"))[1]
-        owner_fam = configured_browser_owner(origin, local_cfg)
+        owner_fam = family or configured_browser_owner(origin, local_cfg)
         owner_tag = owner_fam or "warm"
         due.append(
             {
@@ -545,6 +720,7 @@ def due_rechecks(
     *,
     waiting: Iterable[str] = (),
     now: datetime | None = None,
+    owner: str = "",
 ) -> list[dict[str, Any]]:
     """List sites that need one live page load before anyone treats them as closed.
 
@@ -552,19 +728,23 @@ def due_rechecks(
     where the owner just reported signing in. `waiting` names sites with waiting targets,
     so it also catches one whose last good check has expired. A row is `held` once it has
     been due for RECHECK_GRACE_MINUTES and nobody has checked it or put it off with a
-    reason. Blocked sites never appear: a block is a decision, not a pause.
+    reason. Blocked sites never appear: a block is a decision, not a pause. Each row names
+    the `browser` that must do the check. `owner` limits the list to that caller's browser.
     """
     now_dt = now or datetime.now(timezone.utc)
     portals = load_status(path).get("portals", {})
-    sites = {o: (label, url) for o, label, url in sign_in_portals(_local_portals_for_status_path(path))}
+    scope = _browser_scope(path, now_dt)
+    sites = {o: (label, url) for o, label, url in sign_in_portals(scope[0])}
     waiting_set = {normalize_origin(o) for o in waiting}
     needs = load_site_needs(path, now=now_dt)
-    lapsed = set(evaluate_portals(origins=sorted(waiting_set), path=path, now=now_dt)["stale"]) if waiting_set else set()
     rows: list[dict[str, Any]] = []
-    for origin in [*sites, *sorted(waiting_set - set(sites))]:
-        rec = portals.get(origin)
-        if not isinstance(rec, dict):
-            continue
+    checks = [
+        (origin, family, rec)
+        for origin in [*sites, *sorted(waiting_set - set(sites))]
+        if isinstance(portals.get(origin), dict)
+        for family, rec in sign_in_views(origin, portals[origin], scope, now_dt, owner)
+    ]
+    for origin, family, rec in checks:
         status, cooldown = _current_status(rec, now_dt, origin)
         reported = status == "auth_recheck" and bool(rec.get("user_signed_in_utc"))
         if not reported and origin not in waiting_set and not site_is_needed(origin, needs):
@@ -579,11 +759,11 @@ def due_rechecks(
         elif status == "auth_recheck":
             due = checked + timedelta(hours=DEFAULT_AUTH_RECHECK_HOURS) if checked else None
             reason = "it was signed out when last checked"
-        elif origin in lapsed:
+        elif origin in waiting_set and evaluate_portals(origins=[origin], path=path, now=now_dt, owner=family)["stale"]:
             status = "check_lapsed"
             ttl_end = checked + timedelta(hours=float(rec.get("ttl_hours", 6) or 6)) if checked else None
             due = max((d for d in (ttl_end, cooldown) if d is not None), default=None)
-            reason = "its last good check has expired"
+            reason = "its last good check has expired" if checked else "nobody has checked it in that browser yet"
         else:
             continue
         put_off = rec.get("recheck_put_off") or {}
@@ -597,6 +777,8 @@ def due_rechecks(
                 "origin": origin,
                 "label": label,
                 "url": url,
+                "browser": family,
+                "browser_label": browser_name(family),
                 "kind": status,
                 "reason": reason,
                 "due_utc": due.isoformat(timespec="seconds") if due else None,
@@ -646,12 +828,14 @@ def auth_preflight(
     stale_ok_hours: float | None = None,
     stale_auth_hours: float = 1.0,
     now: datetime | None = None,
+    owner: str = "",
 ) -> dict[str, Any]:
     """Check sign-in status right before a run starts.
 
     Priority portals always appear. Any other sign-in site appears when it has a problem.
     A signed-out site asks for the owner only when queued work uses it. The rest go in
-    `signed_out_idle`.
+    `signed_out_idle`. Each row names the `browser` it is about: the one that will work the
+    site, or the caller's own when `owner` is given.
 
     Returns structured `action_required`, `verify_live`, `deferred`, and `ready` lists so
     the agent can immediately tell the user on turn 1 whether any portal login
@@ -661,32 +845,28 @@ def auth_preflight(
     targets = list(PRIORITY_AUTH_PORTALS) + (list(DNA_AUTH_PORTALS) if include_dna else [])
     data = load_status(path)
     raw_portals = data.get("portals", {})
+    scope = _browser_scope(path, now_dt)
+    views = {
+        row[0]: sign_in_views(row[0], raw_portals.get(row[0]) or {}, scope, now_dt, owner)
+        for row in [*targets, *sign_in_portals(scope[0])]
+    }
     listed = {o for o, _, _ in targets}
-    for row in sign_in_portals(_local_portals_for_status_path(path)):
-        rec = raw_portals.get(row[0])
-        if row[0] not in listed and isinstance(rec, dict) and _current_status(rec, now_dt, row[0])[0] in {
+    for row in sign_in_portals(scope[0]):
+        if row[0] not in listed and any(_current_status(rec, now_dt, row[0])[0] in {
             "auth_expired", "auth_recheck", "turnstile_recheck", "down_recheck",
-        }:
+        } for _, rec in views[row[0]]):
             targets.append(row)
     origins = [o for o, _, _ in targets]
     needs = load_site_needs(path, now=now_dt)
     signed_out_idle: list[dict[str, Any]] = []
-    ev = evaluate_portals(origins=origins, path=path, now=now_dt)
-
-    by_origin: dict[str, dict[str, Any]] = {}
-    for item in ev["needs_user"]:
-        by_origin[normalize_origin(item["origin"])] = item
-    for item in ev["recheck_due"]:
-        by_origin.setdefault(normalize_origin(item["origin"]), {"status": item["kind"]})
-
     action_required: list[dict[str, Any]] = []
     verify_live: list[dict[str, Any]] = []
     deferred: list[dict[str, Any]] = []
     ready: list[dict[str, Any]] = []
 
-    for origin, label, login_url in targets:
-        rec = raw_portals.get(origin) or {}
-        eval_row = by_origin.get(origin) or {}
+    for origin, label, login_url, family, rec in [(*t, *view) for t in targets for view in views[t[0]]]:
+        ev = evaluate_portals(origins=[origin], path=path, now=now_dt, owner=family)
+        eval_row = next(iter(ev["needs_user"]), None) or next(({"status": r["kind"]} for r in ev["recheck_due"]), {})
         eff_status = str(eval_row.get("status") or rec.get("status") or "unknown").lower()
         note = str(eval_row.get("note") or rec.get("note") or "").strip()
         checked_raw = str(rec.get("checked_utc") or "").strip()
@@ -702,8 +882,11 @@ def auth_preflight(
             "origin": origin,
             "label": label,
             "login_url": login_url,
+            "browser": family,
+            "browser_label": browser_name(family),
             "status": eff_status,
             "note": note,
+            "user_signed_in_utc": rec.get("user_signed_in_utc"),
             "checked_age_hours": age_hours,
             "waiting_targets": None if needs is None else (needs.get(origin) or {}).get("uses", 0),
             "only_here_targets": None if needs is None else (needs.get(origin) or {}).get("only", 0),
@@ -737,7 +920,7 @@ def auth_preflight(
                 verify_live.append(entry)
             else:
                 entry["action"] = (
-                    f"Sign in to {label} at {login_url}"
+                    f"Sign in to {label} at {login_url} with {browser_name(family)}"
                     if eff_status == "auth_expired"
                     else f"Clear {eff_status} check on {label} at {login_url}"
                 )
@@ -751,7 +934,7 @@ def auth_preflight(
             ready.append(entry)
 
     keepalive = evaluate_keepalive(path=path, origins=origins, now=now_dt)
-    local_cfg = _local_portals_for_status_path(path)
+    local_cfg = scope[0]
     return {
         "checked_utc": now_dt.isoformat(),
         "has_user_action": bool(action_required),
@@ -1504,8 +1687,11 @@ def evaluate_budget(
     ec = cg.normalize_endpoint_class(endpoint_class)
     gov_mode = cg.governor_mode(origin)
     data = load_status(path)
-    rec = data.get("portals", {}).get(origin, {})
-    local_cfg = _local_portals_for_status_path(path)
+    scope = _browser_scope(path, now)
+    local_cfg = scope[0]
+    _, rec = _usable_view(
+        origin, data.get("portals", {}).get(origin, {}), scope, now, owner if client == "browser" else ""
+    )
     local_prefs = (local_cfg.get("preferences") or {}) if isinstance(local_cfg, dict) else {}
     cooperative_handoff = bool(local_prefs.get("cooperative_browser_handoff", False))
     expected_browser_owner = configured_browser_owner(origin, local_cfg) if client == "browser" else None
@@ -1684,6 +1870,13 @@ def evaluate_budget(
             "signed-in Hub browser. If already signed in, proceed normally and record `--status ok`. If still "
             "signed out, run routine sign-in recovery once or re-record `--status auth_expired` (NEVER let an "
             "isolated/private signed-out browser overwrite a signed-in Hub session — pass `--client private_browser`)."
+        )
+    elif status == "unknown" and client == "browser" and origin in data.get("portals", {}):
+        guardrail += (
+            "\n- SIGN-IN NOT CHECKED IN THIS BROWSER: Load "
+            f"{CANONICAL_RECHECK_URLS.get(origin, 'ONE ordinary landing page')} once. If this browser is signed in, "
+            "proceed and record `--status ok`. If not, stop and record `--status auth_expired`. Other browsers keep "
+            "their own sign-in."
         )
     return {
         "origin": origin,
@@ -1963,17 +2156,10 @@ def record_usage(
     else:
         out_rec.pop("_released_owner", None)
     if pending_notify is not None:
-        notif_origin, notif_note, notif_now = pending_notify
-        notif_res = _maybe_notify_auth_expired(notif_origin, note=notif_note, path=path, now=notif_now)
+        notif_origin, notif_family, notif_note, notif_now = pending_notify
+        notif_res = _alert_signed_out(notif_origin, notif_family, notif_note, path, notif_now)
         if notif_res is not None:
             out_rec["notification"] = notif_res
-            if notif_res.get("sent"):
-                with _portal_status_lock(path):
-                    data = load_status(path)
-                    rec = data.get("portals", {}).get(notif_origin)
-                    if isinstance(rec, dict) and rec.get("status") == "auth_expired":
-                        rec["auth_alert_sent_utc"] = notif_now.isoformat(timespec="seconds")
-                        save_status(data, path)
     return out_rec
 
 
@@ -1990,7 +2176,7 @@ def _record_usage_unlocked(
     session_id: str = "",
     endpoint_class: str = "default",
     latency_ms: float | None = None,
-) -> tuple[dict, tuple[str, str, datetime] | None]:
+) -> tuple[dict, tuple[str, str, str, datetime] | None]:
     from genealogy_harness.engine import capacity_governor as cg
 
     ec = cg.normalize_endpoint_class(endpoint_class)
@@ -2028,7 +2214,8 @@ def _record_usage_unlocked(
     }
     data = load_status(path)
     prev_exists = origin in data.get("portals", {})
-    previous_status = (data.get("portals", {}).get(origin) or {}).get("status")
+    prev = dict(data.get("portals", {}).get(origin) or {})
+    previous_status = prev.get("status")
     rec = data.setdefault("portals", {}).setdefault(
         origin,
         {
@@ -2218,6 +2405,11 @@ def _record_usage_unlocked(
             note = cls_403["reason"]
     rec["status"] = eff_status
     rec["checked_utc"] = now.isoformat(timespec="seconds")
+    scope = _browser_scope(path, now)
+    family = canonical_browser_family(owner or active.get("owner")) or sign_in_views(origin, prev, scope, now)[0][0]
+    before: dict = {}
+    if client == "browser" and eff_status in {"ok", "auth_expired"}:
+        before = _record_sign_in(origin, rec, prev, family, scope[0], now, status=eff_status, note=note)
     if eff_status == "ok" and client == "browser":
         rec["last_browser_ok_utc"] = now.isoformat(timespec="seconds")
         rec.pop("auth_alert_sent_utc", None)
@@ -2317,14 +2509,14 @@ def _record_usage_unlocked(
             out_rec["consecutive_turnstile_hits"] = int(rec.get("consecutive_turnstile_hits", 1) or 1)
             if origin in CANONICAL_RECHECK_URLS:
                 out_rec["canonical_recheck_url"] = CANONICAL_RECHECK_URLS[origin]
-    pending_notify: tuple[str, str, datetime] | None = None
+    pending_notify: tuple[str, str, str, datetime] | None = None
     if (
         rec["status"] == "auth_expired"
         and client == "browser"
         and not stale
-        and (previous_status != "auth_expired" or not rec.get("auth_alert_sent_utc"))
+        and (before.get("status") != "auth_expired" or not before.get("auth_alert_sent_utc"))
     ):
-        pending_notify = (origin, rec.get("note", ""), now)
+        pending_notify = (origin, family, rec.get("note", ""), now)
     return out_rec, pending_notify
 
 
@@ -2341,6 +2533,13 @@ def clear_cooldown(
     with _portal_status_lock(path):
         data = load_status(path)
         rec = data.setdefault("portals", {}).setdefault(origin, {"auth_required": True})
+        prev = dict(rec)
+        scope = _browser_scope(path, now)
+        family = sign_in_views(origin, prev, scope, now)[0][0]
+        own = (rec.get("browsers") or {}).get(family, {}).get("status")
+        # Lifting a shared pause says nothing about a browser that was signed out before it.
+        if prev.get("status", "unknown") in SIGN_IN_STATUSES or own not in SIGNED_OUT_STATUSES:
+            _record_sign_in(origin, rec, prev, family, scope[0], now, status="ok", note=note)
         rec["status"] = "ok"
         rec["ttl_hours"] = ttl_hours
         rec["checked_utc"] = now.isoformat(timespec="seconds")
@@ -2365,7 +2564,9 @@ def evaluate_portals(
     now: datetime | None = None,
     *,
     browser_urls: list[str] | None = None,
+    owner: str = "",
 ) -> dict:
+    """Sort sites by readiness for the caller's browser (`owner`), or for the browser in use when none is given."""
     now = now or datetime.now(timezone.utc)
     data = load_status(path)
     portals = data.get("portals", {})
@@ -2382,8 +2583,9 @@ def evaluate_portals(
     turnstile_recheck: list[str] = []
     recheck_due: list[dict] = []
 
+    scope = _browser_scope(path, now)
     for origin in selected:
-        rec = portals.get(origin, {})
+        family, rec = _usable_view(origin, portals.get(origin, {}), scope, now, owner)
         cooldown_dt = _parse_iso(rec.get("cooldown_until_utc"))
         if rec.get("status") == "turnstile":
             eff_ts_cd = _turnstile_effective_cooldown(rec, cooldown_dt, origin=origin)
@@ -2413,6 +2615,8 @@ def evaluate_portals(
             continue
         if status in BLOCKING_STATUSES:
             entry: dict = {"origin": origin, "status": status, "note": rec.get("note", "")}
+            if status == "auth_expired" and family:
+                entry["browser"] = family
             if status in {"turnstile", "down"} and cooldown_dt is not None and cooldown_dt > now:
                 entry["cooldown_until_utc"] = cooldown_dt.isoformat(timespec="seconds")
                 entry["remaining_hours"] = round(max(0.0, (cooldown_dt - now).total_seconds() / 3600.0), 1)
@@ -2471,7 +2675,9 @@ def set_portal(
     ttl_hours: float = 6.0,
     auth_required: bool = False,
     path: Path = DEFAULT_PATH,
+    owner: str = "",
 ) -> dict:
+    """Record an observed status. Without an `owner`, a sign-in result belongs to the browser the alert names."""
     if status not in VALID_STATUSES:
         raise ValueError(f"Invalid portal status '{status}' (allowed: {', '.join(sorted(VALID_STATUSES))})")
     canon = normalize_origin(origin)
@@ -2505,30 +2711,34 @@ def set_portal(
             rec.pop("cooldown_until_utc", None)
             rec.pop("user_signed_in_utc", None)
             rec.pop("auth_alert_sent_utc", None)
+        scope = _browser_scope(path, now_dt)
+        family = canonical_browser_family(owner) or sign_in_views(canon, prev, scope, now_dt)[0][0]
+        before: dict = {}
+        if status in {"ok", "auth_expired"}:
+            before = _record_sign_in(canon, rec, prev, family, scope[0], now_dt, status=status, note=note)
         data["portals"][canon] = rec
         save_status(data, path)
-    if status == "auth_expired" and (prev.get("status") != "auth_expired" or not prev.get("auth_alert_sent_utc")):
-        notif_res = _maybe_notify_auth_expired(canon, note=rec.get("note", ""), path=path, now=now_dt)
-        if notif_res and notif_res.get("sent"):
-            with _portal_status_lock(path):
-                data2 = load_status(path)
-                r2 = data2.get("portals", {}).get(canon)
-                if isinstance(r2, dict) and r2.get("status") == "auth_expired":
-                    r2["auth_alert_sent_utc"] = now_dt.isoformat(timespec="seconds")
-                    save_status(data2, path)
+    if status == "auth_expired" and (before.get("status") != "auth_expired" or not before.get("auth_alert_sent_utc")):
+        _alert_signed_out(canon, family, rec.get("note", ""), path, now_dt)
     return rec
 
 
 def ack_signin(
     origin: str,
     *,
+    browser: str = "",
     path: Path = DEFAULT_PATH,
     now: datetime | None = None,
 ) -> dict:
-    """Record user-reported sign-in so the ops banner clears immediately pending live verification."""
+    """Record user-reported sign-in so the ops banner clears immediately pending live verification.
+
+    It applies to `browser`, or to the browser the alert names. Only that browser can confirm it.
+    """
     canon = normalize_origin(origin)
     if not canon:
         raise ValueError(f"Invalid portal origin: {origin!r}")
+    if browser and not canonical_browser_family(browser):
+        raise ValueError(f"Unknown browser: {browser!r}")
     now_dt = now or datetime.now(timezone.utc)
     now_iso = now_dt.isoformat(timespec="seconds")
     with _portal_status_lock(path):
@@ -2536,14 +2746,36 @@ def ack_signin(
         portals = data.setdefault("portals", {})
         prev = portals.get(canon, {}) if isinstance(portals.get(canon), dict) else {}
         rec = dict(prev)
-        rec["status"] = "auth_recheck"
-        rec["user_signed_in_utc"] = now_iso
-        rec["checked_utc"] = now_iso
-        rec.pop("auth_alert_sent_utc", None)
-        rec["note"] = "User reported sign-in via Research Ops; verifying live on next wave."
+        scope = _browser_scope(path, now_dt)
+        family = canonical_browser_family(browser) or sign_in_views(canon, prev, scope, now_dt)[0][0]
+        note = "User reported sign-in via Research Ops; verifying live on next wave."
+        if family:
+            _record_sign_in(canon, rec, prev, family, scope[0], now_dt, status="auth_recheck", note=note, reported=True)
+            if rec.get("status") in {None, "auth_expired"}:
+                rec["status"] = "auth_recheck"
+        else:
+            rec.update(status="auth_recheck", user_signed_in_utc=now_iso, checked_utc=now_iso, note=note)
+            rec.pop("auth_alert_sent_utc", None)
         portals[canon] = rec
         save_status(data, path)
-    return {"origin": canon, "status": "auth_recheck", "user_signed_in_utc": now_iso}
+    return {
+        "origin": canon,
+        "status": "auth_recheck",
+        "user_signed_in_utc": now_iso,
+        "browser": family,
+        "browser_label": browser_name(family),
+    }
+
+
+def _live_check_note(res: dict) -> str:
+    """One-line reminder for the compact contract when the first page load is a check."""
+    if res.get("status") == "turnstile_recheck":
+        canon = CANONICAL_RECHECK_URLS.get(res["origin"], "canonical home/search page")
+        return f" [TURNSTILE RECHECK: probe {canon} first; stop immediately on gate]"
+    if "SIGN-IN NOT CHECKED IN THIS BROWSER" in res.get("prompt_guardrail", ""):
+        canon = CANONICAL_RECHECK_URLS.get(res["origin"], "the home page")
+        return f" [SIGN-IN CHECK: this browser has not been checked; load {canon} first and record ok or auth_expired]"
+    return ""
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -2558,6 +2790,7 @@ def main(argv: list[str] | None = None) -> int:
     pf.add_argument("--overnight", action="store_true", help="Flag Turnstile/strict portals as skip-overnight")
     pf.add_argument("--browser-url", action="append", metavar="URL",
                     help="Observed address in the reused browser tab (read-only; detects FamilySearch Identity)")
+    pf.add_argument("--owner", default="", help="Judge sign-in for this caller's browser (default: the browser in use)")
     pf.add_argument("--path", type=Path, default=DEFAULT_PATH)
     pf.add_argument("--json", action="store_true")
 
@@ -2570,10 +2803,12 @@ def main(argv: list[str] | None = None) -> int:
         help="Override per-portal TTL when flagging 'ok' portals for a 1-probe live check (default: each portal's own ttl_hours so preflight matches evaluate_portals)",
     )
     apf.add_argument("--strict-exit", action="store_true", help="Exit 2 when user login action is required")
+    apf.add_argument("--owner", default="", help="Judge sign-in for this caller's browser (default: the browser in use)")
     apf.add_argument("--path", type=Path, default=DEFAULT_PATH)
     apf.add_argument("--json", action="store_true")
 
     rd = sub.add_parser("recheck-due", help="List sites that need one live page load now (exit 2 when any is overdue)")
+    rd.add_argument("--owner", default="", help="List only checks this caller's browser must do")
     rd.add_argument("--path", type=Path, default=DEFAULT_PATH)
     rd.add_argument("--json", action="store_true")
 
@@ -2589,7 +2824,18 @@ def main(argv: list[str] | None = None) -> int:
     st.add_argument("--note", default="")
     st.add_argument("--ttl-hours", type=float, default=6.0)
     st.add_argument("--auth-required", action="store_true")
+    st.add_argument(
+        "--owner",
+        default="claude" if os.environ.get("CLAUDECODE") else "",
+        help="Who looked, e.g. codex or agy-w1. A sign-in result applies to that browser only "
+        "(default: claude inside Claude Code, else the browser the alert names)",
+    )
     st.add_argument("--path", type=Path, default=DEFAULT_PATH)
+
+    si = sub.add_parser("signed-in", help="Note that you signed in to a site, so that browser is checked next")
+    si.add_argument("origin")
+    si.add_argument("--browser", default="", help="claude, codex or antigravity (default: the browser the alert names)")
+    si.add_argument("--path", type=Path, default=DEFAULT_PATH)
 
     bg = sub.add_parser("budget", help="Check rate-limit budget and emit browser pacing contract")
     bg.add_argument("origin")
@@ -2693,7 +2939,7 @@ def main(argv: list[str] | None = None) -> int:
 
     args = parser.parse_args(raw_argv)
     if args.command == "recheck-due":
-        due = due_rechecks(args.path)
+        due = due_rechecks(args.path, owner=args.owner)
         if args.json:
             print(json.dumps(due, indent=2, ensure_ascii=False))
         else:
@@ -2702,10 +2948,18 @@ def main(argv: list[str] | None = None) -> int:
                     f"put off until {row['put_off_until_utc']}: {row['put_off_reason']}" if row["put_off_until_utc"]
                     else "OVERDUE" if row["held"] else "due"
                 )
-                print(f"  - {row['label']} ({row['origin']}): {row['reason']} [{state}]. Load {row['url']} once.")
+                print(f"  - {row['label']} ({row['origin']}): {row['reason']} [{state}]. Load {row['url']} once in {row['browser_label']}.")
             if not due:
                 print("No site is waiting for a recheck.")
         return 2 if any(row["held"] for row in due) else 0
+
+    if args.command == "signed-in":
+        try:
+            res = ack_signin(args.origin, browser=args.browser, path=args.path)
+        except ValueError as error:
+            parser.error(str(error))
+        print(f"Sign-in noted for {res['origin']} in {res['browser_label']}. That browser is checked next.")
+        return 0
 
     if args.command == "put-off-recheck":
         try:
@@ -2716,7 +2970,9 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.command == "auth-preflight":
-        res = auth_preflight(path=args.path, include_dna=args.include_dna, stale_ok_hours=args.stale_hours)
+        res = auth_preflight(
+            path=args.path, include_dna=args.include_dna, stale_ok_hours=args.stale_hours, owner=args.owner
+        )
         if args.json:
             print(json.dumps(res, indent=2, ensure_ascii=False))
         else:
@@ -2726,7 +2982,7 @@ def main(argv: list[str] | None = None) -> int:
                     note_bit = f" — {row['note'][:110]}" if row["note"] else ""
                     action = "LOGIN NEEDED" if row["status"] == "auth_expired" else "ACCESS BLOCKED"
                     queued = f", {row['waiting_targets']} queued target(s) use it" if row["waiting_targets"] else ""
-                    print(f"  - [{action}] {row['label']} ({row['origin']}, {row['status']}{queued}): {row['login_url']}{note_bit}")
+                    print(f"  - [{action}] {row['label']} ({row['origin']}, {row['status']}{queued}) in {row['browser_label']}: {row['login_url']}{note_bit}")
             elif res["verify_live"] or res["deferred"]:
                 print("PORTAL AUTH PREFLIGHT — no confirmed login action needed.")
             else:
@@ -2735,7 +2991,7 @@ def main(argv: list[str] | None = None) -> int:
                 print("  1-probe live browser auth check recommended:")
                 for row in res["verify_live"]:
                     age_s = f", checked {row['checked_age_hours']}h ago" if row["checked_age_hours"] is not None else ""
-                    print(f"  - [VERIFY LIVE] {row['label']} ({row['origin']}, {row['status']}{age_s}): {row['login_url']}")
+                    print(f"  - [VERIFY LIVE] {row['label']} ({row['origin']}, {row['status']}{age_s}) in {row['browser_label']}: {row['login_url']}")
             for row in res["deferred"]:
                 until = f" until {row['cooldown_until_utc']}" if row["cooldown_until_utc"] else ""
                 print(f"  - [DEFERRED] {row['label']} ({row['origin']}, {row['status']}){until}")
@@ -2887,6 +3143,7 @@ def main(argv: list[str] | None = None) -> int:
             ttl_hours=args.ttl_hours,
             auth_required=args.auth_required,
             path=args.path,
+            owner=args.owner,
         )
         print(json.dumps({normalize_origin(args.origin): rec}, indent=2))
         return 0
@@ -2927,10 +3184,7 @@ def main(argv: list[str] | None = None) -> int:
                 quiet = bool(getattr(args, "quiet_banner", False) or os.environ.get("GENEALOGY_QUIET_PORTAL_BANNER") == "1")
                 if quiet:
                     pol = res["policy"]
-                    recheck_note = ""
-                    if res.get("status") == "turnstile_recheck":
-                        canon = CANONICAL_RECHECK_URLS.get(res["origin"], "canonical home/search page")
-                        recheck_note = f" [TURNSTILE RECHECK: probe {canon} first; stop immediately on gate]"
+                    recheck_note = _live_check_note(res)
                     print(
                         f"Contract ({res['origin']}): <= {res['allowed_queries']} queries, "
                         f"min_delay={pol['min_delay_seconds']}s, max_concurrent={pol['max_concurrent']}, "
@@ -2974,10 +3228,7 @@ def main(argv: list[str] | None = None) -> int:
                 quiet = bool(getattr(args, "quiet_banner", False) or os.environ.get("GENEALOGY_QUIET_PORTAL_BANNER") == "1")
                 if quiet:
                     pol = res.get("policy") or {}
-                    recheck_note = ""
-                    if res.get("status") == "turnstile_recheck":
-                        canon = CANONICAL_RECHECK_URLS.get(res["origin"], "canonical home/search page")
-                        recheck_note = f" [TURNSTILE RECHECK: probe {canon} first; stop immediately on gate]"
+                    recheck_note = _live_check_note(res)
                     print(
                         f"Contract ({res['origin']}): <= {eff_q} queries, "
                         f"min_delay={pol.get('min_delay_seconds', '?')}s, "
@@ -3052,7 +3303,7 @@ def main(argv: list[str] | None = None) -> int:
         return 2 if res.get("stale") else 0
 
     report = evaluate_portals(
-        origins=args.origins, overnight=args.overnight, path=args.path, browser_urls=args.browser_url
+        origins=args.origins, overnight=args.overnight, path=args.path, browser_urls=args.browser_url, owner=args.owner
     )
     local_cfg = _load_local_portals(args.path.parent.parent if args.path.parent.name == "project" else ROOT)
     local_subs = local_cfg.get("subscriptions") or {}
@@ -3114,7 +3365,8 @@ def main(argv: list[str] | None = None) -> int:
                     f" [cooldown {rem_label} remaining until {item['cooldown_until_utc']}, "
                     f"hit #{hits}; auto single-probe recheck after expiry]"
                 )
-            print(f"  - {item['origin']} [{item['status']}]: {item['note']}{cd_hint}")
+            where = f" in {browser_name(item['browser'])}" if item.get("browser") else ""
+            print(f"  - {item['origin']} [{item['status']}{where}]: {item['note']}{cd_hint}")
     if report.get("turnstile_recheck"):
         print(f"Turnstile cooldown expired (safe single-probe recheck): {', '.join(report['turnstile_recheck'])}")
     other_recheck = [
