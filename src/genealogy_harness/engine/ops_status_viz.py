@@ -378,6 +378,66 @@ def _infer_world_for_bio_line(line: dict[str, Any], arch_cfg: dict[str, Any]) ->
     return str(side_worlds[0]["id"]) if side_worlds else ""
 
 
+def _unmeasured_priority_lines(
+    archive_root: Path, arch_cfg: dict[str, Any], measured_ids: set[str]
+) -> list[dict[str, Any]]:
+    """Count configured priority lines that the latest run summary predates.
+
+    Shares stay unset until a run measures the line, so the page never shows an invented percentage.
+    """
+    missing = [
+        r for r in arch_cfg.get("secondary_roots") or []
+        if isinstance(r, dict) and r.get("id") and r.get("root_id") and r.get("priority_line")
+        and str(r["id"]) not in measured_ids
+    ]
+    if not missing:
+        return []
+    tree = _read_json_safe(archive_root / "family/tree.json") or {}
+    people = {str(p["id"]) for p in tree.get("people") or [] if isinstance(p, dict) and p.get("id")}
+    parents: dict[str, set[str]] = defaultdict(set)
+    for rel in tree.get("relationships") or []:
+        if isinstance(rel, dict) and rel.get("type") == "parent" and rel.get("parent") and rel.get("child"):
+            parents[str(rel["child"])].add(str(rel["parent"]))
+    ceilings = (_read_json_safe(archive_root / "project/frontier-ceilings.json") or {}).get("ceilings") or []
+    closed = {str(c.get("person_id")) for c in ceilings if isinstance(c, dict)}
+
+    rows: list[dict[str, Any]] = []
+    for r in missing:
+        root_id = str(r["root_id"])
+        if root_id not in people:
+            continue
+        seen = {root_id}
+        queue = [root_id]
+        while queue:
+            for parent in parents[queue.pop()] - seen:
+                seen.add(parent)
+                queue.append(parent)
+        ancestors = len(seen) - 1
+        name = str(r.get("name") or r["id"])
+        rows.append(
+            {
+                "id": str(r["id"]),
+                "root_id": root_id,
+                "name": name,
+                "short_name": name,
+                "anchor": str(r.get("anchor") or ""),
+                "family_group_label": str(r.get("family_group_label") or name),
+                "world_id": str(r.get("world_id") or ""),
+                "kinship": str(r.get("lineage_type") or "step_family"),
+                "unmeasured": True,
+                "closed_pct": None,
+                "open_leaves": sum(1 for pid in seen if not parents[pid] and pid not in closed),
+                "needs_proof": 0,
+                "ancestors": ancestors,
+                "ancestors_start": ancestors,
+                "ancestors_spark": [ancestors],
+                "earliest_year": None,
+                "shallow_wall": False,
+            }
+        )
+    return rows
+
+
 def _match_line_id(note: dict[str, Any], all_lines: list[dict[str, Any]]) -> str | None:
     """Attribute a run note to a family line only on an explicit id, full line name or whole-word surname.
 
@@ -797,6 +857,10 @@ def build_viz_payload(
                 "shallow_wall": bool(closed_pct >= 99.9 and anc_now <= 3),
             }
         )
+
+    priority_lines.extend(
+        _unmeasured_priority_lines(archive_root, arch_cfg, {ln["id"] for ln in priority_lines})
+    )
 
     adoptive_legal_anchors: list[dict[str, Any]] = []
     for aid, info in (arch_cfg.get("anchor_labels") or {}).items():

@@ -909,7 +909,7 @@ function renderLineRow(ln, y0) {
   const x = yr === null ? 0 : Math.max(0, Math.min(94, ((yr - y0) / (end - y0)) * 100));
   return h`<li class="lrow" data-key="line-${ln.id}"><button type="button" class="row-btn lgrid" data-open="line" data-id="${ln.id}">
     <span><span class="n">${ln.short_name || ln.name}</span>${(ln.grandparent || ln.family_group_label) && h`<br><span class="s m">${ln.grandparent ? 'through ' + ln.grandparent : ln.family_group_label}</span>`}</span>
-    <span class="barcell">${lineBar(ln)}</span>
+    <span class="barcell">${ln.unmeasured ? h`<span class="s m">New line, share measured after the next run</span>` : lineBar(ln)}</span>
     <span class="r" data-l="open">${ln.open_leaves > 0 ? h`<strong>${int(ln.open_leaves)}</strong>` : h`<span class="m">0</span>`}</span>
     <span class="r" data-l="to prove">${ln.needs_proof > 0 ? int(ln.needs_proof) : h`<span class="m">0</span>`}</span>
     <span class="r anc">${int(now)}${start !== null && now > start ? h` <span class="s t-sage">+${int(now - start)}</span>` : ''}</span>
@@ -1171,7 +1171,7 @@ function drawerContent(d) {
     const ln = allLines().find(x => x.id === d.id);
     if (!ln) return ['Family line', state.viz ? h`<p class="empty">This line is not in the archive.</p>` : skel];
     const p = lineParts(ln), notes = notesFor(ln.id), workers = list(obj(st.fleet).threads).filter(t => t.line_id === ln.id);
-    return [ln.short_name || ln.name, h`<div>${lineBar(ln)}<p class="s q" style="margin-top:8px">${[[p.done, 'finished'], [p.out, 'searched out online'], [p.proof, 'needs proof'], [p.open, 'still open']].filter(x => x[0] >= 0.05).map(x => pct(x[0]) + ' ' + x[1]).join(', ')}</p></div>
+    return [ln.short_name || ln.name, h`<div>${!ln.unmeasured && lineBar(ln)}<p class="s q" style="margin-top:8px">${ln.unmeasured ? 'New line, share measured after the next run' : [[p.done, 'finished'], [p.out, 'searched out online'], [p.proof, 'needs proof'], [p.open, 'still open']].filter(x => x[0] >= 0.05).map(x => pct(x[0]) + ' ' + x[1]).join(', ')}</p></div>
       ${facts([['Relationship', ln.kinship === 'biological' ? 'Biological' : cap(String(ln.kinship || '').replace(/_/g, ' '))], ln.grandparent && ['Through', ln.grandparent], ['Ancestors found', int(ln.ancestors) + (ln.ancestors > ln.ancestors_start ? `, up from ${int(ln.ancestors_start)}` : '')], ['Open ends to search', int(ln.open_leaves)], ['Links to prove', int(ln.needs_proof)], ['Earliest year', ln.earliest_year || 'Undated'], ln.max_gen && ['Generations back', int(ln.max_gen)]])}
       ${workers.length > 0 && block('Being worked on now', h`<ul>${workers.map(t => h`<li>${describe(t).title}</li>`)}</ul>`)}
       ${block('Recent finds', notes.length ? h`<ul>${notes.map(n => h`<li class="story"><p>${inline(cleanNoteText(n.text, n.line))}</p><p class="s m">${when(n.ts_utc)}</p></li>`)}</ul>` : h`<p class="empty">None in the last few runs.</p>`)}`];

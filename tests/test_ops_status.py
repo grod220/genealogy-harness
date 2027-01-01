@@ -728,6 +728,35 @@ class OpsStatusEngineTests(unittest.TestCase):
         self.assertTrue(any(it["kind"] == "battery_sleep_risk" for it in snap["banner"]["items"]))
         self.assertTrue(snap["system"]["sleep_guard"]["battery_risk"])
 
+    def test_viz_shows_priority_line_added_after_latest_summary(self) -> None:
+        cfg = {
+            "secondary_roots": [
+                {"id": "oldLine", "root_id": "oldRoot", "name": "Old", "priority_line": True},
+                {"id": "newLine", "root_id": "newRoot", "name": "New", "priority_line": True},
+                {"id": "quietLine", "root_id": "quietRoot", "name": "Quiet"},
+            ]
+        }
+        (self.root / "family").mkdir(exist_ok=True)
+        (self.root / "family/tree.json").write_text(
+            json.dumps(
+                {
+                    "people": [{"id": i} for i in ("oldRoot", "newRoot", "quietRoot", "parentA", "parentB")],
+                    "relationships": [
+                        {"type": "parent", "child": "newRoot", "parent": "parentA"},
+                        {"type": "parent", "child": "newRoot", "parent": "parentB"},
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        (self.root / "project/frontier-ceilings.json").write_text(
+            json.dumps({"ceilings": [{"person_id": "parentB", "state": "offline_wall"}]}), encoding="utf-8"
+        )
+        rows = ops_status.ops_status_viz._unmeasured_priority_lines(self.root, cfg, {"oldLine"})
+        self.assertEqual([r["id"] for r in rows], ["newLine"])
+        self.assertEqual((rows[0]["ancestors"], rows[0]["open_leaves"]), (2, 1))
+        self.assertIsNone(rows[0]["closed_pct"])
+
     def test_viz_endpoint_returns_lineage_runway_portraits_campaign_geo(self) -> None:
         (self.root / "archive.config.json").write_text(
             json.dumps(
