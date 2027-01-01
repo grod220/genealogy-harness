@@ -742,9 +742,17 @@ def occ_drain(
             sr_path = cdir / "second-reading.md"
             if sr_path.is_file():
                 sr_txt = sr_path.read_text(encoding="utf-8", errors="ignore")
-                disp_m = re.search(r"Integration\s+disposition\s*:\s*([A-Za-z_-]+)", sr_txt, re.I)
-                if disp_m and disp_m.group(1).strip().lower() not in {"verified", "approved", "pass", "ok"}:
-                    skipped.append({"dir": str(cdir.name), "reason": f"review_disposition_{disp_m.group(1).strip().lower()}"})
+                found = integrity.dispositions(sr_txt)
+                declined = next((d for d in found if d not in {"verified", "approved", "pass", "ok"}), None)
+                reason = (
+                    f"review_disposition_{declined}" if declined
+                    else "review_pending" if integrity.REVIEW_PENDING.search(sr_txt)
+                    # One disposition per batch is not yet a verdict on the whole proposal.
+                    else "review_has_several_dispositions" if len(found) > 1
+                    else ""
+                )
+                if reason:
+                    skipped.append({"dir": str(cdir.name), "reason": reason})
                     continue
             ready.append({"name": cdir.name, "dir": cdir, "delta_path": delta_path})
             if len(ready) >= max(1, int(max_deltas)):

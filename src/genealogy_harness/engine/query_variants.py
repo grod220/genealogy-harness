@@ -10,6 +10,7 @@ import json
 from pathlib import Path
 import re
 import sys
+import unicodedata
 
 from genealogy_harness import config as _gh_cfg
 from tree_audit import DEFAULT_TREE, person_places, split_name
@@ -87,6 +88,40 @@ def dialectal_variants(surname: str) -> list[str]:
     return [surname] if surname else []
 
 
+# Spelling habits that clerks applied to given names in either direction. Names that merely
+# look alike are left out, because those are different people rather than different spellings.
+_GIVEN_NAME_SWAPS: tuple[tuple[str, str], ...] = (
+    (r"^h(?=[aeiou])", ""),
+    (r"^i(?=[^aeiou])", "y"),
+    (r"^y(?=[^aeiou])", "i"),
+    (r"ph", "f"),
+    (r"f", "ph"),
+    (r"th", "t"),
+    (r"^c(?=[aou])", "k"),
+    (r"^k(?=[aou])", "c"),
+    (r"z", "s"),
+    (r"(?<=[aeiou])s(?=[aeiou]|$)", "z"),
+    (r"v", "b"),
+    (r"([bcdfglmnprst])\1", r"\1"),
+    (r"^(?=[eio])", "h"),
+)
+
+
+def given_name_variants(given: str, max_items: int = 6) -> list[str]:
+    """Return accent-free alternative spellings of one given name, likeliest first."""
+    parts = given.split()
+    folded = unicodedata.normalize("NFKD", parts[0]) if parts else ""
+    base = "".join(c for c in folded if c.isalpha()).lower()
+    if len(base) < 4:
+        return []
+    out: list[str] = []
+    for pattern, new in _GIVEN_NAME_SWAPS:
+        cand = re.sub(pattern, new, base, count=1)
+        if cand != base and len(cand) >= 3 and cand.title() not in out:
+            out.append(cand.title())
+    return out[:max_items]
+
+
 def extract_collateral_pivots(person_id: str, tree_path: Path = DEFAULT_TREE) -> dict:
     tree = json.loads(Path(tree_path).read_text(encoding="utf-8"))
     people = {p["id"]: p for p in tree.get("people", [])}
@@ -94,7 +129,7 @@ def extract_collateral_pivots(person_id: str, tree_path: Path = DEFAULT_TREE) ->
     if not p:
         raise ValueError(f"Unknown person ID: {person_id}")
 
-    _, surname = split_name(p.get("name", ""))
+    given, surname = split_name(p.get("name", ""))
     spouses: list[str] = []
     children: list[str] = []
     parents: list[str] = []
@@ -133,6 +168,7 @@ def extract_collateral_pivots(person_id: str, tree_path: Path = DEFAULT_TREE) ->
         "person_id": person_id,
         "name": p.get("name"),
         "surname": surname,
+        "given_name_variants": given_name_variants(given),
         "dialectal_variants": dialectal_variants(surname),
         "ocr_variants": ocr_variants(surname),
         "spouses": spouses[:4],
@@ -148,27 +184,31 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--person", default=None, help="Canonical person ID")
     parser.add_argument("--surname", default=None, help="Standalone surname")
+    parser.add_argument("--given", default=None, help="Standalone given name")
     parser.add_argument("--tree", type=Path, default=DEFAULT_TREE)
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args(argv)
 
-    if not args.person and not args.surname:
-        sys.exit("Specify --person ID or --surname NAME")
+    if not args.person and not args.surname and not args.given:
+        sys.exit("Specify --person ID, --surname NAME or --given NAME")
 
     if args.person:
         res = extract_collateral_pivots(args.person, tree_path=args.tree)
     else:
         res = {
-            "surname": args.surname,
-            "dialectal_variants": dialectal_variants(args.surname),
-            "ocr_variants": ocr_variants(args.surname),
+            "surname": args.surname or "",
+            "given_name_variants": given_name_variants(args.given or ""),
+            "dialectal_variants": dialectal_variants(args.surname or ""),
+            "ocr_variants": ocr_variants(args.surname or ""),
             "collateral_pivot_queries": [],
         }
 
     if args.json:
         print(json.dumps(res, indent=2, ensure_ascii=False))
         return 0
-    print(f"Query Variants for {res.get('name') or res['surname']}:")
+    print(f"Query Variants for {res.get('name') or ' '.join(filter(None, (args.given, args.surname)))}:")
+    if res.get("given_name_variants"):
+        print(f"  Given name: {', '.join(res['given_name_variants'])}")
     print(f"  Dialectal: {', '.join(res['dialectal_variants'])}")
     print(f"  OCR/Wildcard: {', '.join(res['ocr_variants'])}")
     if res.get("addresses"):

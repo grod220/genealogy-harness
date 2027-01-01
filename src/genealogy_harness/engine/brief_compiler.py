@@ -614,6 +614,10 @@ def compile_brief(
     ]
     if ceiling_line and ceiling_is_stop:
         out.append(ceiling_line)
+        out.append(
+            "- **What this ceiling covers:** only the search for this person's parents. Siblings, children, later "
+            "records that could name the parents, and unread parts of records already held stay open unless logged."
+        )
     if bb_lines:
         out.extend(bb_lines[:4])
     out.append("")
@@ -748,6 +752,8 @@ def compile_brief(
                 break
     if pivots.get("dialectal_variants") or pivots.get("ocr_variants"):
         out.append(f"- **Variants:** dialectal={', '.join(pivots.get('dialectal_variants',[])[:5])} | OCR={', '.join(pivots.get('ocr_variants',[])[:4])}")
+    if pivots.get("given_name_variants"):
+        out.append(f"- **Given-name spellings (try these in local files too, before logging a negative):** {', '.join(pivots['given_name_variants'])}")
     if pivots.get("addresses") or fan_anchors or pivots.get("collateral_pivot_queries"):
         bits = []
         if pivots.get("addresses"):

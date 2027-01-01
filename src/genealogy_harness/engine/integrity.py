@@ -203,6 +203,46 @@ def detect_author_provider(delta, directory=None):
     return None
 
 
+# NOTE: the "todo" screen is deliberately NOT case-insensitive on the bare word.
+# Many Spanish-language civil acts contain "Todo lo cual presenciaron
+# como testigos" and "de todo ello, como Secretario, certifico", so a case-insensitive
+# \btodo\b made it impossible for a faithful Spanish literal reading to pass this gate,
+# and reported the failure as an unfinished review. A real marker is uppercase TODO,
+# a line-initial to-do followed by a colon or end of line, or the hyphenated form.
+REVIEW_PENDING = re.compile(
+    r"(?m)("
+    r"(?i:\b(?:not yet reviewed|awaiting review)\b|\[pending\]|<pending>"
+    r"|^[ \t]*(?:status|disposition|review|integration disposition)[ \t]*:[ \t]*pending\b)"
+    r"|\bTODO\b"
+    r"|(?i:^[ \t]*(?:[-*>#]+[ \t]*)*to[ \t-]?do\b[ \t]*(?::|$))"
+    r"|(?i:\bto-do\b)"
+    r")"
+)
+_DISPOSITION = re.compile(r"(?i)\bIntegration\s+disposition\W*?:\W*([a-z_-]+)")
+_REVIEWER = re.compile(r"(?im)^\W*(?:Reviewer|Verifier)\b\W*?:[ \t*`]*(\S.*?)[ \t*`]*$")
+
+
+def dispositions(text):
+    """Every integration disposition a reading states, in order and lower case.
+
+    A reading done in batches states one per batch, and each speaks only for its own batch.
+    """
+    return [found.lower() for found in _DISPOSITION.findall(text or "")]
+
+
+def recorded_reading(delta, directory):
+    """Name the reading on file without treating it as approval of this revision."""
+    review = directory / "second-reading.md" if directory else None
+    if review is None or not review.is_file():
+        return None
+    text = review.read_text(encoding="utf-8", errors="replace")
+    reviewers = list(dict.fromkeys(_REVIEWER.findall(text)))
+    if not reviewers or any(name.startswith("<") for name in reviewers):
+        return None
+    return {"reviewer": "; ".join(reviewers), "dispositions": dispositions(text),
+            "matches_proposal": digest(delta) in text}
+
+
 def require_review(delta, directory):
     """Require a digest-bound independent decision. The author cannot sign as reviewer."""
     if directory is None:
@@ -211,22 +251,7 @@ def require_review(delta, directory):
     if not review.is_file():
         raise ValueError("Missing independent second-reading.md")
     text = review.read_text(encoding="utf-8")
-    if re.search(
-        # NOTE: the "todo" screen is deliberately NOT case-insensitive on the bare word.
-        # Many Spanish-language civil acts contain "Todo lo cual presenciaron
-        # como testigos" and "de todo ello, como Secretario, certifico", so a case-insensitive
-        # \btodo\b made it impossible for a faithful Spanish literal reading to pass this gate,
-        # and reported the failure as an unfinished review. A real marker is uppercase TODO,
-        # a line-initial to-do followed by a colon or end of line, or the hyphenated form.
-        r"(?m)("
-        r"(?i:\b(?:not yet reviewed|awaiting review)\b|\[pending\]|<pending>"
-        r"|^[ \t]*(?:status|disposition|review|integration disposition)[ \t]*:[ \t]*pending\b)"
-        r"|\bTODO\b"
-        r"|(?i:^[ \t]*(?:[-*>#]+[ \t]*)*to[ \t-]?do\b[ \t]*(?::|$))"
-        r"|(?i:\bto-do\b)"
-        r")",
-        text,
-    ):
+    if REVIEW_PENDING.search(text):
         raise ValueError("Second reading still pending")
     known_headers = r"(?:Reviewer|Verifier|Date|Proposal SHA256|Evidence locator|Literal reading|Evaluation|Integration disposition)"
     def field(key, *, allow_multiline=False, pattern=None):
@@ -329,6 +354,10 @@ def verify_bundle(delta, proposal_path, mark_dirs):
             raise ValueError(f"Missing proposal file path for receipt in {folder}")
         receipts[folder] = {"proposal_sha256": digest(data), "patch_file": path.name,
                             "operation_counts": counts(data), "reviewer": signer}
+        # A proposal reviewed down to a lower grade no longer needs a signature, so its
+        # reviewer would otherwise vanish from the receipt.
+        if signer is None and (reading := recorded_reading(data, folder)):
+            receipts[folder]["second_reading"] = reading
     return receipts
 
 
