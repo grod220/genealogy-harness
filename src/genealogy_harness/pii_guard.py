@@ -123,8 +123,8 @@ _COMMON_WORDS = frozenset({
     "johann", "heinrich", "friedrich", "wilhelm", "georg", "karl", "carl", "hans", "anna",
     # Suffixes, and surnames that are also code words, places or stock fixture names. Full names still match.
     "elder", "junior", "senior", "tochter",
-    "button", "cantor", "colon", "foster", "german", "jordan", "morales", "muller", "palermo", "patch",
-    "quiet", "reading", "rivera", "swift",
+    "button", "cantor", "colon", "foster", "german", "hesse", "jordan", "morales", "muller", "palermo", "patch",
+    "quiet", "reading", "rhode", "rivera", "swift", "wales",
 })
 
 

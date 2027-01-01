@@ -63,6 +63,7 @@ Then open `~/my-family-archive` in **Antigravity, Claude Code, or Codex**—it r
 - `genealogy subscriptions [status|check|recommend|configure|record-limit]` — AI subscription headroom caps (`90%` default), zero-credit-spillover guard, and cross-provider load balancing
 - `genealogy acquire` / `checkpoint` / `antenati` — register verified local archival scans (`verify-artifact` catches truncated PDF/TIFF/ZIP/images & disguised login HTML) & fetch open Italian Antenati IIIF registers
 - `genealogy open-archives [lookup|check|list|ia-fulltext|ia-address]` — discover free primary archives & IIIF/REST endpoints across 30+ countries and flag WAF/PoW-gated hosts
+- `genealogy check-updates [--file PATH|--url URL|--posts N] [--since-last --save-state]` — cross-reference newly added/updated FamilySearch collections against your open tasks, frontier ceilings, and deceased open leaves (with exact collection-ID matching, homonym guards, and date-range filtering)
 - `genealogy htr-search <dir> --term "..." [--known canary.csv]` — fuzzy multilingual HTR/OCR search over PAGE/ALTO XML, JSON & TXT with inline-gap matching (`[illegible]`), Latin/Slavic/German folding, and recall-canary testing
 - `genealogy scan-tools [audit-frames|spread|crop]` — audit scan sequences for missing/corrupt frames, stitch facing pages side-by-side, and cut provenance-linked crops with marked full-page context
 - `genealogy export-gedcom [--format 7.0|5.5.1] --no-living [--baseline old.ged]` — export & semantically diff GEDCOM 7.0 or 5.5.1 with living-person redaction and leak checks
