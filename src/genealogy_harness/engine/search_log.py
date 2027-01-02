@@ -410,7 +410,7 @@ def build_parser():
     p_check.add_argument("--repository", default=None)
     p_check.add_argument("--series", default=None)
     p_check.add_argument("--id", dest="archival_id", default=None, help="Archival unit ID, ARK, or filename")
-    p_check.add_argument("--name", default=None, help="Surname or person checked")
+    p_check.add_argument("--name", "--surname", dest="name", default=None, help="Surname or person checked")
     p_check.add_argument("--status", choices=sorted(VALID_STATUSES), default=None)
     p_check.add_argument("--json", action="store_true")
     p_check.set_defaults(func=cmd_check)

@@ -471,6 +471,9 @@ def _negative_overlap(
     """
     from genealogy_harness.engine import interval_ledger as il
 
+    neg_ev = str(negative.get("evidence_level") or "").strip().lower()
+    if neg_ev in {"sheet_triage", "unread", "unreadable"}:
+        return []
     req_sur = _fold_token(surname_skel)
     neg_sur = _fold_token(str(negative.get("surname_skel") or ""))
     if req_sur and neg_sur and req_sur != neg_sur:
@@ -479,6 +482,32 @@ def _negative_overlap(
     overlap = _interval_overlap_match(archival_id, band, str(negative.get("archival_id") or ""), neg_band)
     if not overlap:
         return []
+    # Split-year church/civil books (e.g. Libro 11: 1890-1891 vs Libro 10: 1889-1890)
+    # frequently share a boundary year without overlapping in interior years.
+    req_ivs = il.parse_year_intervals(band)
+    neg_ivs = il.parse_year_intervals(neg_band)
+    if req_ivs and neg_ivs:
+        non_boundary_overlap: list[tuple[int, int]] = []
+        for ov_lo, ov_hi in overlap:
+            if ov_lo < ov_hi:
+                non_boundary_overlap.append((ov_lo, ov_hi))
+                continue
+            # Single-year overlap point: ignore only if every matching req & neg span is multi-year and touches solely at this endpoint.
+            is_endpoint_only = True
+            for r_lo, r_hi in req_ivs:
+                if r_lo <= ov_lo <= r_hi and not (r_lo < r_hi and ov_lo in (r_lo, r_hi)):
+                    is_endpoint_only = False
+                    break
+            if is_endpoint_only:
+                for n_lo, n_hi in neg_ivs:
+                    if n_lo <= ov_lo <= n_hi and not (n_lo < n_hi and ov_lo in (n_lo, n_hi)):
+                        is_endpoint_only = False
+                        break
+            if not is_endpoint_only:
+                non_boundary_overlap.append((ov_lo, ov_hi))
+        overlap = non_boundary_overlap
+        if not overlap:
+            return []
     vital = {"baptism_birth", "marriage", "death_burial"}
     wanted = il.canonical_record_classes(band)
     searched = il.canonical_record_classes(neg_band)
@@ -505,12 +534,14 @@ def check_collision(
     uid = canonical_work_unit_id(archival_id, band, surname_skel) if archival_id else ""
 
     if uid and uid in state.negative_bands:
-        return {
-            "collision": True,
-            "reason": "negative_band_exhausted",
-            "unit_id": uid,
-            "holder": state.negative_bands[uid],
-        }
+        nb_exact = state.negative_bands[uid]
+        if str(nb_exact.get("evidence_level") or "").strip().lower() not in {"sheet_triage", "unread", "unreadable"}:
+            return {
+                "collision": True,
+                "reason": "negative_band_exhausted",
+                "unit_id": uid,
+                "holder": nb_exact,
+            }
     if uid and uid in active:
         holder = active[uid]
         if not (run_id and holder.get("run_id") == run_id):
@@ -577,12 +608,14 @@ def lease_unit(
         state = load_state(root)
         active = state.active_leases(now=now)
         if uid in state.negative_bands:
-            return {
-                "granted": False,
-                "reason": "negative_band_exhausted",
-                "unit_id": uid,
-                "holder": state.negative_bands[uid],
-            }
+            nb_exact = state.negative_bands[uid]
+            if str(nb_exact.get("evidence_level") or "").strip().lower() not in {"sheet_triage", "unread", "unreadable"}:
+                return {
+                    "granted": False,
+                    "reason": "negative_band_exhausted",
+                    "unit_id": uid,
+                    "holder": nb_exact,
+                }
         if uid in active and (active[uid].get("run_id"), active[uid].get("service")) != (run_id, service):
             return {
                 "granted": False,
@@ -1061,10 +1094,13 @@ def occ_partition_deltas(
         if ra != rb:
             parent[rb] = ra
 
-    resource_owners: dict[str, list[int]] = defaultdict(list)
+    write_owners: dict[str, list[int]] = defaultdict(list)
+    read_owners: dict[str, list[int]] = defaultdict(list)
+    _APPEND_ONLY_READ_OPS = frozenset({"add_coverage", "add_disambiguations", "add_leads"})
 
     for idx, (cid, d) in enumerate(active_deltas):
         touched_res: set[str] = set()
+        read_res: set[str] = set()
         new_pids = {str(x.get("id")) for x in (d.get("add_people") or []) if isinstance(x, dict) and x.get("id")}
         upd_pids = {str(x.get("id")) for x in (d.get("update_people") or []) if isinstance(x, dict) and x.get("id")}
         rel_pids: set[str] = set()
@@ -1155,10 +1191,13 @@ def occ_partition_deltas(
         for c in cov_keys:
             touched_res.add(f"cov:{c}")
         # Include dependencies, not only IDs a patch creates.
-        def references(obj):
+        # References inside append-only ops (add_coverage, add_disambiguations, add_leads)
+        # are READ dependencies: they conflict with writers (e.g. merge_people/update_people)
+        # but two append-only coverage sweeps mentioning the same person_id do not conflict.
+        def references(obj, target_set: set[str]) -> None:
             if isinstance(obj, list):
                 for child in obj:
-                    references(child)
+                    references(child, target_set)
             elif isinstance(obj, dict):
                 for field, val in obj.items():
                     prefix = {
@@ -1170,9 +1209,14 @@ def occ_partition_deltas(
                     if prefix:
                         for ref in val if isinstance(val, list) else [val]:
                             if isinstance(ref, str):
-                                touched_res.add(f"{prefix}:{ref}")
-                    references(val)
-        references(d)
+                                target_set.add(f"{prefix}:{ref}")
+                    references(val, target_set)
+
+        for op_key, op_val in d.items():
+            if op_key in _APPEND_ONLY_READ_OPS:
+                references(op_val, read_res)
+            else:
+                references(op_val, touched_res)
         for op, prefix in (("add_hypotheses", "hyp"), ("update_hypotheses", "hyp"),
                            ("update_coverage", "cov"), ("add_disambiguations", "dis"),
                            ("add_leads", "lead"), ("close_leads", "lead")):
@@ -1185,14 +1229,20 @@ def occ_partition_deltas(
             if row.get("path"):
                 touched_res.add("path:" + row["path"])
         for rkey in touched_res:
-            resource_owners[rkey].append(idx)
+            write_owners[rkey].append(idx)
+        for rkey in read_res - touched_res:
+            read_owners[rkey].append(idx)
 
     contended_resources = 0
-    for idxs in resource_owners.values():
-        if len(idxs) > 1:
+    for rkey, w_idxs in write_owners.items():
+        combined: list[int] = list(w_idxs)
+        for r_idx in read_owners.get(rkey, ()):
+            if r_idx not in combined:
+                combined.append(r_idx)
+        if len(combined) > 1:
             contended_resources += 1
-            for other in idxs[1:]:
-                union(idxs[0], other)
+            for other in combined[1:]:
+                union(combined[0], other)
 
     # Cross-pending near-duplicate new-ancestor detection (catches two concurrent workers
     # inventing different IDs for the same newly discovered parent before blind review/merge)
@@ -1489,6 +1539,12 @@ def main(argv: list[str] | None = None) -> int:
     nb.add_argument("--service", required=True)
     nb.add_argument("--run-id", required=True)
     nb.add_argument("--scope", default="")
+    nb.add_argument(
+        "--evidence-level",
+        choices=["full_read", "sheet_triage", "unreadable", "unread"],
+        default="",
+        help="Evidence depth for this negative band (use full_read for page-by-page exhaustion)",
+    )
     nb.add_argument("--json", action="store_true")
 
     cl = sub.add_parser("clue", help="Broadcast a discovery clue across services")
@@ -1557,6 +1613,7 @@ def main(argv: list[str] | None = None) -> int:
             service=args.service,
             run_id=args.run_id,
             scope=args.scope,
+            evidence_level=args.evidence_level,
             root=root,
         )
         print(json.dumps(res, indent=2) if args.json else f"Recorded negative band unit={res['unit_id']}")

@@ -1274,9 +1274,18 @@ GATED_HOSTS: tuple[GatedHostEntry, ...] = (
         open_alternative="Never automate around CAPTCHA; check open civil/census collections or inspect manually in browser.",
         keywords=("argentina", "buenos aires", "cemla"),
     ),
+    GatedHostEntry(
+        host="salemdeeds.com",
+        gate_type="imperva_cli_gated",
+        regions=("us_general", "massachusetts"),
+        reason="Southern Essex District Registry of Deeds (salemdeeds.com) serves an Imperva/Incapsula 302 redirect loop to non-browser HTTP clients.",
+        open_alternative="Inspect in a real visible browser (free public registry, no login required) or check FamilySearch Essex County Massachusetts land films.",
+        keywords=("essex", "salem", "massachusetts", "deeds"),
+    ),
 )
 
 _GATED_HOST_ALIASES: dict[str, str] = {
+    "www.salemdeeds.com": "salemdeeds.com",
     "digitale-sammlungen.de": "www.digitale-sammlungen.de",
     "slub-dresden.de": "digital.slub-dresden.de",
     "www.slub-dresden.de": "digital.slub-dresden.de",
@@ -1571,9 +1580,23 @@ def lookup_archives(query: str, *, archive_root: Path | None = None) -> dict[str
         total_hits = region_hits + kw_hits + host_hit
         if total_hits > 0:
             scored_adapters.append((-total_hits, idx, adapter))
-            for reg in adapter.regions:
-                if reg != "europe" and reg not in matched_regions:
-                    matched_regions.append(reg)
+            direct_regs = [
+                reg for reg in adapter.regions
+                if reg != "europe" and (_term_matches(reg.replace("_", " "), low) or _term_matches(reg, low))
+            ]
+            if direct_regs:
+                for reg in direct_regs:
+                    if reg not in matched_regions:
+                        matched_regions.append(reg)
+            else:
+                # Keyword/host-only hit: avoid leaking all sibling regions of multi-country
+                # emigration hubs (e.g. Brazil matching Italy -> dragging Germany/Spain).
+                fallback_regs = [r for r in adapter.regions if r != "europe"]
+                if len(fallback_regs) > 3:
+                    fallback_regs = fallback_regs[:1]
+                for reg in fallback_regs:
+                    if reg not in matched_regions:
+                        matched_regions.append(reg)
             if not matched_regions:
                 for reg in adapter.regions:
                     if reg not in matched_regions:

@@ -426,6 +426,85 @@ class AuditFixesWaveAToDTests(unittest.TestCase):
             findings = pii_guard.scan_directory(Path(tmp))
             self.assertTrue(findings, "allow-denylist must NOT suppress built-in path/secret rules")
 
+    def test_hour1_soak_fixes_blackboard_rw_occ_boundary_and_open_archives(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            # 1. CLI --evidence-level flag + split-year boundary adjacency + sheet_triage non-blocking
+            rc = blackboard.main([
+                "--root", str(root), "negative",
+                "--archival-id", "FS-DGS-999",
+                "--band", "Defunciones Libros 14-11 (1890-1893)",
+                "--surname-skel", "vance",
+                "--service", "agy",
+                "--run-id", "r1",
+                "--evidence-level", "full_read",
+            ])
+            self.assertEqual(rc, 0)
+            # Split-year adjacent band (1885-1890) shares only endpoint year 1890 -> must NOT block
+            adj = blackboard.lease_unit(
+                archival_id="FS-DGS-999",
+                band="Defunciones Libros 10-1 (1885-1890)",
+                surname_skel="vance",
+                service="agy",
+                run_id="r2",
+                root=root,
+            )
+            self.assertTrue(adj["granted"], adj)
+            # Interior overlap (1891-1892) -> MUST still block
+            ov = blackboard.lease_unit(
+                archival_id="FS-DGS-999",
+                band="Defunciones Libro 12 (1891-1892)",
+                surname_skel="vance",
+                service="agy",
+                run_id="r3",
+                root=root,
+            )
+            self.assertFalse(ov["granted"])
+            # Explicit sheet_triage negative must NOT block a full_read lease
+            blackboard.record_negative_band(
+                archival_id="FS-DGS-888",
+                band="Baptisms 1800-1810",
+                surname_skel="novak",
+                service="agy",
+                run_id="r4",
+                evidence_level="sheet_triage",
+                root=root,
+            )
+            triage_lease = blackboard.lease_unit(
+                archival_id="FS-DGS-888",
+                band="Baptisms 1800-1810",
+                surname_skel="novak",
+                service="agy",
+                run_id="r5",
+                root=root,
+            )
+            self.assertTrue(triage_lease["granted"])
+
+        # 2. Read-Write OCC: two append-only add_coverage deltas sharing a person_id stay singletons,
+        # while a writer (merge_people) + reader (add_coverage) still conflict.
+        cov_a = {"add_coverage": [{"id": "auto", "archival_id": "A1", "years": "1700-1710", "person_ids": ["p1"]}]}
+        cov_b = {"add_coverage": [{"id": "auto", "archival_id": "A2", "years": "1711-1720", "person_ids": ["p1"]}]}
+        plan_rw = blackboard.occ_partition_deltas([("covA", cov_a), ("covB", cov_b)], existing_pids={"p1"}, existing_sids=set())
+        self.assertEqual(sorted(plan_rw["conflict_free_singletons"]), ["covA", "covB"])
+        merge_p1 = {"merge_people": [{"keep": "p1", "drop": "p2"}]}
+        plan_wr = blackboard.occ_partition_deltas([("covA", cov_a), ("mergeP1", merge_p1)], existing_pids={"p1", "p2"}, existing_sids=set())
+        self.assertEqual(plan_wr["conflict_free_singletons"], [])
+        self.assertEqual(len(plan_wr["conflict_clusters"]), 1)
+
+        # 3. Open archives: salemdeeds.com gated + Calabria Italy does not leak Brazil/Germany/Spain regions
+        sd = open_archives.check_host("https://www.salemdeeds.com/default.aspx")
+        self.assertEqual(sd["status"], "gated")
+        self.assertEqual(sd["gate_type"], "imperva_cli_gated")
+        lk = open_archives.lookup_archives("Calabria Italy comuni soppressi")
+        for leaked in ("brazil", "south_america", "germany", "spain", "portugal"):
+            self.assertNotIn(leaked, lk["matched_regions"])
+
+        # 4. search_log CLI --surname alias
+        with tempfile.TemporaryDirectory() as td:
+            cov_file = Path(td) / "search-coverage.json"
+            cov_file.write_text(json.dumps({"entries": []}), encoding="utf-8")
+            self.assertIn(search_log.main(["--file", str(cov_file), "check", "--surname", "Vance"]), (0, None))
+
 
 if __name__ == "__main__":
     unittest.main()
