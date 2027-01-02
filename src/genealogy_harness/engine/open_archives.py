@@ -30,6 +30,7 @@ import sys
 import tarfile
 import tempfile
 from typing import Any
+from urllib.error import HTTPError
 from urllib.parse import parse_qs, quote, urlencode, urljoin, urlparse
 import xml.etree.ElementTree as ET
 
@@ -362,6 +363,17 @@ OPEN_ARCHIVES: tuple[OpenArchiveAdapter, ...] = (
         holdings="Hospedaria de Imigrantes de Sao Paulo landing books, Santos ship manifests, and immigrant registrations",
     ),
     # --- Italy ---
+    OpenArchiveAdapter(
+        id="atto-italian-historical-atlas",
+        name="Atto Italian Historical Atlas (1563-2026) & Parrocchie Directory",
+        regions=("italy", "southern_italy", "calabria", "campania", "sicily", "piemonte", "lombardia", "veneto"),
+        keywords=("italy", "italian", "comuni soppressi", "parrocchie", "antenati", "liste di leva", "paternita", "calabria", "campania", "sicily", "napoli", "reggio"),
+        host="youratto.com",
+        endpoint="https://youratto.com/",
+        access_method="Open web pre-flight lookup for Italian comuni soppressi (merged/renamed towns), province shifts, and parish pointers before querying Portale Antenati",
+        holdings="Historical Italian municipal jurisdictions (1563-2026) and parish pointers; pair with paternita/maternita ('fu'/'di') verification, baptism margin-note checks, and Liste di Leva military fallback",
+        aliases=("www.youratto.com",),
+    ),
     OpenArchiveAdapter(
         id="antenati-iiif-cli",
         name="Portale Antenati — Italian State Archives Open IIIF",
@@ -1736,6 +1748,22 @@ def detect_refusal(*, status: int | None = None, body: bytes | str = "") -> dict
         else str(body or "")[:_REFUSAL_LOOK_BYTES]
     )
     if text:
+        # Valid JSON 200 data payloads (e.g. search hits containing "forbidden marriage")
+        # must not trip HTML refusal heuristics — but explicit error-only JSON payloads
+        # like {"error": "Too Many Requests"} MUST still be inspected!
+        stripped_json = text.lstrip()
+        if (status is None or status == 200) and stripped_json.startswith(("{", "[")):
+            try:
+                parsed_j = json.loads(stripped_json)
+                is_err_only = (
+                    isinstance(parsed_j, dict)
+                    and any(k in parsed_j for k in ("error", "errors", "message", "detail", "status_message"))
+                    and not any(k in parsed_j for k in ("hits", "results", "response", "items", "docs", "records", "data", "entries"))
+                )
+                if not is_err_only:
+                    return {"is_refusal": False, "kind": None, "reason": "ok"}
+            except ValueError:
+                pass
         title_m = re.search(r"<title[^>]*>(.*?)</title>", text, re.I | re.S)
         title_txt = _html.unescape(title_m.group(1)) if title_m else ""
         stripped = re.sub(r"<(script|style|noscript)\b.*?</\1>", " ", text, flags=re.I | re.S)
@@ -1906,7 +1934,7 @@ def _polite_fetch_text(url: str, *, min_interval_sec: float = 1.05, timeout: int
             pass
 
     if sleep_for > 0:
-        time.sleep(min(sleep_for, 5.0))
+        time.sleep(min(sleep_for, 60.0))
 
     req = urllib.request.Request(
         url,
@@ -1977,14 +2005,64 @@ def query_ia_fulltext(query: str, *, limit: int = 10, fetch_fn=None) -> dict[str
     if not q:
         raise ValueError("query_ia_fulltext requires a non-empty query string")
     fetcher = fetch_fn or _polite_fetch_text
-    params = {
-        "user_query": q,
-        "service_backend": "fts",
-        "hits_per_page": max(1, min(int(limit), 50)),
-        "page": 1,
-    }
-    api_url = f"https://archive.org/services/search/beta/page_production/?{urlencode(params)}"
-    payload = json.loads(fetcher(api_url))
+
+    def _run_once(q_str: str) -> tuple[str, dict[str, Any]]:
+        params = {
+            "user_query": q_str,
+            "service_backend": "fts",
+            "hits_per_page": max(1, min(int(limit), 50)),
+            "page": 1,
+        }
+        url = f"https://archive.org/services/search/beta/page_production/?{urlencode(params)}"
+        return url, json.loads(fetcher(url))
+
+    fallback_used = False
+    active_q = q
+    try:
+        api_url, payload = _run_once(active_q)
+    except (HTTPError, RuntimeError) as exc:
+        is_400 = (isinstance(exc, HTTPError) and exc.code == 400) or (
+            isinstance(exc, RuntimeError) and "HTTP 400" in str(exc)
+        )
+        if not is_400:
+            raise
+        err_msg = f"HTTP {exc.code}: {exc.reason}" if isinstance(exc, HTTPError) else str(exc)
+        unquoted = re.sub(r"\s+", " ", re.sub(r'["\'()]+', " ", q)).strip()
+        if unquoted and unquoted != q:
+            try:
+                api_url, payload = _run_once(unquoted)
+                active_q = unquoted
+                fallback_used = True
+            except (HTTPError, RuntimeError) as exc2:
+                err_msg2 = f"HTTP {exc2.code}: {exc2.reason}" if isinstance(exc2, HTTPError) else str(exc2)
+                return {
+                    "ok": False,
+                    "adapter": "internet-archive-open",
+                    "route_scope": "ocr",
+                    "original_query": q,
+                    "query": unquoted,
+                    "fallback_used": True,
+                    "api_url": "",
+                    "total": 0,
+                    "hits": [],
+                    "error": f"{err_msg2} (both original and unquoted IA full-text queries rejected)",
+                    "note": "IA full-text search rejected query syntax; try fewer boolean terms or browse catalog metadata.",
+                }
+        else:
+            return {
+                "ok": False,
+                "adapter": "internet-archive-open",
+                "route_scope": "ocr",
+                "original_query": q,
+                "query": q,
+                "fallback_used": False,
+                "api_url": "",
+                "total": 0,
+                "hits": [],
+                "error": f"{err_msg} (IA full-text search rejected query syntax)",
+                "note": "IA full-text search rejected query syntax; simplify terms or query catalog metadata.",
+            }
+
     body = payload.get("response", {}).get("body", {})
     hits_container = body.get("hits", {})
     raw_hits = hits_container.get("hits", []) if isinstance(hits_container, dict) else []
@@ -2010,15 +2088,20 @@ def query_ia_fulltext(query: str, *, limit: int = 10, fetch_fn=None) -> dict[str
             "url": f"https://archive.org/details/{ident}" if ident else "",
             "snippets": snippets[:3],
         })
-    return {
+    res: dict[str, Any] = {
+        "ok": True,
         "adapter": "internet-archive-open",
         "route_scope": "ocr",
-        "query": q,
+        "query": active_q,
         "api_url": api_url,
         "total": total,
         "hits": hits,
         "note": "OCR hits/misses are discovery leads only; open native JP2/PDF page scans to verify.",
     }
+    if fallback_used:
+        res["fallback_used"] = True
+        res["original_query"] = q
+    return res
 
 
 def build_reverse_address_query(street_number: str, street_name: str, city: str = "") -> str:
@@ -2152,17 +2235,22 @@ def _open_archives_cache_dir(cache_dir: Path | str | None = None) -> Path:
 
 
 def _polite_download_file(url: str, dest: Path, *, timeout: int = 180) -> Path:
-    """Stream an open-data CSV or tarball to disk atomically with refusal detection (0 retries on 403/429)."""
+    """Stream an open-data CSV or tarball to disk atomically with refusal & length verification (0 retries on 403/429)."""
+    import os
     import urllib.error
     import urllib.request
+    import uuid
 
     dest.parent.mkdir(parents=True, exist_ok=True)
-    tmp = dest.with_suffix(dest.suffix + ".part")
+    tmp = dest.parent / f"{dest.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.part"
     req = urllib.request.Request(url, headers={"User-Agent": _POLITE_UA})
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             status = getattr(resp, "status", 200)
+            raw_cl = resp.headers.get("Content-Length") if hasattr(resp, "headers") and resp.headers else None
+            expected_bytes = int(raw_cl) if (raw_cl and str(raw_cl).strip().isdigit()) else None
             first = b""
+            written = 0
             with open(tmp, "wb") as out_f:
                 while True:
                     chunk = resp.read(65536)
@@ -2172,9 +2260,13 @@ def _polite_download_file(url: str, dest: Path, *, timeout: int = 180) -> Path:
                         first = chunk[:4096]
                         ref = detect_refusal(status=status, body=first)
                         if ref["is_refusal"]:
-                            tmp.unlink(missing_ok=True)
                             raise RuntimeError(f"Refusal ({ref['kind']}): {ref['reason']} from {url}")
                     out_f.write(chunk)
+                    written += len(chunk)
+            if expected_bytes is not None and written < expected_bytes:
+                raise RuntimeError(
+                    f"Truncated download from {url}: received {written} of {expected_bytes} expected bytes"
+                )
     except urllib.error.HTTPError as exc:
         tmp.unlink(missing_ok=True)
         err_body = exc.read(_REFUSAL_LOOK_BYTES) if hasattr(exc, "read") else b""
@@ -2696,7 +2788,7 @@ def _run_parquet_census_query(
             birthplace=birthplace,
             city1935=city1935,
             occupation=occupation,
-            household_page=hh_page_norm,
+            household_page=household_page,
             household=household,
             include_duplicates=include_duplicates,
             limit=limit,

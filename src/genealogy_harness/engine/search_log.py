@@ -71,8 +71,12 @@ _VISUAL_FULL_READ_RE = re.compile(
 )
 
 
-def missing_positive_control_error(entry: dict) -> str | None:
-    """Return an error if an indexed/API/OCR negative search lacks a verified positive control."""
+def missing_positive_control_error(entry: dict, *, check_inferred: bool = False) -> str | None:
+    """Return an error if an indexed/API/OCR negative search lacks a verified positive control.
+
+    Pass `check_inferred=True` for newly staged proposals to also flag omitted `search_method`
+    on explicitly indexed/OCR/API queries without breaking legacy historical coverage registries.
+    """
     method = str(entry.get("search_method") or "").strip().lower()
     if method and method not in VALID_SEARCH_METHODS:
         return (
@@ -90,6 +94,17 @@ def missing_positive_control_error(entry: dict) -> str | None:
                 "'positive_control' (a known name/record verified in the same source with the same query method; "
                 "if the control also fails, log status='partial_band' or 'access_blocked')"
             )
+    elif check_inferred and not method:
+        blob = " ".join(str(entry.get(k) or "") for k in ("series", "scope", "notes"))
+        has_negated_visual = bool(re.search(r"\b(?:not|never|no|without)\s+(?:yet\s+)?(?:visually\s+read|page[- ]?by[- ]?page)\b", blob, re.I))
+        has_visual = bool(_VISUAL_FULL_READ_RE.search(blob)) and not has_negated_visual
+        if re.search(r"\b(?:indexed\s+search|full[- ]?text\s+search|ocr\s+search|api\s+query)\b", blob, re.I) and not has_visual:
+            ctrl = str(entry.get("positive_control") or "").strip()
+            if not ctrl:
+                return (
+                    "status='exhausted_negative' on an indexed/OCR/API query requires 'search_method' and a "
+                    "non-empty 'positive_control' (Tracery canary rule: verify a known name in the same collection)"
+                )
     return None
 
 

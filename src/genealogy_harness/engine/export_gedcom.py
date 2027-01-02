@@ -43,7 +43,9 @@ def _default_living_cutoff_years() -> int:
     return _CACHED_LIVING_CUTOFF_YEARS
 
 ADOPTIVE_KINDS: frozenset[str] = frozenset({"adoptive", "legal"})
+NON_BIO_KINDS: frozenset[str] = frozenset({"adoptive", "legal", "foster"})
 YEAR_RE = re.compile(r"\b([5-9]\d{2}|1\d{3}|20[0-2]\d)\b")
+_ANY_YEAR_RE = re.compile(r"\b(1[0-9]{3}|2[0-9]{3})\b")
 ISO_FULL_RE = re.compile(r"^(\d{4})-(\d{2})-(\d{2})$")
 ISO_YM_RE = re.compile(r"^(\d{4})-(\d{2})$")
 ISO_Y_RE = re.compile(r"^(\d{3,4})$")
@@ -76,7 +78,11 @@ EVENT_TAG_MAP: dict[str, str] = {
 
 
 _OPEN_DEATH_DATE_RE = re.compile(
-    r"\b(?:after|aft\.?|post|since|living|alive|reserved|pre[- ]?need|cenotaph|empty|blank)\b|^\s*>",
+    r"\b(?:after|aft\.?|post|since|living|alive|unknown|reserved|pre[- ]?need|cenotaph|empty|blank|none|n/a)\b|^\s*>|\?",
+    re.I,
+)
+_NON_DEATH_PLOT_RE = re.compile(
+    r"\b(?:reserved|pre[- ]?need|cenotaph|empty\s+(?:plot|grave)|blank\s+(?:stone|marker)|(?:still|is|reported)\s+(?:living|alive)|alive\s+per\s+family|living\s+plot)\b",
     re.I,
 )
 
@@ -87,10 +93,15 @@ def _event_proves_death(ev: dict, current_year: int) -> bool:
     if etype not in {"death", "burial", "cemetery"}:
         return False
     date_str = str(ev.get("date") or "").strip()
-    note_blob = f"{date_str} {ev.get('note') or ''} {ev.get('notes') or ''} {ev.get('place') or ''}"
-    if _OPEN_DEATH_DATE_RE.search(note_blob):
+    if _OPEN_DEATH_DATE_RE.search(date_str):
         return False
-    yrs = [int(y) for y in YEAR_RE.findall(date_str)]
+    note_blob = " ".join(
+        str(ev.get(k) or "")
+        for k in ("date", "note", "notes", "detail", "description", "place")
+    )
+    if _NON_DEATH_PLOT_RE.search(note_blob):
+        return False
+    yrs = [int(y) for y in _ANY_YEAR_RE.findall(date_str)]
     if yrs and max(yrs) > current_year:
         return False
     if etype == "cemetery":
@@ -152,13 +163,78 @@ def is_living_person(
     return assume_undated_living
 
 
+_NAME_SUFFIXES = frozenset({"jr", "jr.", "sr", "sr.", "ii", "iii", "iv", "v", "phd", "md", "esq"})
+
+
+def _collect_living_name_variants(
+    people_iter: list[dict] | tuple[dict, ...],
+    living_pred,
+    *,
+    include_ids: bool = True,
+) -> list[str]:
+    """Collect canonical names, aliases, First-Last/reversed variants, and canonical IDs for all living people."""
+    names: set[str] = set()
+    for p in people_iter:
+        if not living_pred(p):
+            continue
+        pid = str(p.get("id") or "").strip()
+        if include_ids and len(pid) >= 5:
+            names.add(pid)
+        raw_vals: list[str] = []
+        if p.get("name"):
+            raw_vals.append(str(p["name"]))
+        for al in (p.get("aliases") or []):
+            if isinstance(al, dict):
+                if al.get("name"):
+                    raw_vals.append(str(al["name"]))
+            elif al:
+                raw_vals.append(str(al))
+        for raw in raw_vals:
+            clean = re.sub(r"\s+", " ", raw).strip()
+            if len(clean) >= 4:
+                names.add(clean)
+            no_paren = re.sub(r"\s+", " ", re.sub(r"\([^)]*\)", " ", clean)).strip()
+            if len(no_paren) >= 4:
+                names.add(no_paren)
+            toks = [t.strip(",") for t in no_paren.split() if t.strip(",")]
+            while len(toks) > 2 and toks[-1].lower() in _NAME_SUFFIXES:
+                toks.pop()
+            if len(toks) >= 2:
+                first, last = toks[0], toks[-1]
+                if len(first) >= 2 and len(last) >= 2:
+                    fl = f"{first} {last}"
+                    if len(fl) >= 4:
+                        names.add(fl)
+                    names.add(f"{last}, {first}")
+    return sorted(names, key=len, reverse=True)
+
+
+_REDACT_RE_CACHE: dict[tuple[str, ...], re.Pattern[str] | None] = {}
+
+
+def _compiled_living_re(living_names: list[str]) -> re.Pattern[str] | None:
+    terms = tuple(n for n in living_names if len(n) >= 4)
+    if not terms:
+        return None
+    cached = _REDACT_RE_CACHE.get(terms)
+    if cached is not None:
+        return cached
+    pat = re.compile(
+        r"(?<!\w)(?:" + "|".join(re.escape(n) for n in terms) + r")(?!\w)",
+        flags=re.IGNORECASE,
+    )
+    if len(_REDACT_RE_CACHE) >= 16:
+        _REDACT_RE_CACHE.clear()
+    _REDACT_RE_CACHE[terms] = pat
+    return pat
+
+
 def _redact_living_text(text: str, living_names: list[str]) -> str:
-    """Scrub redacted living individuals' names from shared source titles/notes."""
-    out = text
-    for name in living_names:
-        if len(name) >= 4:
-            out = re.sub(re.escape(name), "Living", out, flags=re.IGNORECASE)
-    return out
+    """Scrub redacted living individuals' names/IDs using a single compiled regex (O(len(text)))."""
+    if not text or not living_names:
+        return text
+    pat = _compiled_living_re(living_names)
+    return pat.sub("Living", text) if pat is not None else text
 
 
 def _format_single_date(raw: str) -> str:
@@ -312,7 +388,7 @@ def _select_scope(
     include_adoptive: bool,
 ) -> tuple[set[str], list[dict]]:
     """Select included person IDs and parent/spouse relationships according to scope flags."""
-    if not bio_only and root_choice == "both":
+    if not bio_only and root_choice in ("both", "all", ""):
         return set(people.keys()), list(rels)
 
     from genealogy_harness.config import load_archive_config as _load_cfg
@@ -333,7 +409,7 @@ def _select_scope(
             ch, par = r.get("child"), r.get("parent")
             if ch not in people or par not in people:
                 continue
-            if not allow_adoptive and r.get("parent_kind") in ADOPTIVE_KINDS:
+            if not allow_adoptive and r.get("parent_kind") in NON_BIO_KINDS:
                 continue
             c2p[ch].append(par)
             p2c[par].append(ch)
@@ -352,8 +428,8 @@ def _select_scope(
                 q.append(par)
 
     # Walk downward (descendants) from roots (and from ancestors ONLY if not bio_only)
-    dq: deque[str] = deque(roots)
-    seen_down: set[str] = set(roots)
+    dq: deque[str] = deque(included if not bio_only else roots)
+    seen_down: set[str] = set(dq)
     while dq:
         cur = dq.popleft()
         for ch in p2c.get(cur, ()):
@@ -446,17 +522,23 @@ def _build_families(
             }
         return fam_records[key]
 
-    # Group child parent edges by bucket ("birth" vs "adopted")
+    # Group child parent edges by bucket ("birth" vs "adopted" vs "foster")
     child_parent_edges: dict[str, dict[str, list[dict]]] = defaultdict(lambda: defaultdict(list))
     for r in scoped_rels:
         if r.get("type") == "parent":
             ch, par = r.get("child"), r.get("parent")
             if ch in included_pids and par in included_pids:
-                pedi = "adopted" if r.get("parent_kind") in ADOPTIVE_KINDS else "birth"
+                pkind = str(r.get("parent_kind") or "biological").strip().lower()
+                if pkind == "foster":
+                    pedi = "foster"
+                elif pkind in ADOPTIVE_KINDS:
+                    pedi = "adopted"
+                else:
+                    pedi = "birth"
                 child_parent_edges[ch][pedi].append(r)
 
     for ch in sorted(child_parent_edges):
-        for pedi in ("birth", "adopted"):
+        for pedi in ("birth", "adopted", "foster"):
             edges = child_parent_edges[ch].get(pedi, [])
             if not edges:
                 continue
@@ -503,10 +585,12 @@ def _build_families(
                 pars = [e["parent"] for e in grp]
                 husb, wife = _assign_roles(pars[0], pars[1] if len(pars) > 1 else None)
                 # Legal father + biological mother edge pair still forms an adoptive/legal FAM unit
-                bucket = "birth" if pedi == "birth" else "adopted"
+                bucket = pedi
                 fam = _get_or_create_fam(husb, wife, bucket)
-                if (ch, pedi) not in fam["children"]:
-                    fam["children"].append((ch, pedi))
+                grp_statuses = [str(e.get("status") or "").strip().lower() for e in grp if e.get("status")]
+                uncertain_tag = next((s for s in grp_statuses if s in {"candidate", "disputed", "provisional_identity"}), "")
+                if (ch, pedi, uncertain_tag) not in fam["children"]:
+                    fam["children"].append((ch, pedi, uncertain_tag))
                 for e in grp:
                     for sid in (e.get("sources") or []):
                         if sid and sid not in fam["sources"]:
@@ -562,7 +646,7 @@ def _build_families(
                     target_fam["marr_events"].append({"date": dt, "place": pl, "sources": list(dict.fromkeys(sids))})
 
     # Assign stable xrefs @F1@, @F2@, ...
-    famc_by_pid: dict[str, list[tuple[str, str]]] = defaultdict(list)
+    famc_by_pid: dict[str, list[tuple[str, str, str]]] = defaultdict(list)
     fams_by_pid: dict[str, list[str]] = defaultdict(list)
     for idx, fam in enumerate(fams_list, 1):
         xref = f"@F{idx}@"
@@ -571,8 +655,8 @@ def _build_families(
             fams_by_pid[fam["husb"]].append(xref)
         if fam["wife"]:
             fams_by_pid[fam["wife"]].append(xref)
-        for ch, pedi in fam["children"]:
-            famc_by_pid[ch].append((xref, pedi))
+        for ch, pedi, unc in fam["children"]:
+            famc_by_pid[ch].append((xref, pedi, unc))
 
     return fams_list, famc_by_pid, fams_by_pid
 
@@ -611,44 +695,25 @@ def export_gedcom(
 
     sorted_pids = sorted(included_pids)
     indi_xref: dict[str, str] = {pid: f"@I{idx}@" for idx, pid in enumerate(sorted_pids, 1)}
-    # Determine living status using archive cutoff; undated people with no clearly historical descendants
-    # are conservatively treated as potentially living when --no-living is enabled.
-    children_of_map: dict[str, list[str]] = defaultdict(list)
-    for r in scoped_rels:
-        if r.get("type") == "parent" and r.get("parent") and r.get("child"):
-            children_of_map[str(r["parent"])].append(str(r["child"]))
-
-    def _has_historical_descendant(pid: str) -> bool:
-        seen: set[str] = {pid}
-        stack = list(children_of_map.get(pid, ()))
-        while stack:
-            cur = stack.pop()
-            if cur in seen or cur not in people:
-                continue
-            seen.add(cur)
-            if not is_living_person(people[cur], assume_undated_living=True):
-                return True
-            stack.extend(children_of_map.get(cur, ()))
-        return False
-
+    # Determine living status conservatively using archive cutoff; undated people without
+    # proof of death are treated as potentially living when --no-living is enabled.
+    # Never infer an ancestor is dead merely because a descendant died (parents can outlive children).
     living_map: dict[str, bool] = {}
     for pid in sorted_pids:
         if not no_living:
             living_map[pid] = False
         else:
-            liv = is_living_person(people[pid], assume_undated_living=True)
-            if liv and people[pid].get("living") is not True and not people[pid].get("events") and _has_historical_descendant(pid):
-                liv = False
-            living_map[pid] = liv
+            living_map[pid] = is_living_person(people[pid], assume_undated_living=True)
 
-    redacted_living_names: list[str] = sorted(
-        {
-            str(people[pid].get("name") or "").strip()
-            for pid, is_liv in living_map.items()
-            if is_liv and str(people[pid].get("name") or "").strip()
-        },
-        key=len,
-        reverse=True,
+    # Collect living name variants across the ENTIRE archive (not just included_pids) so deceased
+    # notes/sources never leak names of living relatives outside --bio-only scope.
+    redacted_living_names: list[str] = (
+        _collect_living_name_variants(
+            list(people.values()),
+            lambda p: living_map.get(str(p.get("id") or ""), is_living_person(p, assume_undated_living=True)),
+        )
+        if no_living
+        else []
     )
 
     # Collect actually referenced sources (omitting sources solely on redacted living individuals)
@@ -740,6 +805,9 @@ def export_gedcom(
                 dt = format_gedcom_date(ev.get("date"))
                 pl = re.sub(r"\s+", " ", str(ev.get("place") or "")).strip()
                 desc = re.sub(r"\s+", " ", str(ev.get("description") or ev.get("value") or "")).strip()
+                if no_living and redacted_living_names:
+                    pl = _redact_living_text(pl, redacted_living_names)
+                    desc = _redact_living_text(desc, redacted_living_names)
                 if gtag == "OCCU":
                     _emit_tag(lines, 1, "OCCU", desc or None, fmt)
                 else:
@@ -765,11 +833,15 @@ def export_gedcom(
                 lines.append(f"1 SOUR {sour_xref[sid]}")
 
             if p.get("summary"):
-                _emit_tag(lines, 1, "NOTE", str(p["summary"]), fmt)
+                sum_txt = _redact_living_text(str(p["summary"]), redacted_living_names) if no_living else str(p["summary"])
+                _emit_tag(lines, 1, "NOTE", sum_txt, fmt)
 
-        for fxref, pedi in famc_by_pid.get(pid, []):
+        for fxref, pedi, uncertain_tag in famc_by_pid.get(pid, []):
             lines.append(f"1 FAMC {fxref}")
-            lines.append(f"2 PEDI {pedi}")
+            pedi_val = pedi.upper() if fmt == "7.0" else pedi.lower()
+            lines.append(f"2 PEDI {pedi_val}")
+            if uncertain_tag:
+                lines.append(f"2 NOTE [Epistemic status: {uncertain_tag}]")
         for fxref in fams_by_pid.get(pid, []):
             lines.append(f"1 FAMS {fxref}")
 
@@ -780,7 +852,7 @@ def export_gedcom(
             lines.append(f"1 HUSB {indi_xref[fam['husb']]}")
         if fam["wife"]:
             lines.append(f"1 WIFE {indi_xref[fam['wife']]}")
-        for ch, _pedi in fam["children"]:
+        for ch, _pedi, _unc in fam["children"]:
             lines.append(f"1 CHIL {indi_xref[ch]}")
 
         h_liv = fam["husb"] and living_map.get(fam["husb"], False)
@@ -793,7 +865,8 @@ def export_gedcom(
                 if mev["date"]:
                     _emit_tag(lines, 2, "DATE", mev["date"], fmt)
                 if mev["place"]:
-                    _emit_tag(lines, 2, "PLAC", mev["place"], fmt)
+                    m_pl = _redact_living_text(str(mev["place"]), redacted_living_names) if no_living else str(mev["place"])
+                    _emit_tag(lines, 2, "PLAC", m_pl, fmt)
                 for sid in mev["sources"]:
                     if sid in sour_xref:
                         lines.append(f"2 SOUR {sour_xref[sid]}")
@@ -801,7 +874,8 @@ def export_gedcom(
                 if sid in sour_xref:
                     lines.append(f"1 SOUR {sour_xref[sid]}")
             for nt in fam["notes"]:
-                _emit_tag(lines, 1, "NOTE", nt, fmt)
+                nt_out = _redact_living_text(str(nt), redacted_living_names) if no_living else str(nt)
+                _emit_tag(lines, 1, "NOTE", nt_out, fmt)
 
     # Emit SOUR records (redact living individuals' names from shared source metadata when --no-living is set)
     for sid in sorted_sids:
@@ -812,9 +886,11 @@ def export_gedcom(
             val = _redact_living_text(str(src["title"]), redacted_living_names) if no_living else str(src["title"])
             _emit_tag(lines, 1, "TITL", val, fmt)
         if src.get("repository"):
-            _emit_tag(lines, 1, "AUTH", str(src["repository"]), fmt)
+            auth_val = _redact_living_text(str(src["repository"]), redacted_living_names) if no_living else str(src["repository"])
+            _emit_tag(lines, 1, "AUTH", auth_val, fmt)
         if src.get("publisher"):
-            _emit_tag(lines, 1, "PUBL", str(src["publisher"]), fmt)
+            publ_val = _redact_living_text(str(src["publisher"]), redacted_living_names) if no_living else str(src["publisher"])
+            _emit_tag(lines, 1, "PUBL", publ_val, fmt)
         cit_parts = [str(src[k]).strip() for k in ("citation", "url") if src.get(k)]
         if cit_parts:
             cit_text = " | ".join(cit_parts)

@@ -480,15 +480,32 @@ def split_contribution(
 # --- neutral packets and queue ----------------------------------------------
 
 def author_providers(delta: Delta, directory: Path | str) -> set[str]:
-    """Providers that may have written the proposal. A verifier must be none of them."""
+    """Providers that authored the proposal. Respects explicit author precedence while catching joint authorship.
+
+    If `delta["author"]` names one or more providers (e.g. "Claude Sonnet" or "Claude and Gemini"),
+    return all providers named in `delta["author"]` without letting a `codex-*` coordinator folder
+    falsely contaminate the set. Otherwise fall back to `detect_author_provider` / hint tokens.
+    """
     name = Path(directory).name
-    found = {integrity.detect_author_provider(delta, name)}
+    explicit_author = str(delta.get("author") or "").strip().lower()
+    if explicit_author:
+        toks = set(re.split(r"[^a-z]+", explicit_author))
+        explicit_hits = {p for t, p in _LANE_TOKENS.items() if t in toks}
+        explicit_hits.update(p for p in ("codex", "claude", "gemini", "opencode") if p in toks)
+        p_single = integrity.detect_provider(explicit_author)
+        if p_single:
+            explicit_hits.add(str(p_single))
+        if explicit_hits:
+            return {str(p) for p in explicit_hits}
+    primary = integrity.detect_author_provider(delta, name)
+    if primary:
+        return {str(primary)}
+    found: set[str] = set()
     hint = integrity.author_provider_hint(delta, name).lower()
     tokens = set(re.split(r"[^a-z]+", hint))
     found.update(p for t, p in _LANE_TOKENS.items() if t in tokens)
     found.update(p for p in ("codex", "claude", "gemini", "opencode") if p in tokens)
-    found.discard(None)
-    return {str(p) for p in found}
+    return {str(p) for p in found if p}
 
 
 def route_verifier(modality: str, avoid: set[str]) -> str:

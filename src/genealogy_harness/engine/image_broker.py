@@ -32,12 +32,13 @@ from typing import Any
 from genealogy_harness.config import resolve_archive_root
 from genealogy_harness.filelock import exclusive_lock
 
-VALID_EVIDENCE_LEVELS = ("unread", "unreadable", "sheet_triage", "full_read")
+VALID_EVIDENCE_LEVELS = ("unread", "unreadable", "sheet_triage", "crop_read", "full_read")
 EVIDENCE_RANK = {
     "unread": 0,
     "unreadable": 1,
     "sheet_triage": 2,
-    "full_read": 3,
+    "crop_read": 3,
+    "full_read": 4,
 }
 
 DEFAULT_MAX_FULL_IMAGES = 12
@@ -637,10 +638,13 @@ def deliver_frame(
 
         if is_crop:
             budget["crops_used"] = int(budget["crops_used"]) + 1
+            if rec.get("evidence_level") not in {"full_read", "unreadable"}:
+                rec["evidence_level"] = "crop_read"
         else:
             budget["full_images_used"] = int(budget["full_images_used"]) + 1
+            if rec.get("evidence_level") != "unreadable":
+                rec["evidence_level"] = "full_read"
         budget["delivered_bytes_used"] = int(budget["delivered_bytes_used"]) + size_bytes
-        rec["evidence_level"] = "full_read"
 
         delivery_rec = {
             "frame_id": frame_id,
@@ -658,7 +662,7 @@ def deliver_frame(
         out_res: dict[str, Any] = {
             "run_id": run_id,
             "frame_id": frame_id,
-            "evidence_level": "full_read",
+            "evidence_level": str(rec.get("evidence_level") or ("crop_read" if is_crop else "full_read")),
             "delivered_path": str(out_path),
             "bytes": size_bytes,
             **_budget_telemetry(budget),

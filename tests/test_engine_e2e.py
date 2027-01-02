@@ -215,16 +215,20 @@ class TestEndToEndSyntheticWorkflow(unittest.TestCase):
                 cli.main(["build-site", "--archive", str(archive), "--out", str(redacted_dir), "--redact-living"]),
                 0,
             )
+            redacted_raw = (redacted_dir / "data.js").read_text(encoding="utf-8")
+            self.assertNotIn("jordanVance", redacted_raw)
+            self.assertNotIn("Jordan Vance", redacted_raw)
             redacted_data = json.loads(
-                (redacted_dir / "data.js").read_text(encoding="utf-8")
+                redacted_raw
                 .removeprefix("window.FAMILY_DATA = ")
                 .removesuffix(";\n")
             )
             self.assertEqual(redacted_data["stats"]["people"], 5)
             self.assertTrue(redacted_data["living_redacted"])
-            jordan_pub = next(p for p in redacted_data["people"] if p["id"] == "jordanVance")
-            self.assertEqual(jordan_pub["name"], "Living")
-            self.assertEqual(jordan_pub["events"], [])
+            living_pubs = [p for p in redacted_data["people"] if p.get("living") is True]
+            self.assertTrue(living_pubs)
+            self.assertTrue(all(str(p["id"]).startswith("living-") for p in living_pubs))
+            self.assertTrue(all(p["name"] == "Living" and p["events"] == [] for p in living_pubs))
 
             # 5. Export GEDCOM 7.0 with living redaction (including inside shared SOUR notes!)
             ged_out = tmp_path / "exported.ged"

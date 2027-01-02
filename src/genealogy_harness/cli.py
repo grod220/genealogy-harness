@@ -46,6 +46,11 @@ ENGINE_COMMANDS: dict[str, tuple[str, str]] = {
     "image-broker": ("image_broker.py", "Bounded per-job image delivery broker and per-frame evidence ledger"),
     "blind-stage": ("blind_stage.py", "Stage neutral-named, metadata-stripped copies of scans for blind second readings"),
     "wave-close": ("wave_ops.py", "Idempotent single-call wave closeout (acquire, stage, portal usage, lease release)"),
+    "harvester": ("browser_shot_harvester.py", "Background screenshot mirror & eviction recovery for long browser sweeps"),
+    "claim-verifier": ("claim_verifier.py", "Compile neutral verification packets and route blind second readings"),
+    "intervals": ("interval_ledger.py", "Inspect canonical searched/remaining year and frame intervals"),
+    "route": ("route_compiler.py", "Compile ranked archival research routes for a target person"),
+    "ops-status": ("ops_status.py", "Inspect or serve the local read-only operations status monitor"),
     "blackboard": ("blackboard.py", "Manage local multi-agent leases and negative-band broadcasts"),
     "brief": ("brief_compiler.py", "Compile a bounded, token-budgeted dossier for one ancestor"),
     "variants": ("query_variants.py", "Generate historical spelling and OCR query variants"),
@@ -63,8 +68,10 @@ _DELEGATABLE_ENGINE_MODULES = frozenset({
     "blackboard.py",
     "blind_stage.py",
     "brief_compiler.py",
+    "browser_shot_harvester.py",
     "check_contribution.py",
     "checkpoint.py",
+    "claim_verifier.py",
     "collection_updates.py",
     "disambiguate.py",
     "epistemic.py",
@@ -74,15 +81,21 @@ _DELEGATABLE_ENGINE_MODULES = frozenset({
     "htr_search.py",
     "hypotheses.py",
     "image_broker.py",
+    "interval_ledger.py",
     "open_archives.py",
+    "ops_status.py",
     "portal_status.py",
     "private_evidence.py",
     "query_variants.py",
+    "rolling_scheduler.py",
+    "route_compiler.py",
     "scan_tools.py",
     "search_log.py",
+    "session_guard.py",
     "site_build_lock.py",
     "sub_budget.py",
     "task_claim.py",
+    "town_indexer.py",
     "tree_audit.py",
     "tree_patch.py",
     "wave_ops.py",
@@ -128,14 +141,15 @@ def _extract_archive_flag(argv: list[str]) -> tuple[str | None, list[str]]:
 
 def _run_engine_script(script_name: str, extra_args: list[str], archive: str | None) -> int:
     root = resolve_archive_root(archive)
-    script = ENGINE_DIR / script_name
+    mod_name = f"genealogy_harness.engine.{Path(script_name).stem}"
     env = dict(os.environ)
     env["GENEALOGY_ARCHIVE_DIR"] = str(root)
+    env["PYTHONSAFEPATH"] = "1"
     src_root = str(Path(__file__).resolve().parents[1])
     eng_path = str(ENGINE_DIR)
     existing_pp = env.get("PYTHONPATH", "")
     env["PYTHONPATH"] = os.pathsep.join(p for p in (src_root, eng_path, existing_pp) if p)
-    proc = subprocess.run([sys.executable, str(script), *extra_args], cwd=root, env=env)
+    proc = subprocess.run([sys.executable, "-m", mod_name, *extra_args], cwd=root, env=env)
     return proc.returncode
 
 
@@ -244,8 +258,26 @@ def _init_git_repo(target: Path) -> bool:
 
 def _cmd_init(args: argparse.Namespace) -> int:
     target = Path(args.path).expanduser().resolve()
-    if (target / ARCHIVE_CONFIG_FILENAME).exists() and not args.force:
-        sys.stderr.write(f"Archive already initialized at {target} (pass --force to overwrite scaffold files).\n")
+    existing_canonical = [
+        rel
+        for rel in (
+            ARCHIVE_CONFIG_FILENAME,
+            "family/tree.json",
+            "family/sources.json",
+            "project/search-coverage.json",
+            "project/hypotheses.json",
+            "project/disambiguation.json",
+            "project/frontier-ceilings.json",
+            "project/research-leads.md",
+            "AGENTS.md",
+        )
+        if (target / rel).exists()
+    ]
+    if existing_canonical and not args.force:
+        sys.stderr.write(
+            f"Archive already has existing files at {target} ({', '.join(existing_canonical)}); "
+            "pass --force to back up and overwrite.\n"
+        )
         return 1
 
     # Validate external intake files BEFORE creating scaffold directories (avoid half-built directories on error)
@@ -270,6 +302,20 @@ def _cmd_init(args: argparse.Namespace) -> int:
         for rel in ("family", "project", "notes", "documents/contributions", "research/contributions", ".ledger/local"):
             (target / rel).mkdir(parents=True, exist_ok=True)
 
+        # Back up any existing canonical files before --force replacement
+        if existing_canonical and args.force:
+            from datetime import datetime, timezone
+            import uuid
+
+            stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ") + "-" + uuid.uuid4().hex[:6]
+            backup_dir = target / ".ledger/local/backups" / f"init-{stamp}"
+            for rel in existing_canonical:
+                src_f = target / rel
+                if src_f.is_file():
+                    dst_f = backup_dir / rel
+                    dst_f.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(src_f, dst_f)
+
         notes_rel: str | None = None
         if notes_path is not None:
             dest_notes = target / "notes" / notes_path.name
@@ -281,7 +327,7 @@ def _cmd_init(args: argparse.Namespace) -> int:
                 gedcom_path,
                 target,
                 root_name=args.root_name,
-                force=True,
+                force=bool(args.force) or not (target / "family/tree.json").exists(),
             )
             root_id = ged_info["root"]
             focal_name = ged_info["root_name"]
@@ -497,6 +543,8 @@ def _format_engine_epilog() -> str:
     for name in sorted(ENGINE_COMMANDS):
         lines.append(f"  {name:<15} {ENGINE_COMMANDS[name][1]}")
     lines.append(f"  {'stage':<15} Deterministically stage a contribution (report.md + proposed-delta.json) and validate")
+    lines.append(f"  {'occ-drain':<15} Atomically drain verified conflict-free OCC singletons on main")
+    lines.append(f"  {'mcp-serve':<15} Run the read-only stdio MCP server for local archive queries")
     lines.append(f"  {'telemetry':<15} Timestamped per-turn multi-provider token burn telemetry (`telemetry burn`)")
     return "\n".join(lines)
 
@@ -517,6 +565,20 @@ def main(argv: list[str] | None = None) -> int:
         if archive_global:
             rest = ["--archive", archive_global, *rest]
         return _wave_ops.main_stage(rest)
+    if cleaned_argv and cleaned_argv[0] == "occ-drain":
+        from .engine import wave_ops as _wave_ops
+
+        rest = list(cleaned_argv[1:])
+        if archive_global:
+            rest = ["--archive", archive_global, *rest]
+        return _wave_ops.main_occ_drain(rest)
+    if cleaned_argv and cleaned_argv[0] == "mcp-serve":
+        from . import mcp_server as _mcp_server
+
+        rest = list(cleaned_argv[1:])
+        if archive_global:
+            rest = ["--archive", archive_global, *rest]
+        return _mcp_server.main(rest)
     if cleaned_argv and cleaned_argv[0] == "telemetry":
         from .telemetry import burn as _telemetry_burn
 

@@ -277,11 +277,20 @@ def preverify_lint(patch: dict, root: Path | None = None, *, delta_name: str = "
     if manifest_path.is_file() and existing_by_path:
         try:
             mdata = json.loads(manifest_path.read_text(encoding="utf-8"))
-            files_map = mdata.get("files") if isinstance(mdata, dict) else None
-            if isinstance(files_map, dict):
-                for rel_path, meta in files_map.items():
+            files_raw = mdata.get("files") if isinstance(mdata, dict) else None
+            if isinstance(files_raw, dict):
+                for rel_path, meta in files_raw.items():
                     if not isinstance(meta, dict):
                         continue
+                    sha = str(meta.get("sha256") or "").strip().lower()
+                    sid = existing_by_path.get(rel_path)
+                    if sha and sid and sha not in existing_sha_to_sid:
+                        existing_sha_to_sid[sha] = sid
+            elif isinstance(files_raw, list):
+                for meta in files_raw:
+                    if not isinstance(meta, dict):
+                        continue
+                    rel_path = str(meta.get("path") or meta.get("rel_path") or meta.get("file") or "").strip()
                     sha = str(meta.get("sha256") or "").strip().lower()
                     sid = existing_by_path.get(rel_path)
                     if sha and sid and sha not in existing_sha_to_sid:
@@ -325,6 +334,21 @@ def preverify_lint(patch: dict, root: Path | None = None, *, delta_name: str = "
             )
 
     # 3. Over-graded relationship claims supported solely by secondary_compiled / member_tree sources (blocking)
+    existing_rels_by_key: dict[tuple, dict] = {}
+    tree_path_pre = scan_root / "family/tree.json"
+    if tree_path_pre.is_file():
+        try:
+            _pre_tree = json.loads(tree_path_pre.read_text(encoding="utf-8"))
+            for _er in (_pre_tree.get("relationships") or []):
+                if not isinstance(_er, dict):
+                    continue
+                if _er.get("type") == "parent":
+                    existing_rels_by_key[("parent", _er.get("parent"), _er.get("child"))] = _er
+                else:
+                    existing_rels_by_key[(_er.get("type"), *sorted((str(_er.get("person1") or ""), str(_er.get("person2") or ""))))] = _er
+        except (OSError, ValueError):
+            pass
+
     for op_name in ("add_relationships", "update_relationships"):
         for idx, rel in enumerate(patch.get(op_name) or []):
             if not isinstance(rel, dict):
@@ -332,42 +356,59 @@ def preverify_lint(patch: dict, root: Path | None = None, *, delta_name: str = "
             status = str(rel.get("status") or "").strip().lower()
             if status not in {"documented", "verified"}:
                 continue
-            sids = [
+            raw_sids: list[str] = [
                 str(s).strip()
                 for s in (list(rel.get("sources") or []) + list(rel.get("add_sources") or []))
                 if s
             ]
-            if not sids:
-                continue
-            grades: list[str] = []
-            for sid in sids:
-                sobj = patch_sources.get(sid) or sources_by_id.get(sid)
-                if isinstance(sobj, dict):
-                    g = str(sobj.get("source_grade") or "").strip().lower()
-                    if g:
-                        grades.append(g)
-            if grades and len(grades) == len(sids) and all(g in _SECONDARY_ONLY_GRADES for g in grades):
-                issues.append(
-                    f"{delta_name}: {op_name}[{idx}] grades relationship '{status}' using only "
-                    f"secondary_compiled/member_tree source(s) ({', '.join(sids)}); downgrade to 'candidate'/'likely' "
-                    f"or cite a primary_original / primary_derivative source"
-                )
-            uncertain_hits = _record_uncertain_tokens(rel) + find_uncertain_tokens(rel.get("notes"))
-            for sid in sids:
-                sobj = patch_sources.get(sid) or sources_by_id.get(sid)
-                if isinstance(sobj, dict):
-                    uncertain_hits.extend(_record_uncertain_tokens(sobj))
-            if uncertain_hits:
-                uniq = ", ".join(dict.fromkeys(uncertain_hits))
-                issues.append(
-                    f"{delta_name}: {op_name}[{idx}] grades relationship '{status}' while supporting "
-                    f"transcription/quote still contains unresolved uncertainty marker(s) ({uniq}); "
-                    "resolve the reading first or downgrade to 'likely'/'candidate'"
-                )
-            # FRIC-575: Distinguish "entry names parent X" from "X is existing tree person Y".
+            if rel.get("source"):
+                raw_sids.append(str(rel["source"]).strip())
+            if op_name == "update_relationships":
+                rt = rel.get("type", "parent")
+                rkey = ("parent", rel.get("parent"), rel.get("child")) if rt == "parent" else (rt, *sorted((str(rel.get("person1") or ""), str(rel.get("person2") or ""))))
+                ex_rel = existing_rels_by_key.get(rkey)
+                if ex_rel:
+                    for s in (ex_rel.get("sources") or []):
+                        if s:
+                            raw_sids.append(str(s).strip())
+                    if ex_rel.get("source"):
+                        raw_sids.append(str(ex_rel["source"]).strip())
+            sids = list(dict.fromkeys(s for s in raw_sids if s))
+            if sids:
+                grades: list[str] = []
+                for sid in sids:
+                    sobj = patch_sources.get(sid) or sources_by_id.get(sid)
+                    if isinstance(sobj, dict):
+                        g = str(sobj.get("source_grade") or "").strip().lower()
+                        if g:
+                            grades.append(g)
+                if grades and len(grades) == len(sids) and all(g in _SECONDARY_ONLY_GRADES for g in grades):
+                    issues.append(
+                        f"{delta_name}: {op_name}[{idx}] grades relationship '{status}' using only "
+                        f"secondary_compiled/member_tree source(s) ({', '.join(sids)}); downgrade to 'candidate'/'likely' "
+                        f"or cite a primary_original / primary_derivative source"
+                    )
+                uncertain_hits = _record_uncertain_tokens(rel) + find_uncertain_tokens(rel.get("notes"))
+                for sid in sids:
+                    sobj = patch_sources.get(sid) or sources_by_id.get(sid)
+                    if isinstance(sobj, dict):
+                        uncertain_hits.extend(_record_uncertain_tokens(sobj))
+                if uncertain_hits:
+                    uniq = ", ".join(dict.fromkeys(uncertain_hits))
+                    issues.append(
+                        f"{delta_name}: {op_name}[{idx}] grades relationship '{status}' while supporting "
+                        f"transcription/quote still contains unresolved uncertainty marker(s) ({uniq}); "
+                        "resolve the reading first or downgrade to 'likely'/'candidate'"
+                    )
+            # FRIC-575: Distinguish "entry names parent X" from "X is existing tree person Y" (runs even when no new sources are added).
             if str(rel.get("type") or "parent").strip().lower() == "parent":
                 id_basis = str(rel.get("identity_basis") or "").strip().lower()
-                if id_basis in {"inferred_same_person", "unlinked_name"}:
+                if id_basis and id_basis not in {"direct_match", "inferred_same_person", "unlinked_name"}:
+                    issues.append(
+                        f"{delta_name}: {op_name}[{idx}] has invalid identity_basis='{id_basis}'; "
+                        "must be one of direct_match, inferred_same_person, unlinked_name"
+                    )
+                elif id_basis in {"inferred_same_person", "unlinked_name"}:
                     issues.append(
                         f"{delta_name}: {op_name}[{idx}] grades parent edge '{status}' with "
                         f"identity_basis='{id_basis}'; naming a parent in one entry does not by itself "
@@ -392,7 +433,7 @@ def preverify_lint(patch: dict, root: Path | None = None, *, delta_name: str = "
                         par_name = _existing_people_cache.get(par_id, "")
                         if par_name:
                             par_toks = [
-                                t for t in re.findall(r"[a-z]{3,}", par_name.lower())
+                                t for t in re.findall(r"[^\W\d_]{3,}", par_name.lower())
                                 if t not in {"mrs", "sir", "von", "van", "der", "den", "del", "the", "and"}
                             ]
                             if len(par_toks) >= 2:

@@ -262,8 +262,10 @@ def schema_reference() -> dict:
             "remove_relationships",
             "merge_people",
             "add_coverage",
+            "update_coverage",
             "add_disambiguations",
             "add_hypotheses",
+            "update_hypotheses",
             "add_ceilings",
             "add_leads",
             "close_leads",
@@ -331,6 +333,11 @@ def schema_reference() -> dict:
         },
         "add_hypotheses": {
             "defaults": {"id": "auto -> HYP-NNN", "updated_date": "today (ISO)"},
+            "valid_statuses": sorted(HYP_VALID_STATUSES),
+        },
+        "update_hypotheses": {
+            "required": ["id"],
+            "optional": sorted(integrity.UPDATE_KEYS["update_hypotheses"] - {"id"}),
             "valid_statuses": sorted(HYP_VALID_STATUSES),
         },
         "add_ceilings": {
@@ -532,8 +539,8 @@ def _merge_duplicate_relationship(existing: dict, incoming: dict) -> dict:
                 sources.append(sid)
     if sources or "sources" in merged:
         merged["sources"] = sources
-    # Preserve parent_kind / basis if absent on primary
-    for field in ("parent_kind", "basis"):
+    # Preserve parent_kind / basis / identity_basis if absent on primary
+    for field in ("parent_kind", "basis", "identity_basis"):
         if not merged.get(field) and secondary.get(field):
             merged[field] = secondary[field]
     # Preserve distinct proof notes
@@ -571,22 +578,60 @@ def merge_person_records(tree: dict, keep_id: str, drop_id: str, note: str = "")
         if sid not in sources:
             sources.append(sid)
 
-    # Merge non-duplicate events (dedup by type + date + source)
+    # Merge non-duplicate events (dedup by full content signature so distinct places/notes aren't dropped)
     keep_events = keep.setdefault("events", [])
-    existing_ev = {(e.get("type"), e.get("date"), e.get("source")) for e in keep_events}
+
+    def _ev_sig(e: dict) -> tuple:
+        return (
+            str(e.get("type") or "").strip().lower(),
+            str(e.get("date") or "").strip().lower(),
+            str(e.get("place") or "").strip().lower(),
+            str(e.get("source") or "").strip(),
+            tuple(sorted(str(s) for s in (e.get("sources") or []) if s)),
+            str(e.get("status") or "").strip().lower(),
+            str(e.get("basis") or "").strip().lower(),
+            str(e.get("description") or e.get("value") or "").strip().lower(),
+            str(e.get("note") or "").strip().lower(),
+        )
+
+    existing_ev = {_ev_sig(e) for e in keep_events if isinstance(e, dict)}
     events_added = 0
     for ev in drop.get("events", []):
-        sig = (ev.get("type"), ev.get("date"), ev.get("source"))
+        if not isinstance(ev, dict):
+            continue
+        sig = _ev_sig(ev)
         if sig not in existing_ev:
             keep_events.append(ev)
             existing_ev.add(sig)
             events_added += 1
 
+    # Preserve conservative privacy markers & missing scalar attributes from dropped person
+    if drop.get("living") is True:
+        keep["living"] = True
+    elif "living" not in keep and "living" in drop:
+        keep["living"] = drop["living"]
+    if drop.get("birth_date_visibility") == "year":
+        keep["birth_date_visibility"] = "year"
+    if drop.get("family_group") == "immediate" and not keep.get("family_group"):
+        keep["family_group"] = "immediate"
+    for scalar in ("sex", "birth", "death", "branch"):
+        if not keep.get(scalar) and drop.get(scalar):
+            keep[scalar] = drop[scalar]
+    drop_sum = str(drop.get("summary") or "").strip()
+    keep_sum = str(keep.get("summary") or "").strip()
+    if drop_sum and drop_sum not in keep_sum:
+        keep["summary"] = f"{keep_sum}\n{drop_sum}".strip() if keep_sum else drop_sum
+    merge_note = str(note or "").strip()
+    if merge_note:
+        cur_sum = str(keep.get("summary") or "").strip()
+        if merge_note not in cur_sum:
+            keep["summary"] = f"{cur_sum}\n[Merged {drop_id}: {merge_note}]".strip() if cur_sum else f"[Merged {drop_id}: {merge_note}]"
+
     # Repoint and merge duplicate relationships without discarding stronger status or sources
     new_rels: list[dict] = []
     rel_index_by_key: dict[tuple, int] = {}
     repointed = 0
-    for r in tree["relationships"]:
+    for r in tree.setdefault("relationships", []):
         rc = dict(r)
         if rc.get("type") == "parent":
             if rc.get("parent") == drop_id:
@@ -755,12 +800,6 @@ def apply_patch(
     force: bool = False,
 ) -> dict:
     integrity.validate_shape(patch)
-    if not dry_run and not force and proposal_path is not None:
-        receipt_path = Path(proposal_path).resolve().parent / ".integrated.json"
-        if receipt_path.is_file():
-            raise ValueError(
-                f"Contribution already integrated ({receipt_path} exists); pass --force to re-apply."
-            )
     claim = None if dry_run else main_integration_claim(root)
     with ExitStack() as locks:
         if claim:
@@ -773,6 +812,20 @@ def apply_patch(
                 raise ValueError("Integration claim is stale. Refresh its heartbeat before writing to main.")
         if not dry_run:
             locks.enter_context(exclusive_lock(root / "project/.registry-transaction.lock"))
+            if not force:
+                receipt_dirs: list[Path] = []
+                if proposal_path is not None:
+                    receipt_dirs.append(Path(proposal_path).resolve().parent)
+                for md in (mark_dirs or []):
+                    mdp = Path(md).resolve()
+                    if mdp not in receipt_dirs:
+                        receipt_dirs.append(mdp)
+                for rdir in receipt_dirs:
+                    receipt_path = rdir / ".integrated.json"
+                    if receipt_path.is_file():
+                        raise ValueError(
+                            f"Contribution already integrated ({receipt_path} exists); pass --force to re-apply."
+                        )
         return _apply_patch(
             patch,
             root,
@@ -1128,7 +1181,7 @@ def _apply_patch(
 
     # 4. Relationships
     existing_rel_keys = set()
-    for r in tree["relationships"]:
+    for r in tree.setdefault("relationships", []):
         if r.get("type") == "parent":
             existing_rel_keys.add(("parent", r.get("parent"), r.get("child")))
         else:
@@ -1166,6 +1219,24 @@ def _apply_patch(
             r["basis"] = r_basis
         else:
             r.pop("basis", None)
+        if "identity_basis" in r:
+            id_basis_val = str(r["identity_basis"] or "").strip().lower()
+            if id_basis_val and id_basis_val not in {"direct_match", "inferred_same_person", "unlinked_name"}:
+                raise ValueError(
+                    f"Invalid identity_basis '{r['identity_basis']}' on add_relationships "
+                    "(must be one of: direct_match, inferred_same_person, unlinked_name)"
+                )
+            if id_basis_val:
+                r["identity_basis"] = id_basis_val
+            else:
+                r.pop("identity_basis", None)
+        if rt == "parent":
+            eff_id_basis = str(r.get("identity_basis") or "").strip().lower()
+            if r_status in {"documented", "verified"} and eff_id_basis in {"inferred_same_person", "unlinked_name"}:
+                raise ValueError(
+                    f"Parent edge {r['parent']}->{r['child']} cannot be graded '{r_status}' "
+                    f"with identity_basis='{eff_id_basis}' (FRIC-575): downgrade status or provide direct identifying proof."
+                )
         if leg_info:
             summary["legacy_status_mappings"].append({"kind": "relationship", "target": target_label, **leg_info})
         summary["epistemic_warnings"].extend(r_warns)
@@ -1211,6 +1282,17 @@ def _apply_patch(
             matched["parent_kind"] = upd_r["parent_kind"]
         if "sibling_kind" in upd_r:
             matched["sibling_kind"] = upd_r["sibling_kind"]
+        if "identity_basis" in upd_r:
+            id_basis_val = str(upd_r["identity_basis"] or "").strip().lower()
+            if id_basis_val and id_basis_val not in {"direct_match", "inferred_same_person", "unlinked_name"}:
+                raise ValueError(
+                    f"Invalid identity_basis '{upd_r['identity_basis']}' on update_relationships "
+                    "(must be one of: direct_match, inferred_same_person, unlinked_name)"
+                )
+            if id_basis_val:
+                matched["identity_basis"] = id_basis_val
+            else:
+                matched.pop("identity_basis", None)
         if "status" in upd_r or "basis" in upd_r:
             probe = dict(matched)
             if "status" in upd_r:
@@ -1229,6 +1311,14 @@ def _apply_patch(
                 target_label = f"{matched.get('parent')}->{matched.get('child')}" if rt == "parent" else f"{matched.get('person1')}<->{matched.get('person2')}"
                 summary["legacy_status_mappings"].append({"kind": "relationship_update", "target": target_label, **leg_info})
             summary["epistemic_warnings"].extend(r_warns)
+        if matched.get("type") == "parent":
+            eff_status = str(matched.get("status") or "").strip().lower()
+            eff_id_basis = str(matched.get("identity_basis") or "").strip().lower()
+            if eff_status in {"documented", "verified"} and eff_id_basis in {"inferred_same_person", "unlinked_name"}:
+                raise ValueError(
+                    f"Parent edge {matched.get('parent')}->{matched.get('child')} cannot be graded '{eff_status}' "
+                    f"with identity_basis='{eff_id_basis}' (FRIC-575): downgrade status or provide direct identifying proof."
+                )
 
     # 4a2. Remove superseded relationships (e.g., correcting a family-reported parent edge)
     for rem_r in patch.get("remove_relationships", []):
@@ -1261,17 +1351,28 @@ def _apply_patch(
         people_by_id.pop(drop_id, None)
         summary["merged_people"].append(f"{drop_id}->{keep_id}")
 
-    # 5. Pre-flight DAG & chronological audit on candidate tree BEFORE touching disk!
+    # 4c. Post-merge FRIC-575 invariant check across the final candidate relationships
+    for r in tree["relationships"]:
+        if r.get("type") == "parent":
+            eff_st = str(r.get("status") or "").strip().lower()
+            eff_ib = str(r.get("identity_basis") or "").strip().lower()
+            if eff_st in {"documented", "verified"} and eff_ib in {"inferred_same_person", "unlinked_name"}:
+                raise ValueError(
+                    f"Parent edge {r.get('parent')}->{r.get('child')} cannot be graded '{eff_st}' "
+                    f"with identity_basis='{eff_ib}' after merge/update (FRIC-575)."
+                )
+
+    # 5. Pre-flight DAG & chronological audit on candidate tree + candidate sources BEFORE touching disk!
     today = date.today().isoformat()
     tree["updated"] = today
     sdata["updated"] = today
-    with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False, encoding="utf-8") as tf:
-        json.dump(tree, tf, ensure_ascii=False)
-        tmp_tree = Path(tf.name)
-    try:
+    with tempfile.TemporaryDirectory() as tmp_audit_dir:
+        tmp_dir_p = Path(tmp_audit_dir)
+        tmp_tree = tmp_dir_p / "tree.json"
+        tmp_sources = tmp_dir_p / "sources.json"
+        tmp_tree.write_text(json.dumps(tree, ensure_ascii=False), encoding="utf-8")
+        tmp_sources.write_text(json.dumps(sdata, ensure_ascii=False), encoding="utf-8")
         audit = audit_tree(tmp_tree, archive_root=root)
-    finally:
-        tmp_tree.unlink(missing_ok=True)
 
     summary["audit"] = {
         "people": audit["people_count"],
@@ -1489,7 +1590,7 @@ def _apply_patch(
             staged_dis = None
 
     staged_hyp = None
-    if patch.get("add_hypotheses") or (merged_id_map and hyp_path.is_file()):
+    if patch.get("add_hypotheses") or patch.get("update_hypotheses") or (merged_id_map and hyp_path.is_file()):
         staged_hyp = load_hyp(hyp_path)
         for raw_h in patch.get("add_hypotheses", []):
             h = dict(raw_h)
@@ -1501,11 +1602,32 @@ def _apply_patch(
             h["contradicting_sources"] = [resolve_source(s) for s in h.get("contradicting_sources", [])]
             integrity.check_refs(h, None, source_ids)
             if any(old["id"] == h["id"] for old in staged_hyp["hypotheses"]):
-                raise ValueError(f"Duplicate hypothesis ID: {h['id']}")
+                raise ValueError(f"Duplicate hypothesis ID: {h['id']} (use update_hypotheses to modify existing hypotheses)")
             h.setdefault("updated_date", today)
-            staged_hyp["hypotheses"] = [x for x in staged_hyp["hypotheses"] if x["id"] != h["id"]] + [h]
+            staged_hyp["hypotheses"].append(h)
             summary["added_hypotheses"].append(h["id"])
-        hyp_changed = bool(patch.get("add_hypotheses"))
+        for upd_h in patch.get("update_hypotheses", []):
+            hid = str(upd_h.get("id") or "").strip()
+            matched_h = next((x for x in staged_hyp["hypotheses"] if x.get("id") == hid), None)
+            if matched_h is None:
+                raise ValueError(f"Unknown hypothesis ID in update_hypotheses: {hid}")
+            for field in ("status", "summary", "notes", "statement", "resolution"):
+                if field in upd_h:
+                    matched_h[field] = upd_h[field]
+            for list_field in ("supporting_sources", "contradicting_sources"):
+                if list_field in upd_h:
+                    matched_h[list_field] = [resolve_source(s) for s in upd_h[list_field]]
+                add_key = f"add_{list_field}"
+                if add_key in upd_h:
+                    cur_list = matched_h.setdefault(list_field, [])
+                    for s in upd_h[add_key]:
+                        rs = resolve_source(s)
+                        if rs not in cur_list:
+                            cur_list.append(rs)
+            integrity.check_refs(matched_h, None, source_ids)
+            matched_h["updated_date"] = str(upd_h.get("updated_date") or today)
+            summary.setdefault("updated_hypotheses", []).append(hid)
+        hyp_changed = bool(patch.get("add_hypotheses") or patch.get("update_hypotheses"))
         if merged_id_map:
             for h in staged_hyp["hypotheses"]:
                 new_pids = []

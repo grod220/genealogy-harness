@@ -51,7 +51,7 @@ _FRAME_RANGE_RE = re.compile(
     re.IGNORECASE,
 )
 
-FULL_READ_STATUSES = {"exhausted_negative", "positive", "complete"}
+FULL_READ_STATUSES = {"exhausted_negative", "exhausted_with_hits", "positive", "complete"}
 NEGATIVE_CLOSURE_STATUSES = {"exhausted_negative", "gap_confirmed", "access_blocked"}
 
 
@@ -122,7 +122,13 @@ def parse_year_intervals(text: str) -> list[Interval]:
     """Extract normalized closed `(start_year, end_year)` intervals from free text or `years` fields."""
     if not text:
         return []
-    s = str(text)
+    # Normalize ISO timestamps/dates (YYYY-MM-DDTHH:MM:SS, YYYY-MM-DD, and bare YYYY-MM with 01-12 month)
+    # to YYYY before range parsing so dates like '1823-11-24', '1823-11-24T00:00:00', or '1823-11'
+    # are never misparsed by _YEAR_RANGE_2_RE as 1823-1911.
+    s = re.sub(r"\b(\d{4})-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01])(?:[T ]\d{2}:\d{2}(?::\d{2})?(?:Z|[+-]\d{2}:?\d{2})?)?\b", r"\1", str(text))
+    # Only normalize YYYY-MM when the 2-digit month is strictly smaller than the last two digits of YYYY
+    # (which can never be a valid same-century forward range) OR has leading zero '01'-'09'.
+    s = re.sub(r"\b(\d{4})-(?:0[1-9]|1[0-2])\b(?!\s*[-–—/]\s*\d)", lambda m: m.group(1) if (m.group(0).split("-")[1].startswith("0") or int(m.group(0).split("-")[1]) < int(m.group(1)[2:])) else m.group(0), s)
     found: list[Interval] = []
     used_spans: list[tuple[int, int]] = []
     for m in _YEAR_RANGE_4_RE.finditer(s):
@@ -227,7 +233,7 @@ def canonical_volume_id(raw_id: str = "", *, repo: str = "", series: str = "", s
 _CLASS_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ("baptism_birth", re.compile(r"\b(?:tauf\w*|bapt\w*|birth\w*|nati|nacim\w*|christen\w*|geburt\w*)\b", re.IGNORECASE)),
     ("marriage", re.compile(r"\b(?:trau\w*|heirat\w*|marr\w*|matrimon\w*|kopul\w*|copul\w*|bann\w*|ehe(?:buch|register|vertrag|verträge|vertraege|schliess\w*|schließ\w*)?)\b", re.IGNORECASE)),
-    ("death_burial", re.compile(r"\b(?:bestatt\w*|begräb\w*|begrab\w*|beerdig\w*|sterb\w*|burial\w*|death\w*|mort\w*|defunt\w*|tote\w*|tod(?:es)?\w*)\b", re.IGNORECASE)),
+    ("death_burial", re.compile(r"\b(?:bestatt\w*|begräb\w*|begrab\w*|beerdig\w*|sterb\w*|burial\w*|death\w*|mort(?:e|i|is|es|s|os|o|a|uu?s|uary|ality|uorum)?\b|defunt\w*|tote\w*|tod(?:es)?\w*)\b", re.IGNORECASE)),
     ("probate", re.compile(r"\b(?:probate\w*|wills?|estate\w*|orphan\w*|nachlass\w*|testament\w*)\b", re.IGNORECASE)),
     ("land_deed", re.compile(r"\b(?:deeds?|land\s+(?:record|grant|book|roll|deed)|patent\w*|cadastr\w*|grundbuch\w*|erbenzins\w*)\b", re.IGNORECASE)),
     ("census_tax_confirm", re.compile(r"\b(?:census\w*|padr[oó]n\w*|steuer\w*|tax(?:es|\s+roll|\s+list)?|muster\w*|konfirm\w*|confirm\w*)\b", re.IGNORECASE)),
@@ -539,18 +545,25 @@ def build_interval_ledger(root: Path | None = None, *, include_blackboard: bool 
                     continue
                 repo = canonical_repo(arch_id, scope)
                 vid = canonical_volume_id(arch_id, repo=repo, scope=scope)
-                rclasses = canonical_record_classes(arch_id, scope)
-                vol_classes = sorted(rclasses - {"mixed"}) if (rclasses - {"mixed"}) else [canonical_record_class(arch_id, scope)]
+                rclasses = canonical_record_classes(arch_id, f"{band} {scope}")
+                vol_classes = sorted(rclasses - {"mixed"}) if (rclasses - {"mixed"}) else [canonical_record_class(arch_id, f"{band} {scope}")]
                 nb_yrs = parse_year_intervals(band) or parse_year_intervals(scope)
                 nb_frs = parse_frame_intervals(band) or parse_frame_intervals(scope)
+                nb_ev_lvl = str(nb.get("evidence_level") or "").strip().lower()
                 for vc in vol_classes:
                     key = (vid, vc)
                     vr = ledger.volumes.get(key)
                     if vr is None:
                         vr = VolumeRecord(volume_id=vid, repo=repo, record_class=vc)
                         ledger.volumes[key] = vr
-                    vr.full_read_years.extend(nb_yrs)
-                    vr.full_read_frames.extend(nb_frs)
+                    # Only validated full_read negative broadcasts count as durable full_read coverage;
+                    # informal index/unqualified coordination broadcasts remain partial hints.
+                    if nb_ev_lvl == "full_read":
+                        vr.full_read_years.extend(nb_yrs)
+                        vr.full_read_frames.extend(nb_frs)
+                    else:
+                        vr.partial_years.extend(nb_yrs)
+                        vr.partial_frames.extend(nb_frs)
         except Exception:
             pass
 

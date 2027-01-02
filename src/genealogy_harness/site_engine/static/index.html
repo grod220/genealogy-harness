@@ -24,8 +24,15 @@
   </header>
   <main class="layout">
     <section id="stats-bar" class="stats-bar"></section>
+    <nav id="view-tabs" class="view-tabs" role="tablist" aria-label="Archive views">
+      <button class="tab-btn active" data-view="people" role="tab" aria-selected="true">People</button>
+      <button class="tab-btn" data-view="fan" role="tab" aria-selected="false">Fan Chart</button>
+      <button class="tab-btn" data-view="lifelines" role="tab" aria-selected="false">Lifelines</button>
+      <button class="tab-btn" data-view="mysteries" role="tab" aria-selected="false">Unsolved Mysteries</button>
+      <button class="tab-btn" data-view="records" role="tab" aria-selected="false">Records</button>
+    </nav>
     <section id="worlds-bar" class="worlds-bar"></section>
-    <div class="grid">
+    <div id="view-people" class="grid view-pane">
       <section class="card">
         <h2>People</h2>
         <ul id="people-list" class="list"></ul>
@@ -35,6 +42,10 @@
         <p class="muted">Click any person on the left to inspect their life events, parents, children, and source citations.</p>
       </section>
     </div>
+    <section id="view-fan" class="card view-pane hidden"></section>
+    <section id="view-lifelines" class="card view-pane hidden"></section>
+    <section id="view-mysteries" class="card view-pane hidden"></section>
+    <section id="view-records" class="card view-pane hidden"></section>
   </main>
 </body>
 </html>

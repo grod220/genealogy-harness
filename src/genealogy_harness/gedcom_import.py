@@ -14,7 +14,7 @@ import shutil
 from typing import Any
 import unicodedata
 
-_LINE_RE = re.compile(r"^(\d+)\s+(?:(@[^@]+@)\s+)?([A-Za-z0-9_]+)(?:\s+(.*))?$")
+_LINE_RE = re.compile(r"^(\d+)\s+(?:(@[^@]+@)\s+)?([A-Za-z0-9_]+)(?: (.*))?$")
 _YEAR_RE = re.compile(r"\b(1[0-9]{3}|20[0-2]\d)\b")
 
 _PEDI_TO_PARENT_KIND = {
@@ -78,8 +78,13 @@ def _slug_person_id(name: str, xref: str, used: set[str]) -> str:
     return cand
 
 
-def _infer_living(events: list[dict[str, Any]], *, cutoff_years: int = 110) -> bool | None:
-    if any(e.get("type") in {"death", "burial"} for e in events):
+def _infer_living(events: list[dict[str, Any]], *, cutoff_years: int = 110, private_flag: bool = False) -> bool | None:
+    if private_flag:
+        return True
+    from genealogy_harness.engine.export_gedcom import _event_proves_death
+
+    cur_year = date.today().year
+    if any(_event_proves_death(e, cur_year) for e in events):
         return False
     birth_years: list[int] = []
     for e in events:
@@ -87,7 +92,6 @@ def _infer_living(events: list[dict[str, Any]], *, cutoff_years: int = 110) -> b
             birth_years.extend(int(y) for y in _YEAR_RE.findall(str(e.get("date") or "")))
     if not birth_years:
         return None
-    cur_year = date.today().year
     earliest = min(birth_years)
     if earliest <= cur_year - cutoff_years:
         return False
@@ -121,18 +125,27 @@ def parse_gedcom(
         "DEAT": "death",
         "BURI": "burial",
         "MARR": "marriage",
+        "DIV": "divorce",
         "RESI": "residence",
         "OCCU": "occupation",
+        "CENS": "census",
+        "IMMI": "immigration",
+        "EMIG": "emigration",
+        "NATU": "naturalization",
+        "PROB": "probate",
+        "WILL": "will",
     }
 
     for raw_line in text.splitlines():
-        m = _LINE_RE.match(raw_line.strip().lstrip("\ufeff"))
+        cleaned_line = raw_line.rstrip("\r\n").lstrip("\ufeff")
+        m = _LINE_RE.match(cleaned_line.lstrip())
         if not m:
             continue
         level = int(m.group(1))
         xref = m.group(2)
         tag = m.group(3).upper()
-        val = (m.group(4) or "").strip()
+        raw_val = m.group(4) or ""
+        val = raw_val if tag == "CONC" else raw_val.strip()
 
         if level == 0:
             cur_event = None
@@ -144,7 +157,9 @@ def parse_gedcom(
                 indis[xref] = {
                     "xref": xref,
                     "name": "",
+                    "aliases": [],
                     "sex": "",
+                    "private": False,
                     "events": [],
                     "notes": [],
                     "famc_pedi": {},
@@ -166,10 +181,18 @@ def parse_gedcom(
                 cur_event = None
                 cur_famc = None
                 cur_note_target = None
-                if tag == "NAME" and not rec["name"]:
-                    rec["name"] = _clean_name(val)
+                if tag == "NAME":
+                    cleaned_nm = _clean_name(val)
+                    if not rec["name"]:
+                        rec["name"] = cleaned_nm
+                    elif cleaned_nm and cleaned_nm != rec["name"] and cleaned_nm not in rec["aliases"]:
+                        rec["aliases"].append(cleaned_nm)
                 elif tag == "SEX":
                     rec["sex"] = val.upper()
+                elif tag in {"_PRIV", "_PRIVATE"} and val.upper() not in {"N", "NO", "0", "FALSE"}:
+                    rec["private"] = True
+                elif tag == "RESN" and any(tok in val.lower() for tok in ("privacy", "confidential")):
+                    rec["private"] = True
                 elif tag == "FAMC" and val:
                     cur_famc = val
                 elif tag == "SOUR" and val.startswith("@"):
@@ -187,9 +210,12 @@ def parse_gedcom(
                         "status": "likely",
                         "basis": "family_memory",
                         "_sour_xref": None,
+                        "_sour_xrefs": [],
                     }
                     if tag == "OCCU" and val:
                         cur_event["note"] = val
+                    elif tag == "DEAT" and val.upper() == "Y":
+                        cur_event["note"] = "Deceased (GEDCOM DEAT Y)"
                     rec["events"].append(cur_event)
             elif level == 2:
                 if cur_famc is not None and tag == "PEDI" and val:
@@ -203,7 +229,9 @@ def parse_gedcom(
                     elif tag == "PLAC" and val:
                         cur_event["place"] = val
                     elif tag == "SOUR" and val.startswith("@"):
-                        cur_event["_sour_xref"] = val
+                        cur_event["_sour_xref"] = cur_event["_sour_xref"] or val
+                        if val not in cur_event["_sour_xrefs"]:
+                            cur_event["_sour_xrefs"].append(val)
                     elif tag == "NOTE" and val and not val.startswith("@"):
                         cur_event["note"] = (cur_event.get("note", "") + " " + val).strip()
 
@@ -267,7 +295,7 @@ def parse_gedcom(
         entry: dict[str, Any] = {
             "id": sid,
             "title": srec["title"] or f"GEDCOM Source {sxref.strip('@')}",
-            "type": "secondary reference",
+            "type": "secondary compilation / index",
             "review": " ".join(srec["notes"]).strip() or "Imported from GEDCOM SOUR record; verify against original.",
         }
         if srec["auth"]:
@@ -291,16 +319,25 @@ def parse_gedcom(
                 p_sources.append(mapped)
         for ev in rec["events"]:
             sxref = ev.pop("_sour_xref", None)
-            if sxref and sxref in sour_xref_to_id:
-                ev["source"] = sour_xref_to_id[sxref]
-                if ev["source"] not in p_sources:
-                    p_sources.append(ev["source"])
+            sxrefs = ev.pop("_sour_xrefs", None) or ([sxref] if sxref else [])
+            ev_sids: list[str] = []
+            for sx in sxrefs:
+                if sx and sx in sour_xref_to_id:
+                    msid = sour_xref_to_id[sx]
+                    if msid not in ev_sids:
+                        ev_sids.append(msid)
+                    if msid not in p_sources:
+                        p_sources.append(msid)
+            if ev_sids:
+                ev["source"] = ev_sids[0]
+                if len(ev_sids) > 1:
+                    ev["sources"] = ev_sids
             if ev.get("date") or ev.get("place") or ev.get("note"):
                 evs.append(ev)
         person: dict[str, Any] = {
             "id": pid,
             "name": name,
-            "aliases": [],
+            "aliases": list(rec.get("aliases") or []),
             "events": evs,
             "sources": p_sources,
         }
@@ -308,7 +345,7 @@ def parse_gedcom(
             person["sex"] = rec["sex"]
         if rec["notes"]:
             person["summary"] = "\n".join(rec["notes"])
-        liv = _infer_living(evs, cutoff_years=living_cutoff_years)
+        liv = _infer_living(evs, cutoff_years=living_cutoff_years, private_flag=bool(rec.get("private")))
         if liv is not None:
             person["living"] = liv
         people.append(person)

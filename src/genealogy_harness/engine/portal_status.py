@@ -2280,11 +2280,16 @@ def _record_usage_unlocked(
     protected = cooldown and cooldown > now and rec.get("status") in BLOCKING_STATUSES
     # Late reports count toward query caps. Only a current holder can release a slot.
     if (stale and status != "rate_limited") or (protected and status == "ok"):
-        usage_log.append({"ts_utc": now.isoformat(timespec="seconds"), "queries": queries,
-                          "owner": owner, "status": status, "ignored_transition": True})
+        already_streamed = int(active.get("logged_loads") or 0) if (active and not stale) else 0
+        delta_queries = max(0, int(queries) - already_streamed)
+        if delta_queries > 0 or not already_streamed:
+            usage_log.append({"ts_utc": now.isoformat(timespec="seconds"), "queries": delta_queries,
+                              "owner": owner, "status": status, "ignored_transition": True})
         rec["usage_log"] = usage_log
         lock_released = False
+        released_owner = ""
         if active and not stale:
+            released_owner = str(active.get("owner") or "")
             rec.pop("active_session", None)
             lock_released = True
         elif active and active_expired:
@@ -2293,9 +2298,10 @@ def _record_usage_unlocked(
         save_status(data, path)
         hourly, daily = _usage_totals(usage_log, now)
         out = {
-            "origin": origin, "status": rec["status"], "recorded_queries": queries,
+            "origin": origin, "status": rec["status"], "recorded_queries": delta_queries,
             "usage_last_hour": hourly, "usage_last_24h": daily, "stale": stale,
             "lock_released": lock_released,
+            "_released_owner": released_owner,
             "ignored_transition": True, "cooldown_until_utc": rec.get("cooldown_until_utc"),
         }
         if stale and active and not active_expired:

@@ -202,10 +202,12 @@ class BlackboardState:
                 "unit_id": uid,
                 "archival_id": str(ev.get("archival_id") or ""),
                 "band": str(ev.get("band") or ""),
+                "surname_skel": str(ev.get("surname_skel") or ""),
                 "service": str(ev.get("service") or ""),
                 "run_id": str(ev.get("run_id") or ""),
                 "scope": str(ev.get("scope") or ""),
                 "evidence_hash": str(ev.get("evidence_hash") or ""),
+                "evidence_level": str(ev.get("evidence_level") or ""),
             }
             cur = self.negative_bands.get(uid)
             # Deterministic tie-break on (evidence_hash, service, run_id) preserves commutativity
@@ -455,15 +457,24 @@ def _interval_overlap_match(
     return il.intervals_overlap(iv1, iv2)
 
 
-def _negative_overlap(archival_id: str, band: str, negative: dict[str, Any]) -> list[tuple[int, int]]:
-    """Return the overlap with an exhausted band, or `[]` when the two name different record classes.
+def _negative_overlap(
+    archival_id: str,
+    band: str,
+    negative: dict[str, Any],
+    surname_skel: str = "",
+) -> list[tuple[int, int]]:
+    """Return the overlap with an exhausted band, or `[]` when record classes or surnames differ.
 
     One volume often holds baptisms, marriages and burials of the same years, so an
-    exhausted marriage band says nothing about the baptisms. A band that names no
-    vital record class still blocks on its years alone.
+    exhausted marriage band says nothing about the baptisms. Likewise, exhausting one
+    surname in a volume does not block searching a different surname in the same volume.
     """
     from genealogy_harness.engine import interval_ledger as il
 
+    req_sur = _fold_token(surname_skel)
+    neg_sur = _fold_token(str(negative.get("surname_skel") or ""))
+    if req_sur and neg_sur and req_sur != neg_sur:
+        return []
     neg_band = str(negative.get("band") or "")
     overlap = _interval_overlap_match(archival_id, band, str(negative.get("archival_id") or ""), neg_band)
     if not overlap:
@@ -511,7 +522,7 @@ def check_collision(
             }
     if archival_id and band:
         for nb in state.negative_bands.values():
-            ov = _negative_overlap(archival_id, band, nb)
+            ov = _negative_overlap(archival_id, band, nb, surname_skel=surname_skel)
             if ov:
                 return {
                     "collision": True,
@@ -596,7 +607,7 @@ def lease_unit(
                     }
         if archival_id and band:
             for nb in state.negative_bands.values():
-                ov = _negative_overlap(archival_id, band, nb)
+                ov = _negative_overlap(archival_id, band, nb, surname_skel=surname_skel)
                 if ov:
                     return {
                         "granted": False,
@@ -768,6 +779,7 @@ def record_negative_band(
     run_id: str,
     scope: str = "",
     evidence_hash: str = "",
+    evidence_level: str = "",
     root: Path = ROOT,
     now: datetime | None = None,
 ) -> dict[str, Any]:
@@ -780,10 +792,12 @@ def record_negative_band(
         "unit_id": uid,
         "archival_id": archival_id,
         "band": band,
+        "surname_skel": surname_skel,
         "service": service,
         "run_id": run_id,
         "scope": scope,
         "evidence_hash": ev_hash,
+        "evidence_level": evidence_level,
         "ts_utc": now.isoformat(timespec="seconds"),
     }
     append_event(ev, root=root)
@@ -1159,7 +1173,8 @@ def occ_partition_deltas(
                                 touched_res.add(f"{prefix}:{ref}")
                     references(val)
         references(d)
-        for op, prefix in (("add_hypotheses", "hyp"), ("add_disambiguations", "dis"),
+        for op, prefix in (("add_hypotheses", "hyp"), ("update_hypotheses", "hyp"),
+                           ("update_coverage", "cov"), ("add_disambiguations", "dis"),
                            ("add_leads", "lead"), ("close_leads", "lead")):
             for row in d.get(op, []):
                 rid = str(row.get("id") or "")

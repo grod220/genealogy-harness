@@ -86,6 +86,16 @@ PRIMARY_DERIVATIVE_TYPES: frozenset[str] = frozenset({
 })
 
 
+_PRIMARY_DERIVATIVE_KW_RE = re.compile(
+    r"\b(?:transcription|transcript|index|indexed|abstract|find a grave|gravestone|bvr|extract|regest|summary)\b",
+    re.I,
+)
+_PRIMARY_ORIGINAL_KW_RE = re.compile(
+    r"\b(?:original|scan|manuscript|antenati|matricula|will|wills|deed|deeds|manifest|census|parish\s+register|civil\s+register|death\s+certificate|birth\s+certificate|marriage\s+certificate)\b",
+    re.I,
+)
+
+
 def classify_source_grade(source: dict) -> str:
     """Return BCG-aligned source grade: primary_original | primary_derivative | secondary_compiled | member_tree."""
     explicit = source.get("source_grade")
@@ -101,10 +111,12 @@ def classify_source_grade(source: dict) -> str:
         return "primary_derivative"
     if stype in {"secondary compilation / index", "family recollection"}:
         return "secondary_compiled"
-    if any(tok in blob for tok in ("original", "scan", "manuscript", "antenati", "matricula", "will", "deed", "manifest", "census", "parish", "civil")):
-        return "primary_original"
-    if any(tok in blob for tok in ("transcription", "index", "abstract", "find a grave", "gravestone", "bvr")):
+    # Check derivative markers before original keywords and use word boundaries so
+    # "Parish index" -> primary_derivative and "William" does not match "will".
+    if _PRIMARY_DERIVATIVE_KW_RE.search(blob):
         return "primary_derivative"
+    if _PRIMARY_ORIGINAL_KW_RE.search(blob):
+        return "primary_original"
     return "secondary_compiled"
 
 
@@ -131,9 +143,9 @@ def audit_source_grades(
     for r in tree.get("relationships", []):
         status = r.get("status", "")
         basis = r.get("basis", "")
-        sids = list(r.get("sources") or [])
+        sids = list(dict.fromkeys(str(s) for s in (r.get("sources") or []) if s))
         if not sids and r.get("source"):
-            sids = [r["source"]]
+            sids = [str(r["source"])]
         grades = [src_grades.get(sid, "secondary_compiled") for sid in sids]
         n_orig = grades.count("primary_original")
         n_deriv = grades.count("primary_derivative")
@@ -175,6 +187,7 @@ def audit_load_bearing_links(
     sources_path: Path = DEFAULT_SOURCES,
     *,
     include_unresolved: bool = False,
+    archive_root: Path | None = None,
 ) -> dict:
     """Rank weak biological parent links by proximity to root and upstream ancestor blast radius.
 
@@ -191,7 +204,15 @@ def audit_load_bearing_links(
 
     people_by_id = {p["id"]: p for p in tree.get("people", []) if isinstance(p, dict) and p.get("id")}
     rels = [r for r in tree.get("relationships", []) if isinstance(r, dict)]
-    roots = [rid for rid in NORTH_STAR_ROOTS if rid in people_by_id]
+    cfg_roots = NORTH_STAR_ROOTS
+    if archive_root is not None:
+        try:
+            from genealogy_harness.config import load_archive_config as _lac
+
+            cfg_roots = tuple(_lac(archive_root, tree=tree).get("primary_root_ids") or ())
+        except Exception:
+            cfg_roots = NORTH_STAR_ROOTS
+    roots = [rid for rid in cfg_roots if rid in people_by_id]
     if not roots and tree.get("root") in people_by_id:
         roots = [str(tree["root"])]
 
@@ -279,6 +300,9 @@ def audit_load_bearing_links(
                 weaknesses.append("single_derivative_only")
             if status in {"likely", "probable", "candidate", "disputed", "provisional_identity"}:
                 weaknesses.append(f"unverified_status:{status}")
+            id_basis = str(rel.get("identity_basis") or "").strip().lower()
+            if id_basis in {"inferred_same_person", "unlinked_name"}:
+                weaknesses.append(f"identity_basis:{id_basis}")
 
             if not weaknesses:
                 continue
@@ -287,12 +311,14 @@ def audit_load_bearing_links(
             exclusive_dep = len(baseline_reachable - without)
             weak_links.append({
                 "min_gen": gen_step,
+                "foundation_risk": gen_step <= 4,
                 "child": child,
                 "child_name": people_by_id.get(child, {}).get("name", child),
                 "parent": par,
                 "parent_name": people_by_id.get(par, {}).get("name", par),
                 "status": status or "unknown",
                 "basis": basis or None,
+                "identity_basis": id_basis or None,
                 "sources": sids,
                 "grades": grades,
                 "upstream_ancestors": upstream_count,
@@ -735,9 +761,9 @@ def _audit_epistemic_integrity_data(
         earliest_yr = min(years) if years else None
         is_pre_1538 = earliest_yr is not None and earliest_yr < PARISH_TRANSCRIPTION_MIN_YEAR
 
-        sids = list(r.get("sources") or [])
+        sids = list(dict.fromkeys(str(s) for s in (r.get("sources") or []) if s))
         if not sids and r.get("source"):
-            sids = [r["source"]]
+            sids = [str(r["source"])]
 
         sec_basis = classify_secondary_basis(sids, sources_by_id)
         all_known_sec_grade = (
@@ -1949,7 +1975,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--duplicates", action="store_true", help="Show near-duplicate / missed collapse candidates")
     parser.add_argument("--collapses", action="store_true", help="Show detected pedigree collapse nodes")
     parser.add_argument("--source-audit", action="store_true", help="Run BCG-style source_grade audit on confirmed and pre-1750 probable edges")
-    parser.add_argument("--load-bearing", action="store_true", help="Rank weak parent links closest-to-root first by upstream ancestor blast radius")
+    parser.add_argument("--load-bearing", "--blast-radius", dest="load_bearing", action="store_true", help="Rank weak parent links by upstream ancestor blast radius and Gen 1-4 foundation risk")
     parser.add_argument("--child-audit", action="store_true", help="Compare children named in subject sources against parent edges in tree.json (FRIC-536)")
     parser.add_argument("--epistemic-audit", action="store_true", help="Show anachronistic (<1538) or secondary-only parish_transcription findings")
     parser.add_argument("--sources", default=str(DEFAULT_SOURCES))

@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 from datetime import datetime, timezone
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -219,7 +220,7 @@ def stage_contribution(
         prev_root = check_contribution.ROOT
         try:
             check_contribution.ROOT = archive_root
-            check_report = check_contribution.inspect_contribution(run_dir)
+            check_report = check_contribution.inspect_contribution(run_dir, validate_patch=True)
         finally:
             check_contribution.ROOT = prev_root
 
@@ -330,55 +331,77 @@ def wave_close(
             raise ValueError("Idempotency key already bound to a different closeout")
         ledger_state["binding"] = binding
 
-        # 1. Batch evidence acquisition (idempotent: skips already-present files)
+        # 1. Batch evidence acquisition (idempotent: skips already-present files; errors never strand portal/lease)
         if acquire_files:
-            if not run_id:
-                raise ValueError("run_id is required when acquiring files.")
-            media_dir = archive_root / contributions_media_dir(archive_root) / run_id
-            for entry in acquire_files:
-                fname = sanitize_ascii_filename(str(entry.get("name") or ""))
-                dest = media_dir / fname
-                if dest.exists():
-                    result["acquired"].append({"name": fname, "status": "already_acquired", "path": str(dest)})
-                    continue
-                ref = str(entry.get("reference") or "").strip()
-                pub = str(entry.get("publisher") or "").strip()
-                if not ref or not pub:
-                    raise ValueError(f"Acquire entry '{fname}' requires non-empty 'reference' and 'publisher'.")
-                acquired_rec = private_evidence.acquire(
-                    archive_root,
-                    run_id=run_id,
-                    name=fname,
-                    reference=ref,
-                    publisher=pub,
-                    url=entry.get("url"),
-                    source_file=entry.get("file") or entry.get("source_file"),
-                    skip_manifest=True,
-                    verify_image=bool(entry.get("verify_image", False)),
-                )
-                result["acquired"].append({"name": fname, "status": "acquired", "record": acquired_rec})
-
-        # 2. Optional contribution staging
-        if stage_spec is not None:
-            spec_copy = dict(stage_spec)
-            if run_id and not spec_copy.get("run_id"):
-                spec_copy["run_id"] = run_id
-            staged = stage_contribution(
-                spec_copy,
-                root=archive_root,
-                dry_run_patch=True,
-                run_check=True,
-                strict_check=stage_strict,
-                overwrite=stage_overwrite,
-            )
-            result["staged"] = staged
-            if not staged.get("ok", False):
+            try:
+                if not run_id:
+                    raise ValueError("run_id is required when acquiring files.")
+                media_dir = archive_root / contributions_media_dir(archive_root) / run_id
+                for entry in acquire_files:
+                    fname = sanitize_ascii_filename(str(entry.get("name") or ""))
+                    dest = media_dir / fname
+                    if dest.exists():
+                        result["acquired"].append({"name": fname, "status": "already_acquired", "path": str(dest)})
+                        continue
+                    ref = str(entry.get("reference") or "").strip()
+                    pub = str(entry.get("publisher") or "").strip()
+                    if not ref or not pub:
+                        raise ValueError(f"Acquire entry '{fname}' requires non-empty 'reference' and 'publisher'.")
+                    acquired_rec = private_evidence.acquire(
+                        archive_root,
+                        run_id=run_id,
+                        name=fname,
+                        reference=ref,
+                        publisher=pub,
+                        url=entry.get("url"),
+                        source_file=entry.get("file") or entry.get("source_file"),
+                        skip_manifest=True,
+                        verify_image=bool(entry.get("verify_image", False)),
+                    )
+                    result["acquired"].append({"name": fname, "status": "acquired", "record": acquired_rec})
+            except Exception as exc:
+                result["acquired"].append({"status": "error", "error": str(exc)})
                 result["ok"] = False
 
+        # 2. Optional contribution staging (idempotent ONLY on identical spec digest & overwrite=False; never strands portal/lease)
+        if stage_spec is not None:
+            spec_digest = integrity.digest(stage_spec)
+            prev_staged = ledger_state.get("staged_ok") or {}
+            if prev_staged and not stage_overwrite and prev_staged.get("spec_digest") == spec_digest:
+                result["staged"] = {"ok": True, "skipped": True, "reason": "idempotent_replay", **prev_staged}
+            else:
+                spec_copy = dict(stage_spec)
+                if run_id and not spec_copy.get("run_id"):
+                    spec_copy["run_id"] = run_id
+                try:
+                    staged = stage_contribution(
+                        spec_copy,
+                        root=archive_root,
+                        dry_run_patch=True,
+                        run_check=True,
+                        strict_check=stage_strict,
+                        overwrite=stage_overwrite,
+                    )
+                    result["staged"] = staged
+                    if staged.get("ok", False):
+                        ledger_state["staged_ok"] = {
+                            "run_id": staged.get("run_id"),
+                            "run_dir": staged.get("run_dir"),
+                            "spec_digest": spec_digest,
+                        }
+                        _save_ledger(ledger_state)
+                    else:
+                        result["ok"] = False
+                except Exception as exc:
+                    result["staged"] = {"ok": False, "error": str(exc)}
+                    result["ok"] = False
+
         # 3. Record portal usage (idempotent per idempotency_key so retries never double-count!)
+        portal_released_bb = False
         if origin and queries is not None:
             if ledger_state.get("portal_recorded"):
                 result["portal_recorded"] = {"skipped": True, "reason": "idempotent_replay", **ledger_state["portal_recorded"]}
+                portal_released_bb = bool(ledger_state["portal_recorded"].get("blackboard_released"))
             else:
                 rec = portal_status.record_usage(
                     origin,
@@ -389,11 +412,13 @@ def wave_close(
                     note=portal_note,
                     path=pstatus_path,
                 )
+                portal_released_bb = bool(rec.get("blackboard_released"))
                 summary_rec = {
                     "origin": portal_status.normalize_origin(origin),
                     "queries": int(queries),
                     "status": portal_status_value,
                     "stale": bool(rec.get("stale")),
+                    "blackboard_released": int(rec.get("blackboard_released") or 0),
                 }
                 ledger_state["portal_recorded"] = summary_rec
                 _save_ledger(ledger_state)
@@ -413,6 +438,10 @@ def wave_close(
                 root=archive_root,
             )
             if rel["released"]:
+                ledger_state["lease_released"] = rel
+            elif portal_released_bb and rel.get("reason") == "not_active":
+                # Portal closeout already released leases owned by this run_id; treat as idempotent success.
+                rel = {**rel, "released": True, "reason": "already_released_by_portal_close"}
                 ledger_state["lease_released"] = rel
             else:
                 result["ok"] = False
@@ -731,7 +760,7 @@ def occ_drain(
             if not delta_path.is_file():
                 skipped.append({"dir": str(cdir.name), "reason": "missing_delta"})
                 continue
-            chk = check_contribution.inspect_contribution(cdir)
+            chk = check_contribution.inspect_contribution(cdir, validate_patch=True)
             if not chk.get("ok"):
                 skipped.append({"dir": str(cdir.name), "reason": "check_failed"})
                 continue
@@ -776,15 +805,25 @@ def occ_drain(
     if not ready or dry_run:
         return result
 
-    tc_tool = archive_root / "tools/task_claim.py"
-    tp_tool = archive_root / "tools/tree_patch.py"
+    tc_cmd_prefix = (
+        [sys.executable, str(archive_root / "tools/task_claim.py")]
+        if (archive_root / "tools/task_claim.py").is_file()
+        else [sys.executable, "-m", "genealogy_harness.engine.task_claim"]
+    )
+    tp_cmd_prefix = (
+        [sys.executable, str(archive_root / "tools/tree_patch.py")]
+        if (archive_root / "tools/tree_patch.py").is_file()
+        else [sys.executable, "-m", "genealogy_harness.engine.tree_patch"]
+    )
     rf_tool = archive_root / "tools/refresh.py"
     cp_tool = archive_root / "tools/check_project.py"
+    sub_env = dict(os.environ)
+    sub_env["GENEALOGY_ARCHIVE_DIR"] = str(archive_root)
 
-    claim_cmd = [sys.executable, str(tc_tool), "claim", "integration", "--owner", owner, "--json"]
+    claim_cmd = [*tc_cmd_prefix, "claim", "integration", "--owner", owner, "--json"]
     if recover_stale:
         claim_cmd.append("--recover-stale")
-    claim_proc = subprocess.run(claim_cmd, cwd=archive_root, capture_output=True, text=True, check=False)
+    claim_proc = subprocess.run(claim_cmd, cwd=archive_root, env=sub_env, capture_output=True, text=True, check=False)
     if claim_proc.returncode != 0:
         result["ok"] = False
         result["skipped_reason"] = (claim_proc.stderr or claim_proc.stdout or "integration_claim_busy").strip()[:240]
@@ -801,10 +840,23 @@ def occ_drain(
 
     try:
         for item in ready:
+            dry_proc = subprocess.run(
+                [*tp_cmd_prefix, str(item["delta_path"]), "--dry-run", "--auto-ids"],
+                cwd=archive_root,
+                env=sub_env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if dry_proc.returncode != 0:
+                result["failed"].append({
+                    "dir": item["name"],
+                    "error": f"dry-run failed: {(dry_proc.stderr or dry_proc.stdout or f'exit {dry_proc.returncode}').strip()[:220]}",
+                })
+                continue
             tp_proc = subprocess.run(
                 [
-                    sys.executable,
-                    str(tp_tool),
+                    *tp_cmd_prefix,
                     str(item["delta_path"]),
                     "--token",
                     token,
@@ -812,6 +864,7 @@ def occ_drain(
                     "--mark-integrated",
                 ],
                 cwd=archive_root,
+                env=sub_env,
                 capture_output=True,
                 text=True,
                 check=False,
@@ -828,26 +881,33 @@ def occ_drain(
                 rf_proc = subprocess.run(
                     [sys.executable, str(rf_tool), "--fast"],
                     cwd=archive_root,
+                    env=sub_env,
                     capture_output=True,
                     text=True,
                     check=False,
                 )
                 result["refreshed"] = rf_proc.returncode == 0
+                if not result["refreshed"]:
+                    result["ok"] = False
             if cp_tool.is_file():
                 cp_proc = subprocess.run(
                     [sys.executable, str(cp_tool), "--fast"],
                     cwd=archive_root,
+                    env=sub_env,
                     capture_output=True,
                     text=True,
                     check=False,
                 )
                 result["checked"] = cp_proc.returncode == 0
+                if not result["checked"]:
+                    result["ok"] = False
         if result["failed"]:
             result["ok"] = False
     finally:
         subprocess.run(
-            [sys.executable, str(tc_tool), "release", "integration", "--token", token],
+            [*tc_cmd_prefix, "release", "integration", "--token", token],
             cwd=archive_root,
+            env=sub_env,
             capture_output=True,
             text=True,
             check=False,

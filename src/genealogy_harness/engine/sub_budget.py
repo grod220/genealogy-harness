@@ -1557,19 +1557,23 @@ def worker_slot(
 
     # Never hold the admission lock across a remote probe. Re-evaluate the
     # newest saved snapshot and any concurrent pause under the lock below.
-    if provider == "codex":
+    if provider in {"codex", "claude"}:
         state = load_state(state_path=path)
-        row = state["providers"][provider]
+        row = state["providers"].get(provider) or {}
         if (_parse_iso_ts(row.get("cooldown_until")) or 0) > _now_ts():
             yield "blocked_cooldown"
             return
-        ev = evaluate_provider(provider, state=state, **probe_options)
-        save_state(state, state_path=path, telemetry_only=True)
-        if not ev["eligible"]:
-            yield ev["status"]
-            return
-        probe_options["codex_logged_in_override"] = (True, "checked")
-        probe_options["offline"] = True
+        if provider == "codex" or not probe_options.get("offline", False):
+            ev = evaluate_provider(provider, state=state, **probe_options)
+            save_state(state, state_path=path, telemetry_only=True)
+            if not ev["eligible"]:
+                yield ev["status"]
+                return
+            if provider == "codex":
+                probe_options["codex_logged_in_override"] = (True, "checked")
+            elif provider == "claude":
+                probe_options["claude_available_override"] = True
+            probe_options["offline"] = True
 
     def digest(key: str) -> str:
         return hashlib.sha256(key.encode()).hexdigest()[:24]

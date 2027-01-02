@@ -27,10 +27,16 @@ ALLOWABLE_RULES = frozenset({
 
 SECRET_RULES = frozenset({
     "github_personal_token",
+    "github_fine_grained_token",
     "aws_access_key",
+    "aws_sts_key",
     "openai_api_key",
     "anthropic_api_key",
     "google_api_key",
+    "google_oauth_token",
+    "jwt_token",
+    "http_cookie_header",
+    "us_ssn",
     "slack_token",
     "bearer_token",
     "private_key_block",
@@ -57,10 +63,16 @@ BUILTIN_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("local_windows_home_path", re.compile(r"[A-Za-z]:\\{1,2}Users\\{1,2}[A-Za-z0-9._-]+\\{1,2}", re.IGNORECASE)),
     ("personal_email", re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")),
     ("github_personal_token", re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b")),
+    ("github_fine_grained_token", re.compile(r"\bgithub_pat_[A-Za-z0-9_]{22,}\b")),
     ("aws_access_key", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
+    ("aws_sts_key", re.compile(r"\bASIA[0-9A-Z]{16}\b")),
     ("openai_api_key", re.compile(r"\bsk-(?:proj-)?[A-Za-z0-9_-]{20,}\b")),
     ("anthropic_api_key", re.compile(r"\bsk-ant-[A-Za-z0-9_-]{20,}\b")),
     ("google_api_key", re.compile(r"\bAIza[0-9A-Za-z_-]{35}\b")),
+    ("google_oauth_token", re.compile(r"\bya29\.[A-Za-z0-9._-]{24,}\b")),
+    ("jwt_token", re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b")),
+    ("http_cookie_header", re.compile(r"(?i)^\s*(?:Set-Cookie|Cookie)\s*:\s*[^\n]{16,}")),
+    ("us_ssn", re.compile(r"(?i)\b(?:ssn|social\s+security)\s*[:=#]?\s*\d{3}-\d{2}-\d{4}\b")),
     ("slack_token", re.compile(r"\bxox[baprs]-[0-9A-Za-z-]{10,}\b")),
     ("bearer_token", re.compile(r"\bBearer\s+[A-Za-z0-9._~+/-]{24,}={0,2}\b")),
     ("private_key_block", re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----")),
@@ -314,7 +326,8 @@ def scan_text(
     findings: list[dict[str, str | int]] = []
     single_map, phrases = extra_patterns if extra_patterns else ({}, {})
     for lineno, line in enumerate(text.splitlines(), 1):
-        has_allow = "pii-guard: allow" in line
+        has_allow = bool(re.search(r"pii-guard:\s*allow\b(?!-denylist)", line))
+        has_allow_denylist = bool(re.search(r"pii-guard:\s*allow-denylist\b", line))
         for label, pat in BUILTIN_PATTERNS:
             if has_allow and label in ALLOWABLE_RULES:
                 continue
@@ -334,7 +347,7 @@ def scan_text(
                     }
                 )
                 break
-        if extra_patterns and not skip_denylist:
+        if extra_patterns and not skip_denylist and not has_allow_denylist:
             folded_line = fold_accents(line)
             seen_terms: set[str] = set()
             if single_map:

@@ -10,7 +10,7 @@ import re
 OPERATIONS = (
     "add_sources", "update_sources", "add_people", "update_people", "add_relationships",
     "update_relationships", "remove_relationships", "merge_people", "add_coverage", "update_coverage",
-    "add_disambiguations", "add_hypotheses", "add_ceilings", "add_leads", "close_leads",
+    "add_disambiguations", "add_hypotheses", "update_hypotheses", "add_ceilings", "add_leads", "close_leads",
 )
 METADATA = {"run_id", "author", "description", "schema_version", "notes", "requires_review"}
 UPDATE_KEYS = {
@@ -25,6 +25,9 @@ UPDATE_KEYS = {
     # "exhausted" one without anybody re-reading a page. tree_patch enforces the same
     # set; this is the shape gate that rejects the key before it reaches the applier.
     "update_coverage": {"id", "notes", "scope", "title", "summary", "person_ids", "source_ids"},
+    "update_hypotheses": {"id", "status", "summary", "notes", "statement", "resolution",
+                          "supporting_sources", "contradicting_sources",
+                          "add_supporting_sources", "add_contradicting_sources", "updated_date"},
 }
 DELTA_NAMES = ("proposed-delta.json", "delta.json", "patch.json")
 
@@ -115,11 +118,18 @@ def consequential(delta, report=""):
         return True
     if re.search(r"(?im)^Second reading required\b", report) or has_disputed_reading(report):
         return True
+    # Upgrading an existing source to primary_original changes downstream evidence warrant.
+    if any(str(row.get("source_grade") or "").strip().lower() == "primary_original"
+           for row in delta.get("update_sources", [])):
+        return True
     for key in ("add_relationships", "update_relationships", "remove_relationships"):
         for row in delta.get(key, []):
             if row.get("type", "parent") != "parent":
                 continue
-            if key == "remove_relationships" or (key == "update_relationships" and "parent_kind" in row):
+            if key == "remove_relationships" or (
+                key == "update_relationships"
+                and any(f in row for f in ("parent_kind", "basis", "identity_basis"))
+            ):
                 return True
             if key == "add_relationships" or "status" in row:
                 if row.get("status") not in ("candidate", "disputed", "provisional_identity"):
@@ -253,14 +263,15 @@ def require_review(delta, directory):
     text = review.read_text(encoding="utf-8")
     if REVIEW_PENDING.search(text):
         raise ValueError("Second reading still pending")
-    known_headers = r"(?:Reviewer|Verifier|Date|Proposal SHA256|Evidence locator|Literal reading|Evaluation|Integration disposition)"
-    def field(key, *, allow_multiline=False, pattern=None):
+    known_headers = r"(?:\*\*)?(?:Reviewer|Verifier|Date|Proposal SHA256|Evidence locator|Literal reading|Evaluation|Integration disposition)(?:\*\*)?"
+    def field(key, *, allow_multiline=False, pattern=None, reject_pending=True):
         key_pat = pattern or key
-        inline_matches = re.findall(rf"(?im)^{key_pat}:[ \t]*(.+?)\s*$", text)
+        hdr_re = rf"(?im)^(?:\*\*)?{key_pat}(?:\*\*)?:(?:\*\*)?[ \t]*"
+        inline_matches = re.findall(rf"{hdr_re}(.+?)\s*$", text)
         if allow_multiline:
             # Match either inline value or a Markdown block starting on the next line
             # (stopping before the next recognized header). Still requires exactly one header.
-            header_matches = list(re.finditer(rf"(?im)^{key_pat}:[ \t]*(.*)$", text))
+            header_matches = list(re.finditer(rf"{hdr_re}(.*)$", text))
             if len(header_matches) != 1:
                 raise ValueError(f"Second reading requires one {key} field")
             val = header_matches[0].group(1).strip()
@@ -279,7 +290,7 @@ def require_review(delta, directory):
             if len(inline_matches) != 1 or not inline_matches[0].strip():
                 raise ValueError(f"Second reading requires one {key} field")
             val = inline_matches[0].strip()
-        if re.search(r"(?i)\bpending\b", val):
+        if reject_pending and re.search(r"(?i)\bpending\b", val):
             raise ValueError("Second reading still pending")
         return val
     reviewer = field("Reviewer", pattern=r"(?:Reviewer|Verifier)")
@@ -311,10 +322,18 @@ def require_review(delta, directory):
         raise ValueError(
             f"Independent review has not verified this revision (got {disp!r}; required: 'verified')"
         )
-    for label in ("Evidence locator", "Literal reading"):
-        val = field(label, allow_multiline=True)
-        if val.startswith("<") or val.lower() in {"none", "n/a", "unknown", "unread", "-"}:
-            raise ValueError(f"Missing {label}")
+    ev_loc = field("Evidence locator", allow_multiline=True, reject_pending=True)
+    if ev_loc.startswith("<") or ev_loc.lower() in {"none", "n/a", "unknown", "unread", "-"}:
+        raise ValueError("Missing Evidence locator")
+    # Allow verbatim historical prose containing "pending" (e.g. "suit pending in Orphans Court")
+    # in Literal reading, while blocking any placeholder starting with "pending" (e.g. "pending scan").
+    lit_read = field("Literal reading", allow_multiline=True, reject_pending=False)
+    if (
+        lit_read.startswith("<")
+        or lit_read.lower() in {"none", "n/a", "unknown", "unread", "-", "pending"}
+        or re.match(r"(?i)^pending\b", lit_read.strip())
+    ):
+        raise ValueError("Second reading still pending" if re.match(r"(?i)^pending\b", lit_read.strip()) else "Missing Literal reading")
     return reviewer
 
 

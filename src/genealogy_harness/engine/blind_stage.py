@@ -275,8 +275,16 @@ def discover_contribution_visuals(
             p = root_resolved / p
         _maybe_add(p)
 
-    media_rel = "documents/family-history/contributions"
+    try:
+        from genealogy_harness.config import contributions_media_dir as _cmdir
+
+        media_rel = _cmdir(root_resolved)
+    except Exception:
+        media_rel = "documents/contributions"
     search_dirs = [contrib_resolved, root_resolved / media_rel / contrib_resolved.name]
+    legacy_dir = root_resolved / "documents/family-history/contributions" / contrib_resolved.name
+    if legacy_dir not in search_dirs:
+        search_dirs.append(legacy_dir)
     for base in search_dirs:
         if not base.is_dir():
             continue
@@ -398,7 +406,7 @@ def main(argv: list[str] | None = None) -> int:
             root,
             args.contrib_dir,
             seed=args.seed,
-            allow_passthrough=args.allow_passthrough or True,
+            allow_passthrough=bool(args.allow_passthrough),
         )
         if res is None:
             print(f"No visual scans found for contribution: {args.contrib_dir}")

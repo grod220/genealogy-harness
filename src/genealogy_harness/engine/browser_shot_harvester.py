@@ -58,7 +58,10 @@ def default_brain_dir() -> Path:
 
 
 def default_repo_root() -> Path:
-    override = os.environ.get("GENEALOGY_ARCHIVE_ROOT", "").strip()
+    override = (
+        os.environ.get("GENEALOGY_ARCHIVE_DIR", "").strip()
+        or os.environ.get("GENEALOGY_ARCHIVE_ROOT", "").strip()
+    )
     if override:
         return Path(override).expanduser().resolve()
     return Path.cwd().resolve()
