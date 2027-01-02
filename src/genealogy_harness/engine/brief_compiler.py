@@ -497,7 +497,15 @@ def compile_brief(
     extra_places = " ".join(keywords[2:5]) if len(keywords) > 2 else ""
     region_blob = f"{locality or ''} {extra_places} {surname or ''} {target_title}"
     priors = matching_priors(region_blob)
-    open_archive_hints = format_open_archive_hints(region_blob, max_archives=2, max_gated=3)
+    target_ev_bits = ""
+    if person_id and person_id in people:
+        target_ev_bits = " ".join(
+            f"{e.get('date', '')} {e.get('place', '')}".strip()
+            for e in (people[person_id].get("events") or [])
+            if isinstance(e, dict)
+        )
+    archive_hint_blob = f"{region_blob} {target_ev_bits}".strip()
+    open_archive_hints = format_open_archive_hints(archive_hint_blob, max_archives=2, max_gated=3)
     pivots = extract_collateral_pivots(person_id, tree_path=tree_path) if person_id else {
         "dialectal_variants": dialectal_variants(surname or ""),
         "ocr_variants": ocr_variants(surname or ""),

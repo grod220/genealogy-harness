@@ -797,6 +797,28 @@ class SubBudgetTests(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 sub_budget.main(["--state-path", str(self.state_path), "configure", "opencode", "--enable", "--disable"])
 
+    def test_global_per_provider_cap_clamps_non_high_concurrency_providers(self) -> None:
+        # FRIC-637: Without explicit allow_high_concurrency=True, policy.max_per_provider_workers
+        # must clamp a provider's max_workers even when max_workers is present in state.
+        state = sub_budget._default_state()
+        state["policy"]["max_per_provider_workers"] = 2
+        state["providers"]["codex"]["max_workers"] = 4
+        state["providers"]["codex"]["allow_high_concurrency"] = False
+        sub_budget.save_state(state, state_path=self.state_path)
+        ev = sub_budget.evaluate_provider(
+            "codex",
+            state=state,
+            codex_logged_in_override=(True, "ok"),
+            codex_snapshot_override=sub_budget.normalize_codex_rate_limits_payload(
+                _make_codex_app_payload(used_percent=10.0, resets_at=self.future_reset),
+                source="codex_app_server",
+                observed_ts=self.now,
+                now_ts=self.now,
+            ),
+            now_ts=self.now,
+        )
+        self.assertEqual(ev["recommended_max_workers"], 2)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -2403,14 +2403,26 @@ def query_american_stories(
 # ---------------------------------------------------------------------------
 
 
+def _normalize_nara_1940_page(page: str) -> str:
+    """Normalize either a bare `population-schedules/...` page path or a full NARA S3 scan URL."""
+    cleaned = (page or "").strip()
+    if not cleaned:
+        return ""
+    low = cleaned.lower()
+    prefix = NARA_1940_SCAN_BASE.lower().rstrip("/") + "/"
+    if low.startswith(prefix):
+        cleaned = cleaned[len(prefix):]
+    return cleaned.lstrip("/")
+
+
 def nara_1940_scan_url(page: str) -> str:
     """Resolve a `trans-co/us-census` `page` path to its direct public-domain NARA T627 S3 scan URL."""
-    cleaned = (page or "").strip().lstrip("/")
+    cleaned = (page or "").strip()
     if not cleaned:
         return ""
     if cleaned.startswith(("http://", "https://")):
         return cleaned
-    return f"{NARA_1940_SCAN_BASE}/{quote(cleaned, safe='/')}"
+    return f"{NARA_1940_SCAN_BASE}/{quote(cleaned.lstrip('/'), safe='/')}"
 
 
 def _resolve_us_census_1940_state(state: str) -> str:
@@ -2572,7 +2584,7 @@ def _run_parquet_census_query(
             birthplace=birthplace,
             city1935=city1935,
             occupation=occupation,
-            household_page=household_page,
+            household_page=hh_page_norm,
             household=household,
             include_duplicates=include_duplicates,
             limit=limit,
@@ -2690,8 +2702,9 @@ def query_us_census_1940(
 ) -> dict[str, Any]:
     """Query Transcription Collective's open CC-BY-4.0 1940 U.S. Census Parquets & fetch NARA T627 S3 scans."""
     if fetch_scan.strip():
-        url = nara_1940_scan_url(fetch_scan)
-        fname = Path(fetch_scan.strip().lstrip("/")).name or "nara_1940_scan.jpg"
+        norm_scan = _normalize_nara_1940_page(fetch_scan)
+        url = nara_1940_scan_url(norm_scan)
+        fname = Path(norm_scan).name or "nara_1940_scan.jpg"
         dest = Path(scan_dest).expanduser().resolve() if scan_dest else (_open_archives_cache_dir(cache_dir) / "us_census_1940" / "scans" / fname)
         if download_fn is not None:
             download_fn(url, dest)
@@ -2705,7 +2718,7 @@ def query_us_census_1940(
             )
         return {
             "adapter": "us-census-1940-open",
-            "page": fetch_scan.strip().lstrip("/"),
+            "page": norm_scan,
             "scan_url": url,
             "saved_path": str(dest),
             "bytes": dest.stat().st_size,
@@ -2738,10 +2751,11 @@ def query_us_census_1940(
             "states": states,
         }
 
-    # Infer state from household_page if omitted (`population-schedules/ca/...`)
+    # Normalize full NARA S3 scan URLs passed to --household-page and infer state if omitted
+    hh_page_norm = _normalize_nara_1940_page(household_page)
     st_input = state.strip()
-    if not st_input and household_page.strip():
-        pm = re.match(r"^population-schedules/([a-z]{2})/", household_page.strip().lstrip("/").lower())
+    if not st_input and hh_page_norm:
+        pm = re.match(r"^population-schedules/([a-z]{2})/", hh_page_norm.lower())
         if pm:
             st_input = pm.group(1)
     st_code = _resolve_us_census_1940_state(st_input)
@@ -2756,7 +2770,7 @@ def query_us_census_1940(
 
     tokens_raw = " ".join(part for part in (name, surname, given) if part and part.strip())
     name_tokens = [t.lower() for t in re.split(r"[\s,]+", tokens_raw) if t.strip()]
-    has_query = any([name_tokens, county.strip(), district.strip(), age is not None, birthplace.strip(), city1935.strip(), occupation.strip(), household_page.strip()])
+    has_query = any([name_tokens, county.strip(), district.strip(), age is not None, birthplace.strip(), city1935.strip(), occupation.strip(), hh_page_norm])
 
     if download_state and not has_query:
         return {
@@ -2794,7 +2808,7 @@ def query_us_census_1940(
             "birthplace": birthplace,
             "city1935": city1935,
             "occupation": occupation,
-            "household_page": household_page,
+            "household_page": hh_page_norm,
             "household": household,
             "include_duplicates": include_duplicates,
             "limit": limit,
@@ -2811,7 +2825,7 @@ def query_us_census_1940(
             birthplace=birthplace,
             city1935=city1935,
             occupation=occupation,
-            household_page=household_page,
+            household_page=hh_page_norm,
             household=household,
             include_duplicates=include_duplicates,
             limit=limit,
@@ -3293,6 +3307,17 @@ def format_brief_hints(
     if res["open_archives"]:
         bits = [f"{a['name']} (`{a['host']}`)" for a in res["open_archives"][:max_archives]]
         lines.append(f"- **Open Non-Browser Archives:** {'; '.join(bits)}")
+    low_txt = (text or "").lower()
+    yrs = [int(y) for y in re.findall(r"\b(1[6-9]\d\d|20\d\d)\b", low_txt)]
+    is_1940_era = (
+        "1940" in low_txt
+        or any(1920 <= y <= 1950 for y in yrs)
+        or (bool(yrs) and 1840 <= min(yrs) <= 1940 <= max(yrs))
+    )
+    if "us_general" in res["matched_regions"] and is_1940_era:
+        lines.append(
+            "- **Open 1940 U.S. Census (48 states + DC):** `genealogy open-archives us-census-1940 --state <st> --surname <name>` (OCR lead + direct NARA T627 S3 scan)."
+        )
     if res["gated_hosts"]:
         low = (text or "").lower()
         sorted_gated = sorted(

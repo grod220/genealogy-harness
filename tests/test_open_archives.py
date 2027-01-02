@@ -478,14 +478,40 @@ class TestOpenArchivesEngine(unittest.TestCase):
             self.assertEqual(res["returned"], 1)
             self.assertTrue(res["hits"][0]["scan_url"].startswith("https://nara-1940-census.s3.us-east-2.amazonaws.com/"))
 
+            # --household-page accepts full NARA S3 scan URLs and infers state automatically
+            captured_queries: list[dict] = []
+
+            def _capture_query(_t, q):
+                captured_queries.append(q)
+                return fake_rows
+
+            hh_res = open_archives.query_us_census_1940(
+                household_page=scan_url,
+                household="44",
+                cache_dir=cache,
+                query_rows_fn=_capture_query,
+            )
+            self.assertEqual(hh_res["state"], "ca")
+            self.assertEqual(
+                captured_queries[0]["household_page"],
+                "population-schedules/ca/marin-county/ed/21-15/m-t0627-00261-00102.jpg",
+            )
+
+            # format_brief_hints surfaces 1940 Census for 1940-era U.S. ancestors but not 1700s colonial ones
+            us_1940_hints = open_archives.format_brief_hints("Born 1912 California, died 1956 Marin County", max_archives=2)
+            self.assertTrue(any("us-census-1940" in h for h in us_1940_hints), us_1940_hints)
+            colonial_hints = open_archives.format_brief_hints("Born 1720 Anne Arundel County, Maryland, died 1781", max_archives=2)
+            self.assertFalse(any("us-census-1940" in h for h in colonial_hints), colonial_hints)
+
             # --fetch-scan validates JPEG header and rejects disguised HTML
             good_dest = cache / "good.jpg"
             saved = open_archives.query_us_census_1940(
-                fetch_scan="population-schedules/ca/marin-county/ed/21-15/m-t0627-00261-00102.jpg",
+                fetch_scan=scan_url,
                 scan_dest=good_dest,
                 download_fn=lambda _u, p: p.write_bytes(b"\xff\xd8\xff\xe0FAKEJPEG"),
             )
             self.assertEqual(saved["saved_path"], str(good_dest.resolve()))
+            self.assertEqual(saved["page"], "population-schedules/ca/marin-county/ed/21-15/m-t0627-00261-00102.jpg")
 
             bad_dest = cache / "bad.jpg"
             with self.assertRaises(RuntimeError):

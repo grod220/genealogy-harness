@@ -1230,12 +1230,11 @@ def evaluate_provider(
     throttle = min(DEFAULT_THROTTLE_PERCENT, float(pstate.get("throttle_percent", DEFAULT_THROTTLE_PERCENT)),
                    float(policy.get("throttle_percent", DEFAULT_THROTTLE_PERCENT)))
     global_per_provider_cap = max(1, int(policy.get("max_per_provider_workers", DEFAULT_MAX_PER_PROVIDER_WORKERS)))
-    has_explicit_max = "max_workers" in pstate and pstate.get("max_workers") is not None
     raw_provider_max = max(1, int(pstate.get("max_workers", global_per_provider_cap)))
-    if pstate.get("allow_high_concurrency") or has_explicit_max:
+    if pstate.get("allow_high_concurrency"):
         max_workers = max(1, min(raw_provider_max, 8))
     else:
-        max_workers = max(1, min(raw_provider_max, global_per_provider_cap, DEFAULT_MAX_PER_PROVIDER_WORKERS))
+        max_workers = max(1, min(raw_provider_max, global_per_provider_cap))
     throttled_max = max(1, min(2, max_workers, int(pstate.get("throttled_max_workers", 2))))
     solo_max_override = (
         max(1, min(max_workers, int(pstate["solo_max_workers"])))
