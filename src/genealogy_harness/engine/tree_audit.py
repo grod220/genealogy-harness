@@ -91,7 +91,7 @@ _PRIMARY_DERIVATIVE_KW_RE = re.compile(
     re.I,
 )
 _PRIMARY_ORIGINAL_KW_RE = re.compile(
-    r"\b(?:original|scan|manuscript|antenati|matricula|will|wills|deed|deeds|manifest|census|parish\s+register|civil\s+register|death\s+certificate|birth\s+certificate|marriage\s+certificate)\b",
+    r"\b(?:original|scan|manuscript|antenati|matricula|kirchenbuch|mischbuch|stato\s+civile|will|wills|deed|deeds|manifest|census|parish\s+registers?|civil\s+registers?|death\s+certificate|birth\s+certificate|marriage\s+certificate)\b",
     re.I,
 )
 
@@ -102,14 +102,15 @@ def classify_source_grade(source: dict) -> str:
     if explicit in VALID_SOURCE_GRADES:
         return explicit
     stype = str(source.get("type", "")).strip().lower()
-    blob = f"{stype} {source.get('type_detail', '')} {source.get('title', '')}".lower()
+    stype_norm = re.sub(r"[_-]+", " ", stype)
+    blob = f"{stype_norm} {source.get('type_detail', '')} {source.get('title', '')}".lower()
     if any(tok in blob for tok in ("member tree", "ancestry tree", "familysearch tree", "public tree", "user tree")):
         return "member_tree"
-    if stype in PRIMARY_ORIGINAL_TYPES:
+    if stype_norm in PRIMARY_ORIGINAL_TYPES:
         return "primary_original"
-    if stype in PRIMARY_DERIVATIVE_TYPES:
+    if stype_norm in PRIMARY_DERIVATIVE_TYPES:
         return "primary_derivative"
-    if stype in {"secondary compilation / index", "family recollection"}:
+    if stype_norm in {"secondary compilation / index", "family recollection"}:
         return "secondary_compiled"
     # Check derivative markers before original keywords and use word boundaries so
     # "Parish index" -> primary_derivative and "William" does not match "will".

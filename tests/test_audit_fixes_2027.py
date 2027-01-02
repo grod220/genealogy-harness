@@ -256,6 +256,10 @@ class AuditFixesWaveAToDTests(unittest.TestCase):
             tree_audit.classify_source_grade({"type": "secondary reference", "title": "Last will and testament 1810"}),
             "primary_original",
         )
+        self.assertEqual(
+            tree_audit.classify_source_grade({"type": "parish_register", "title": "Musterstadt Kirchenbuch 1742"}),
+            "primary_original",
+        )
         tree = {
             "root": "c1",
             "people": [
