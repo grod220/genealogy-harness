@@ -455,6 +455,27 @@ def _interval_overlap_match(
     return il.intervals_overlap(iv1, iv2)
 
 
+def _negative_overlap(archival_id: str, band: str, negative: dict[str, Any]) -> list[tuple[int, int]]:
+    """Return the overlap with an exhausted band, or `[]` when the two name different record classes.
+
+    One volume often holds baptisms, marriages and burials of the same years, so an
+    exhausted marriage band says nothing about the baptisms. A band that names no
+    vital record class still blocks on its years alone.
+    """
+    from genealogy_harness.engine import interval_ledger as il
+
+    neg_band = str(negative.get("band") or "")
+    overlap = _interval_overlap_match(archival_id, band, str(negative.get("archival_id") or ""), neg_band)
+    if not overlap:
+        return []
+    vital = {"baptism_birth", "marriage", "death_burial"}
+    wanted = il.canonical_record_classes(band)
+    searched = il.canonical_record_classes(neg_band)
+    if wanted and searched and wanted <= vital and searched <= vital and not wanted & searched:
+        return []
+    return overlap
+
+
 def check_collision(
     *,
     archival_id: str = "",
@@ -490,7 +511,7 @@ def check_collision(
             }
     if archival_id and band:
         for nb in state.negative_bands.values():
-            ov = _interval_overlap_match(archival_id, band, str(nb.get("archival_id") or ""), str(nb.get("band") or ""))
+            ov = _negative_overlap(archival_id, band, nb)
             if ov:
                 return {
                     "collision": True,
@@ -575,7 +596,7 @@ def lease_unit(
                     }
         if archival_id and band:
             for nb in state.negative_bands.values():
-                ov = _interval_overlap_match(archival_id, band, str(nb.get("archival_id") or ""), str(nb.get("band") or ""))
+                ov = _negative_overlap(archival_id, band, nb)
                 if ov:
                     return {
                         "granted": False,

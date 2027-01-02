@@ -57,6 +57,32 @@ class CliAliasesAndBlackboardReleaseTests(unittest.TestCase):
             self.assertEqual(ok["lease"]["service"], "antigravity-browser")
             self.assertEqual(ok["lease"]["run_id"], "run-test-1")
 
+    def test_exhausted_marriage_band_does_not_block_baptisms_of_the_same_volume(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            blackboard.record_negative_band(
+                archival_id="ARCHION:900001",
+                band="Bilder 11-19 (Trauungen 1708-1720)",
+                service="codex",
+                run_id="run-old",
+                root=root,
+            )
+
+            def lease(band: str) -> dict:
+                return blackboard.lease_unit(
+                    archival_id="ARCHION:900001", band=band, service="claude", run_id="run-new", root=root
+                )
+
+            self.assertTrue(lease("Taufen 1711-1713")["granted"])
+            self.assertFalse(
+                blackboard.check_collision(archival_id="ARCHION:900001", band="Taufen 1711-1713", run_id="run-new", root=root)["collision"]
+            )
+            # The same record class, and a request that names no class, still collide.
+            for band in ("Trauungen 1711-1713", "1711-1713"):
+                refused = lease(band)
+                self.assertFalse(refused["granted"], band)
+                self.assertEqual(refused["reason"], "negative_band_interval_overlap")
+
     def test_blackboard_leases_alias_cli(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             rc = blackboard.main(["--root", td, "leases", "--json"])
