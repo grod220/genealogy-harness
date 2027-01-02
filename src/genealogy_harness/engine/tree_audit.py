@@ -1728,6 +1728,219 @@ def format_direct_ancestor_count(total: int, by_root: dict[str, int]) -> str:
     return f"{total} biological ancestors including likely links" + (f" ({breakdown})" if breakdown else "")
 
 
+# ---------------------------------------------------------------------------
+# FRIC-536: Zero-network child-count audit (subject sources vs. tree edges)
+# ---------------------------------------------------------------------------
+
+_CHILD_COUNT_WORDS: dict[str, int] = {
+    "two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "seven": 7, "eight": 8,
+    "nine": 9, "ten": 10, "eleven": 11, "twelve": 12, "thirteen": 13, "fourteen": 14,
+    "fifteen": 15, "sixteen": 16, "seventeen": 17, "eighteen": 18, "nineteen": 19, "twenty": 20,
+    "dos": 2, "tres": 3, "cuatro": 4, "cinco": 5, "seis": 6, "siete": 7, "ocho": 8,
+    "nueve": 9, "diez": 10, "once": 11, "doce": 12, "trece": 13, "catorce": 14, "quince": 15,
+    "due": 2, "tre": 3, "quattro": 4, "cinque": 5, "sei": 6, "sette": 7, "otto": 8,
+    "nove": 9, "dieci": 10, "undici": 11, "dodici": 12,
+    "zwei": 2, "drei": 3, "vier": 4, "fuenf": 5, "funf": 5, "sechs": 6, "sieben": 7,
+    "acht": 8, "neun": 9, "zehn": 10, "elf": 11, "zwoelf": 12, "zwolf": 12,
+}
+_CHILD_NUM_ALT = "|".join(sorted(_CHILD_COUNT_WORDS, key=len, reverse=True))
+_CHILD_DIRECT_RE = re.compile(
+    rf"\b(?P<num>\d{{1,2}}|{_CHILD_NUM_ALT})\s+"
+    r"(?:(?:living|surviving|named|legitimate|natural|minor|adult|known|other|legitimos|legitimas|vivos|viventi|eheliche|lebende)\s+){0,2}"
+    r"(?:children|hijos|hijas|figli|figlie|kinder|offspring)\b",
+    re.I,
+)
+_CHILD_PAIR_RE = re.compile(
+    rf"\b(?P<n1>\d{{1,2}}|{_CHILD_NUM_ALT})\s+(?:sons?|hijos\s+varones|figli\s+maschi|sohne|soehne)\s+"
+    rf"(?:and|y|e|und)\s+(?P<n2>\d{{1,2}}|{_CHILD_NUM_ALT})\s+(?:daughters?|hijas|figlie|tochter|toechter)\b",
+    re.I,
+)
+_BIRTH_ORDER_PREFIX_RE = re.compile(
+    r"\b(?:one|1st|first|2nd|second|3rd|third|4th|fourth|5th|fifth|6th|sixth|7th|seventh|8th|eighth|"
+    r"eldest|oldest|youngest|middle|among|uno|una|primero|segundo|tercero|mayor|menor)\s+(?:of|de|di|von)\s+(?:the\s+|los\s+|las\s+)?$",
+    re.I,
+)
+_NAME_STOP_TOKENS = frozenset({
+    "mrs", "miss", "sir", "rev", "dr", "capt", "col", "gen", "sgt", "pvt",
+    "von", "van", "der", "den", "del", "della", "degli", "dei", "las", "los",
+    "the", "and", "widow", "wife", "husband", "son", "daughter", "unknown", "unnamed",
+})
+
+
+def _fold_ascii(text: str) -> str:
+    return "".join(ch for ch in unicodedata.normalize("NFKD", str(text or "")) if not unicodedata.combining(ch)).lower()
+
+
+def _person_title_tokens(person: dict) -> set[str]:
+    names = [str(person.get("name") or "")]
+    for al in person.get("aliases") or []:
+        if isinstance(al, str):
+            names.append(al)
+    tokens: set[str] = set()
+    for nm in names:
+        for tok in re.findall(r"[a-z]{3,}", _fold_ascii(nm)):
+            if tok not in _NAME_STOP_TOKENS:
+                tokens.add(tok)
+    return tokens
+
+
+def _parse_child_int(raw: str) -> int | None:
+    s = _fold_ascii(raw).strip()
+    if s.isdigit():
+        val = int(s)
+    else:
+        val = _CHILD_COUNT_WORDS.get(s)
+    if val is None or val < 2 or val > 25:
+        return None
+    return val
+
+
+def extract_claimed_child_counts(text: str) -> list[tuple[int, str]]:
+    """Extract `(child_count, snippet)` claims from source title/review prose, ignoring birth-order phrases."""
+    folded = _fold_ascii(text)
+    if not folded:
+        return []
+    hits: list[tuple[int, str]] = []
+    for m in _CHILD_PAIR_RE.finditer(folded):
+        n1 = _parse_child_int(m.group("n1"))
+        n2 = _parse_child_int(m.group("n2"))
+        # Allow 1 son and 2 daughters etc. when total >= 2
+        if n1 is None and m.group("n1").strip() in ("1", "one", "un", "uno", "ein", "eine"):
+            n1 = 1
+        if n2 is None and m.group("n2").strip() in ("1", "one", "una", "ein", "eine"):
+            n2 = 1
+        if n1 is not None and n2 is not None and 2 <= (n1 + n2) <= 25:
+            lo = max(0, m.start() - 25)
+            hi = min(len(text), m.end() + 25)
+            hits.append((n1 + n2, text[lo:hi].strip()))
+    for m in _CHILD_DIRECT_RE.finditer(folded):
+        prefix = folded[max(0, m.start() - 40):m.start()]
+        if _BIRTH_ORDER_PREFIX_RE.search(prefix):
+            continue
+        val = _parse_child_int(m.group("num"))
+        if val is not None:
+            lo = max(0, m.start() - 25)
+            hi = min(len(text), m.end() + 25)
+            hits.append((val, text[lo:hi].strip()))
+    return hits
+
+
+def audit_child_counts(
+    tree_path: Path,
+    sources_path: Path | None = None,
+    *,
+    min_title_tokens: int = 2,
+) -> dict:
+    """Compare children named in each person's subject sources against parent edges in tree.json (FRIC-536).
+
+    Requires >= `min_title_tokens` of the person's name tokens in the source title so shared family
+    sources do not falsely assign one ancestor's child count to collateral relatives.
+    """
+    data = json.loads(Path(tree_path).read_text(encoding="utf-8"))
+    resolved_sources = Path(sources_path) if sources_path is not None else (Path(tree_path).parent / "sources.json")
+    sources_by_id: dict[str, dict] = {}
+    if resolved_sources.is_file():
+        sdata = json.loads(resolved_sources.read_text(encoding="utf-8"))
+        sources_by_id = {str(s["id"]): s for s in sdata.get("sources", []) if isinstance(s, dict) and s.get("id")}
+
+    people = data.get("people", [])
+    people_by_id = {p["id"]: p for p in people}
+    rels = data.get("relationships", [])
+    parent_rels = [r for r in rels if r.get("type") == "parent"]
+
+    children_by_parent: dict[str, set[str]] = defaultdict(set)
+    parent_rels_by_child: dict[str, list[dict]] = defaultdict(list)
+    for r in parent_rels:
+        par, ch = r.get("parent"), r.get("child")
+        if par and ch:
+            children_by_parent[str(par)].add(str(ch))
+            parent_rels_by_child[str(ch)].append(r)
+
+    roots = [rid for rid in NORTH_STAR_ROOTS if rid in people_by_id]
+    if not roots and data.get("root") in people_by_id:
+        roots = [data["root"]]
+    bio_parents = biological_parent_map(parent_rels_by_child, include_unresolved=True)
+    min_gen_by_pid: dict[str, int] = {}
+    for rid in roots:
+        for pid, gen in walk_generations(rid, bio_parents).items():
+            if pid != rid:
+                if pid not in min_gen_by_pid or gen < min_gen_by_pid[pid]:
+                    min_gen_by_pid[pid] = gen
+
+    gaps: list[dict] = []
+    checked = 0
+    for p in people:
+        pid = str(p["id"])
+        toks = _person_title_tokens(p)
+        if len(toks) < min_title_tokens:
+            continue
+        checked += 1
+        linked_sids: set[str] = {str(s) for s in (p.get("sources") or []) if s}
+        for ev in p.get("events") or []:
+            if isinstance(ev, dict) and ev.get("source"):
+                linked_sids.add(str(ev["source"]))
+        if not linked_sids:
+            continue
+
+        tree_children = len(children_by_parent.get(pid, ()))
+        best_count = 0
+        matched_sources: list[dict] = []
+        for sid in sorted(linked_sids):
+            src = sources_by_id.get(sid)
+            if not src:
+                continue
+            title = str(src.get("title") or "")
+            title_words = set(re.findall(r"[a-z]{3,}", _fold_ascii(title)))
+            if len(toks & title_words) < min_title_tokens:
+                continue
+            text_blob = " ".join(
+                str(src.get(k) or "") for k in ("title", "review", "notes")
+            )
+            claims = extract_claimed_child_counts(text_blob)
+            if not claims:
+                continue
+            src_max, snippet = max(claims, key=lambda pair: pair[0])
+            if src_max > tree_children:
+                matched_sources.append({
+                    "source_id": sid,
+                    "title": title[:160],
+                    "claimed_count": src_max,
+                    "snippet": snippet[:120],
+                })
+                if src_max > best_count:
+                    best_count = src_max
+
+        if best_count > tree_children and matched_sources:
+            is_direct = pid in min_gen_by_pid
+            gaps.append({
+                "person_id": pid,
+                "name": p.get("name", pid),
+                "is_direct_ancestor": is_direct,
+                "min_gen": min_gen_by_pid.get(pid),
+                "tree_children": tree_children,
+                "source_children": best_count,
+                "missing_children": best_count - tree_children,
+                "evidence_sources": matched_sources,
+            })
+
+    gaps.sort(
+        key=lambda row: (
+            0 if row["is_direct_ancestor"] else 1,
+            -row["missing_children"],
+            row["min_gen"] if row["min_gen"] is not None else 999,
+            row["person_id"],
+        )
+    )
+    direct_gaps = sum(1 for g in gaps if g["is_direct_ancestor"])
+    return {
+        "checked_people": checked,
+        "min_title_tokens": min_title_tokens,
+        "gap_count": len(gaps),
+        "direct_ancestor_gap_count": direct_gaps,
+        "gaps": gaps,
+    }
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--tree", default=str(DEFAULT_TREE))
@@ -1737,6 +1950,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--collapses", action="store_true", help="Show detected pedigree collapse nodes")
     parser.add_argument("--source-audit", action="store_true", help="Run BCG-style source_grade audit on confirmed and pre-1750 probable edges")
     parser.add_argument("--load-bearing", action="store_true", help="Rank weak parent links closest-to-root first by upstream ancestor blast radius")
+    parser.add_argument("--child-audit", action="store_true", help="Compare children named in subject sources against parent edges in tree.json (FRIC-536)")
     parser.add_argument("--epistemic-audit", action="store_true", help="Show anachronistic (<1538) or secondary-only parish_transcription findings")
     parser.add_argument("--sources", default=str(DEFAULT_SOURCES))
     parser.add_argument("--dup-threshold", type=float, default=0.72)
@@ -1750,6 +1964,8 @@ def main(argv: list[str] | None = None) -> int:
         report["source_audit"] = audit_source_grades(Path(args.tree), Path(args.sources))
     if args.load_bearing:
         report["load_bearing"] = audit_load_bearing_links(Path(args.tree), Path(args.sources))
+    if args.child_audit:
+        report["child_audit"] = audit_child_counts(Path(args.tree), Path(args.sources))
     if args.json:
         print(json.dumps(report, indent=2, ensure_ascii=False))
     else:
@@ -1790,6 +2006,19 @@ def main(argv: list[str] | None = None) -> int:
                     f"  [Gen {item['min_gen']} | behind={item['upstream_ancestors']}, exclusive={item['exclusive_dependents']}] "
                     f"{item['child_name']} ({item['child']}) -> {item['parent_name']} ({item['parent']}) "
                     f"status={item['status']} weaknesses={','.join(item['weaknesses'])} sources={item['sources']}"
+                )
+        if args.child_audit:
+            ca = report["child_audit"]
+            print(
+                f"Child-Count Audit ({ca['gap_count']} gap(s), {ca['direct_ancestor_gap_count']} direct ancestor(s), "
+                f"checked {ca['checked_people']} people, >= {ca['min_title_tokens']} title tokens):"
+            )
+            for item in ca["gaps"][:args.limit]:
+                gen_tag = f"Direct Gen {item['min_gen']}" if item["is_direct_ancestor"] else "Collateral"
+                top_src = item["evidence_sources"][0]
+                print(
+                    f"  [{gen_tag} | tree={item['tree_children']} vs source={item['source_children']} (missing {item['missing_children']})] "
+                    f"{item['name']} ({item['person_id']}) — {top_src['source_id']}: {top_src['snippet']}"
                 )
         if args.epistemic_audit and report["epistemic_integrity_issues"]:
             print(f"\nEPISTEMIC INTEGRITY FINDINGS (showing up to {args.limit} of {report['epistemic_integrity_count']}):")

@@ -381,6 +381,125 @@ def next_lead_number(leads_text: str) -> int:
     return (max(nums) + 1) if nums else 1
 
 
+# ---------------------------------------------------------------------------
+# FRIC-654: Cross-check newly added sources against open book/page leads
+# ---------------------------------------------------------------------------
+
+_BOOK_PAGE_LOCATOR_RE = re.compile(
+    r"\b(?:deed\s+|will\s+|probate\s+|land\s+|court\s+|parish\s+|marriage\s+)?"
+    r"(?:book|bk\.?|liber|vol(?:ume)?\.?|libro|register|reg\.?)\s+"
+    r"(?P<book>[A-Za-z0-9]{1,8})\b"
+    r"[^\n.;]{0,36}?"
+    r"\b(?:pp?\.?|pages?|fols?\.?|folios?)\s*"
+    r"(?P<p1>\d{1,5}[rv]?)"
+    r"(?:\s*[-–—]\s*(?P<p2>\d{1,5}[rv]?))?\b",
+    re.I,
+)
+_FILM_IMAGE_LOCATOR_RE = re.compile(
+    r"\b(?P<kind>dgs|fhl)\s*(?P<film>\d{6,10})\b[^\n.;]{0,40}?\b(?:img|image|frame)s?\s*(?P<img1>\d{1,5})(?:\s*[-–—]\s*(?P<img2>\d{1,5}))?\b",
+    re.I,
+)
+_LEAD_HEADER_RE = re.compile(r"(?m)^###\s+(LEAD-\d+)\s+[—-]\s+(.+?)\s*$")
+_LEAD_STATE_RE = re.compile(r"(?m)^-\s+\*\*State:\*\*\s*`([^`]+)`")
+
+
+def _expand_page_tokens(p1: str, p2: str | None) -> list[str]:
+    a = p1.lower().strip()
+    if not p2:
+        return [a]
+    b = p2.lower().strip()
+    out = [a]
+    if b != a:
+        out.append(b)
+    m1 = re.match(r"^(\d+)([rv]?)$", a)
+    m2 = re.match(r"^(\d+)([rv]?)$", b)
+    if m1 and m2:
+        n1, n2 = int(m1.group(1)), int(m2.group(1))
+        if n1 <= n2 and (n2 - n1) <= 10:
+            for n in range(n1, n2 + 1):
+                tok = str(n)
+                if tok not in out:
+                    out.append(tok)
+    return out
+
+
+def extract_book_page_locators(text: str) -> set[tuple[str, str]]:
+    """Extract normalized `(book/film, page/image)` locators from source or lead prose (FRIC-654)."""
+    if not text:
+        return set()
+    locs: set[tuple[str, str]] = set()
+    for m in _BOOK_PAGE_LOCATOR_RE.finditer(text):
+        bk = m.group("book").lower().strip(".")
+        if bk in {"of", "the", "in", "on", "at", "to", "by", "and", "or", "no"}:
+            continue
+        for pg in _expand_page_tokens(m.group("p1"), m.group("p2")):
+            locs.add((f"book:{bk}", f"p:{pg}"))
+    for m in _FILM_IMAGE_LOCATOR_RE.finditer(text):
+        kind = m.group("kind").lower()
+        film = m.group("film").lstrip("0") or "0"
+        for img in _expand_page_tokens(m.group("img1"), m.group("img2")):
+            locs.add((f"{kind}:{film}", f"img:{img}"))
+    return locs
+
+
+def find_open_leads_matching_sources(
+    added_sources: list[dict],
+    leads_text: str,
+    *,
+    closing_lead_ids: set[str] | None = None,
+) -> list[dict]:
+    """Find open leads in research-leads.md naming the same book/page or film/image as newly added sources."""
+    if not added_sources or not leads_text:
+        return []
+    closing = set(closing_lead_ids or ())
+    headers = list(_LEAD_HEADER_RE.finditer(leads_text))
+    if not headers:
+        return []
+
+    open_leads: list[tuple[str, str, str, set[tuple[str, str]]]] = []
+    for idx, hm in enumerate(headers):
+        lid = hm.group(1)
+        if lid in closing:
+            continue
+        ltitle = hm.group(2).strip()
+        start = hm.start()
+        end = headers[idx + 1].start() if idx + 1 < len(headers) else len(leads_text)
+        block = leads_text[start:end]
+        sm = _LEAD_STATE_RE.search(block)
+        lstate = sm.group(1).strip().lower() if sm else "inbox"
+        if lstate in {"closed", "merged", "resolved"}:
+            continue
+        llocs = extract_book_page_locators(block)
+        if llocs:
+            open_leads.append((lid, ltitle, lstate, llocs))
+
+    if not open_leads:
+        return []
+
+    matches: list[dict] = []
+    for src in added_sources:
+        sid = str(src.get("id") or "")
+        stitle = str(src.get("title") or "")
+        sblob = " ".join(
+            str(src.get(k) or "") for k in ("title", "review", "notes", "citation", "path", "url")
+        )
+        slocs = extract_book_page_locators(sblob)
+        if not slocs:
+            continue
+        for lid, ltitle, lstate, llocs in open_leads:
+            overlap = sorted(slocs & llocs)
+            if overlap:
+                matches.append({
+                    "source_id": sid,
+                    "source_title": stitle[:160],
+                    "lead_id": lid,
+                    "lead_title": ltitle[:160],
+                    "lead_state": lstate,
+                    "matched_locators": [f"{a} {b}" for a, b in overlap[:5]],
+                })
+    return matches
+
+
 _REL_STATUS_STRENGTH: dict[str, int] = {
     "verified": 90,
     "documented": 85,
@@ -718,9 +837,11 @@ def _apply_patch(
         "legacy_status_mappings": [],
         "epistemic_warnings": [],
         "proof_advisory": [],
+        "open_leads_matching_added_sources": [],
     }
 
     # 1. Sources (supports placeholder key "alias" or id="auto" mapped cleanly across patch)
+    added_source_records: list[dict] = []
     for raw_src in patch.get("add_sources", []):
         src = dict(raw_src)
         alias = src.pop("alias", None)
@@ -774,6 +895,7 @@ def _apply_patch(
         source_ids.add(sid)
         sources_by_id[sid] = src
         summary["added_sources"].append(sid)
+        added_source_records.append(src)
 
     def resolve_source(sid: str) -> str:
         return alias_map.get(sid, alias_map.get(sid[1:], sid) if isinstance(sid, str) and sid.startswith("@") else sid)
@@ -1530,6 +1652,16 @@ def _apply_patch(
             ltext = ltext.rstrip() + "\n" + "".join(append_blocks)
         staged_leads = ltext
 
+    # 5a. FRIC-654 non-blocking advisory: surface open leads naming the same book/page or film/image
+    if added_source_records and leads_path.is_file():
+        active_leads_text = staged_leads if staged_leads is not None else leads_path.read_text(encoding="utf-8")
+        closing_ids = {str(cl.get("id") or "") for cl in patch.get("close_leads", []) if isinstance(cl, dict)}
+        summary["open_leads_matching_added_sources"] = find_open_leads_matching_sources(
+            added_source_records,
+            active_leads_text,
+            closing_lead_ids=closing_ids,
+        )
+
     # 5b. RFC-006 non-blocking proof-audit advisory over relationships added/updated in this delta
     touched_rel_keys: set[str] = set()
     for raw_r in list(patch.get("add_relationships", [])) + list(patch.get("update_relationships", [])):
@@ -1697,6 +1829,11 @@ def main(argv: list[str] | None = None) -> int:
             print(f"[PROOF AUDIT ADVISORY] {len(summary['proof_advisory'])} touched edge(s) flagged:")
             for line in summary["proof_advisory"][:10]:
                 print(line)
+        if summary.get("open_leads_matching_added_sources"):
+            hits = summary["open_leads_matching_added_sources"]
+            print(f"[OPEN LEADS MATCHING ADDED SOURCES] {len(hits)} open lead(s) name the same book/page or film/image (consider closing via close_leads):")
+            for h in hits[:10]:
+                print(f"  - {h['lead_id']} [{h['lead_state']}] ({', '.join(h['matched_locators'])}) <-> {h['source_id']}: {h['lead_title']}")
     return 0
 
 
