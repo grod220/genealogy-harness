@@ -114,6 +114,7 @@ RATE_POLICIES: dict[str, dict] = {
     "familysearch.org": {
         "max_concurrent": 1,
         "max_queries_per_session": 60,
+        "max_queries_per_10_minutes": 25,
         "max_queries_per_hour": 300,
         "max_queries_per_day": None,
         "min_delay_seconds": 1.0,
@@ -132,7 +133,7 @@ RATE_POLICIES: dict[str, dict] = {
     "ancestry.com": {
         "max_concurrent": 1,
         "max_queries_per_session": 100,
-        "max_queries_per_hour": 400,
+        "max_queries_per_hour": 180,
         "max_queries_per_day": None,
         "min_delay_seconds": 1.0,
         "recommended_jitter_seconds": "1.0-2.5",
@@ -1106,6 +1107,24 @@ def _usage_totals(usage_log: list[dict], now: datetime) -> tuple[int, int]:
     return last_hour, last_24h
 
 
+def _burst_wait(usage_log: list[dict], cap: int, now: datetime, minutes: int = 10) -> tuple[int, datetime | None]:
+    """Queries recorded in the last `minutes`, and when that total falls below `cap` (None if it already is)."""
+    window = timedelta(minutes=minutes)
+    hits = sorted(
+        (dt, int(item.get("queries", 0)))
+        for item in usage_log
+        if (dt := _parse_iso(item.get("ts_utc"))) is not None and dt > now - window
+    )
+    total = left = sum(q for _, q in hits)
+    until = None
+    for dt, q in hits:
+        if left < cap:
+            break
+        left -= q
+        until = dt + window
+    return total, until
+
+
 def render_prompt_guardrail(origin: str, max_queries: int, policy: dict, session_allowance: int | None = None) -> str:
     """Return a concise, strict pacing contract block to paste into browser subagent prompts."""
     canon = normalize_origin(origin)
@@ -1129,6 +1148,11 @@ def render_prompt_guardrail(origin: str, max_queries: int, policy: dict, session
             )
         ),
         f"- Mandatory human-paced throttle: wait at least {delay} seconds (prefer {jitter}s varied pause) BEFORE every navigation, form submission, or next-page click.",
+        *(
+            [f"- Never make more than {policy['max_queries_per_10_minutes']} loads in any 10 minutes."]
+            if policy.get("max_queries_per_10_minutes")
+            else []
+        ),
         f"- Single-tab serial access only (max_concurrent={policy['max_concurrent']}); NEVER open extra tabs or fire parallel requests.",
         f"- Prefer single-page high-leverage views/exports; FORBIDDEN: {forbidden or 'automated polling or burst loops'}.",
         "- IMMEDIATE HARD STOP: if you observe HTTP 429, HTTP 403, any rate-limit/bot/security banner, CAPTCHA/Turnstile, or repeated slow error, STOP IMMEDIATELY without retrying, do not refresh, and report the exact message so cooldown can be logged.",
@@ -1808,6 +1832,16 @@ def evaluate_budget(
         rem_day = None
         max_session = eff_session_cap
         allowed_queries = min(max_session, rem_hour)
+
+    # Back-to-back sessions can each stay inside the session and hourly caps and still burst.
+    burst_cap = policy.get("max_queries_per_10_minutes")
+    if burst_cap:
+        last_10_min, wait_until = _burst_wait(usage_log, int(burst_cap), now)
+        if wait_until is not None:
+            reasons.append(
+                f"10-minute query budget exhausted ({last_10_min}/{burst_cap}), "
+                f"wait until {wait_until.isoformat(timespec='seconds')}"
+            )
 
     eff_policy = dict(policy)
     if eff_scale < 1.0:

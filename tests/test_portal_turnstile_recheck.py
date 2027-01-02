@@ -47,6 +47,24 @@ class PortalTurnstileRecheckTests(unittest.TestCase):
                 self.assertEqual(b["status"], "turnstile_recheck")
                 self.assertIn(canon, b["prompt_guardrail"])
 
+    def test_back_to_back_familysearch_sessions_wait_for_the_10_minute_budget(self) -> None:
+        def budget(minutes: int) -> dict:
+            return portal_status.evaluate_budget(
+                "familysearch.org", 5, path=self.psp, now=self.now + timedelta(minutes=minutes)
+            )
+
+        portal_status.record_usage("familysearch.org", queries=5, owner="w1", status="ok", path=self.psp, now=self.now)
+        self.assertTrue(budget(2)["allowed"])
+        portal_status.record_usage(
+            "familysearch.org", queries=30, owner="w2", status="ok", path=self.psp, now=self.now + timedelta(minutes=3)
+        )
+        blocked = budget(11)
+        self.assertFalse(blocked["allowed"])
+        ready = (self.now + timedelta(minutes=13)).isoformat(timespec="seconds")
+        self.assertTrue(any(ready in reason for reason in blocked["reasons"]), blocked["reasons"])
+        self.assertTrue(budget(13)["allowed"])
+        self.assertIn("more than 25 loads in any 10 minutes", budget(13)["prompt_guardrail"])
+
     def test_newspapers_uses_progressive_turnstile_ladder_and_strict_portals_keep_long_cooldowns(self) -> None:
         r_news = portal_status.record_usage(
             "newspapers.com", queries=1, owner="w1", status="turnstile", path=self.psp, now=self.now,
