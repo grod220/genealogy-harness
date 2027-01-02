@@ -626,6 +626,136 @@ class TestOpenArchivesEngine(unittest.TestCase):
             hints = open_archives.format_brief_hints("Montevideo Uruguay", archive_root=fake_root)
             self.assertTrue(any("open-archives discover" in h for h in hints), hints)
 
+    def test_us_census_1950_adapter_and_subdomain_safety_offline(self) -> None:
+        # Unlisted subdomains of an open host must NOT be auto-approved as open
+        self.assertEqual(open_archives.check_host("https://archief.amsterdam/example")["status"], "open")
+        self.assertEqual(open_archives.check_host("https://unlisted.archief.amsterdam/example")["status"], "unknown")
+        self.assertEqual(open_archives.check_host("https://apps.ilsos.gov/isavital/deathsrch.jsp")["status"], "gated")
+
+        # NARA 1950 search API is tagged OCR while IIIF scans are open primary images
+        self.assertEqual(
+            open_archives.check_host("https://1950census.archives.gov/api/search?state=CA&name=Vance").get("route_scope"),
+            "ocr",
+        )
+        scan_url = open_archives.nara_1950_scan_url("1950census/99001122-Oregon/sheet-0003.jpg")
+        self.assertEqual(open_archives.check_host(scan_url)["status"], "open")
+        self.assertIsNone(open_archives.check_host(scan_url).get("route_scope"))
+
+        fake_1950 = json.dumps({
+            "total": 1,
+            "page": 1,
+            "results": [
+                {
+                    "scheduleId": "100001",
+                    "state": "Oregon",
+                    "abbr": "OR",
+                    "county": "Multnomah",
+                    "ed": "10-10",
+                    "image": "1950census/99001122-Oregon/sheet-0003.jpg",
+                    "highlight": {"transcribe.name": ["Arthur Vance"]},
+                    "transcribe": [{"name": "Arthur Vance", "row": 1}],
+                }
+            ],
+        })
+        res = open_archives.query_us_census_1950(state="Oregon", name="Vance", fetch_fn=lambda _u: fake_1950)
+        self.assertEqual(res["route_scope"], "ocr")
+        self.assertTrue(res["lead_only"])
+        self.assertEqual(res["returned"], 1)
+        self.assertIn("/iiif/2/", res["hits"][0]["scan_url"])
+
+        # Brief hints surface 1950 Census for 1950-era US & Puerto Rico relatives
+        pr_1950_hints = open_archives.format_brief_hints("Born 1920 Puerto Rico; lived 1950 San Juan")
+        self.assertTrue(any("us-census-1950" in h for h in pr_1950_hints), pr_1950_hints)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp) / "sheet.jpg"
+            saved = open_archives.query_us_census_1950(
+                fetch_scan="1950census/99001122-Oregon/sheet-0003.jpg",
+                scan_dest=dest,
+                download_fn=lambda _u, p: p.write_bytes(b"\xff\xd8\xff\xe0JPEGDATA"),
+            )
+            self.assertEqual(saved["saved_path"], str(dest.resolve()))
+
+    def test_living_redaction_edge_cases_and_fric575_identity_basis(self) -> None:
+        from genealogy_harness.engine import check_contribution, export_gedcom
+
+        # Explicit living=True must NOT be overridden by a cemetery plot
+        self.assertTrue(
+            export_gedcom.is_living_person(
+                {"living": True, "events": [{"type": "cemetery", "place": "Oak Hill Cemetery", "note": "Reserved plot"}]},
+                current_year=2027,
+            )
+        )
+        # Open-ended 'after YYYY' death or future year must NOT treat person as deceased
+        self.assertTrue(
+            export_gedcom.is_living_person(
+                {"birth": "1955", "events": [{"type": "death", "date": "after 2024"}]},
+                current_year=2027,
+            )
+        )
+        self.assertTrue(
+            export_gedcom.is_living_person(
+                {"birth": "1955", "events": [{"type": "cemetery", "place": "Pine Hill", "note": "Pre-need double stone"}]},
+                current_year=2027,
+            )
+        )
+        # Confirmed past death date still marks person deceased
+        self.assertFalse(
+            export_gedcom.is_living_person(
+                {"birth": "1955", "events": [{"type": "death", "date": "2022-04-10"}]},
+                current_year=2027,
+            )
+        )
+
+        # FRIC-575: identity_basis='inferred_same_person' blocks documented/verified parent promotion,
+        # and partial-name linkage to an existing tree parent triggers a warning
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "family").mkdir()
+            (root / "family/tree.json").write_text(
+                json.dumps({
+                    "root": "pChild",
+                    "people": [
+                        {"id": "pChild", "name": "Anna Mercer"},
+                        {"id": "pParent", "name": "Johann Christian Mercer"},
+                    ],
+                    "relationships": [],
+                }),
+                encoding="utf-8",
+            )
+            delta_block = {
+                "add_sources": [{"id": "S1", "title": "Burial 1840", "source_grade": "primary_original", "review": "daughter of Christian"}],
+                "add_relationships": [
+                    {
+                        "type": "parent",
+                        "parent": "pParent",
+                        "child": "pChild",
+                        "status": "documented",
+                        "identity_basis": "inferred_same_person",
+                        "sources": ["S1"],
+                    }
+                ],
+            }
+            issues_b, _ = check_contribution.preverify_lint(delta_block, root=root)
+            self.assertTrue(any("identity_basis='inferred_same_person'" in i for i in issues_b), issues_b)
+
+            delta_warn = {
+                "add_sources": [{"id": "S1", "title": "Baptism 1795", "source_grade": "primary_original", "review": "mother named Metje"}],
+                "add_relationships": [
+                    {
+                        "type": "parent",
+                        "parent": "pParent",
+                        "child": "pChild",
+                        "status": "documented",
+                        "note": "Mother called Metje in entry",
+                        "sources": ["S1"],
+                    }
+                ],
+            }
+            issues_w, warns_w = check_contribution.preverify_lint(delta_warn, root=root)
+            self.assertEqual(issues_w, [])
+            self.assertTrue(any("FRIC-575" in w for w in warns_w), warns_w)
+
 
 if __name__ == "__main__":
     unittest.main()

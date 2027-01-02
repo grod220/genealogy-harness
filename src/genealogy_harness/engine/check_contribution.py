@@ -364,6 +364,59 @@ def preverify_lint(patch: dict, root: Path | None = None, *, delta_name: str = "
                     f"transcription/quote still contains unresolved uncertainty marker(s) ({uniq}); "
                     "resolve the reading first or downgrade to 'likely'/'candidate'"
                 )
+            # FRIC-575: Distinguish "entry names parent X" from "X is existing tree person Y".
+            if str(rel.get("type") or "parent").strip().lower() == "parent":
+                id_basis = str(rel.get("identity_basis") or "").strip().lower()
+                if id_basis in {"inferred_same_person", "unlinked_name"}:
+                    issues.append(
+                        f"{delta_name}: {op_name}[{idx}] grades parent edge '{status}' with "
+                        f"identity_basis='{id_basis}'; naming a parent in one entry does not by itself "
+                        "document identity with an existing person — downgrade to 'likely'/'strongly_supported' "
+                        "or cite independent identifying proof and set identity_basis='direct_match'"
+                    )
+                elif not id_basis and rel.get("parent"):
+                    # Check whether an already-existing parent's multi-token name is corroborated in the cited text/note
+                    tree_path = scan_root / "family/tree.json"
+                    if tree_path.is_file():
+                        try:
+                            if "_existing_people_cache" not in locals():
+                                _t_obj = json.loads(tree_path.read_text(encoding="utf-8"))
+                                _existing_people_cache = {
+                                    str(p["id"]): str(p.get("name") or "")
+                                    for p in (_t_obj.get("people") or [])
+                                    if isinstance(p, dict) and p.get("id")
+                                }
+                        except (OSError, ValueError):
+                            _existing_people_cache = {}
+                        par_id = str(rel.get("parent") or "")
+                        par_name = _existing_people_cache.get(par_id, "")
+                        if par_name:
+                            par_toks = [
+                                t for t in re.findall(r"[a-z]{3,}", par_name.lower())
+                                if t not in {"mrs", "sir", "von", "van", "der", "den", "del", "the", "and"}
+                            ]
+                            if len(par_toks) >= 2:
+                                ev_blob = " ".join(
+                                    [
+                                        str(rel.get("note") or ""),
+                                        str(rel.get("append_note") or ""),
+                                        *(
+                                            " ".join(
+                                                str((patch_sources.get(sid) or sources_by_id.get(sid) or {}).get(k) or "")
+                                                for k in ("title", "review", "literal_quote", "notes")
+                                            )
+                                            for sid in sids
+                                        ),
+                                    ]
+                                ).lower()
+                                matched = [t for t in set(par_toks) if t in ev_blob]
+                                if len(matched) < 2:
+                                    warnings.append(
+                                        f"{delta_name}: {op_name}[{idx}] links '{status}' parent edge to existing "
+                                        f"person '{par_id}' ({par_name}) while note/cited source(s) match <2 name tokens "
+                                        f"({matched or 'none'}); verify whether the entry literally identifies this person "
+                                        "or merely names a namesake/partial name (FRIC-575: set identity_basis or explain linkage in note)"
+                                    )
 
     # 3b. Block verified/documented person records whose own/cited quotes contain unresolved uncertainty markers
     for op_name in ("add_people", "update_people"):

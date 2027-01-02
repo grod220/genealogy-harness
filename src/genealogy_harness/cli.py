@@ -74,6 +74,7 @@ _DELEGATABLE_ENGINE_MODULES = frozenset({
     "htr_search.py",
     "hypotheses.py",
     "image_broker.py",
+    "open_archives.py",
     "portal_status.py",
     "private_evidence.py",
     "query_variants.py",

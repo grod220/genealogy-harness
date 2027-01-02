@@ -36,6 +36,21 @@ import xml.etree.ElementTree as ET
 from genealogy_harness.config import ARCHIVE_CONFIG_FILENAME, resolve_archive_root
 
 
+PUBLIC_WEB_DISCOVERY = (
+    "After local checks, if the usual sources stall or before proposing online exhaustion, "
+    "check `python3 tools/open_archives.py discover --country \"<country>\"` (cached 116-country source directory), "
+    "`python3 tools/open_archives.py us-census-1940` / `us-census-1950` for open U.S. Census leads + direct NARA scans, "
+    "or use an available public web search tool within scope without a site filter. Try the historical "
+    "place, date range and record type in the local language; when an archive has not digitized records, search "
+    "ancestor names and historical places inside archival file titles to identify exact shelfmarks. Follow citations "
+    "from local societies, university collections and specialist publications. Keep living people and private data out of queries. "
+    "Before unattended fetches run `python3 tools/open_archives.py check URL --require-open --json`. "
+    "Proceed only on exit 0. For unknown URLs (4), hand the exact public link and question to the "
+    "coordinator for individual assessment. If search is unavailable, hand off the query. "
+    "Search snippets, file titles, OCR datasets and unread pages are leads only. Never count them as proof or exhaustion."
+)
+
+
 @dataclass(frozen=True)
 class OpenArchiveAdapter:
     id: str
@@ -207,6 +222,51 @@ OPEN_ARCHIVES: tuple[OpenArchiveAdapter, ...] = (
         notes="PP-OCR machine readings (~92% exact name agreement; lead-only). Always open/download the NARA S3 scan URL before citing or patching.",
     ),
     OpenArchiveAdapter(
+        id="us-census-1950-open",
+        name="U.S. National Archives — Open 1950 U.S. Census Search API & IIIF Scans",
+        regions=("us_general", "puerto_rico"),
+        keywords=(
+            "1950 census", "us census", "united states census", "census 1950",
+            "nara 1950", "1950census", "federal census", "puerto rico",
+        ),
+        host="1950census.archives.gov",
+        endpoint="https://1950census.archives.gov/api/search (`genealogy open-archives us-census-1950`) & IIIF full-res scans",
+        access_method="Open official NARA JSON name-index API + direct unauthenticated IIIF JPEG scans (zero Cloudflare, covers all states + DC + Puerto Rico/territories)",
+        holdings="Official 1950 U.S. Census schedules & machine-assisted name transcriptions across all 50 states, D.C., Puerto Rico, and territories",
+        notes="Search API uses automated OCR/transcription leads; always inspect/download the IIIF primary JPEG scan (`--fetch-scan`) before citing or patching.",
+    ),
+    OpenArchiveAdapter(
+        id="ma-digital-commonwealth",
+        name="Digital Commonwealth — Massachusetts Open Collections JSON API",
+        regions=("us_general", "massachusetts"),
+        keywords=("massachusetts", "boston", "salem", "worcester", "plymouth", "digital commonwealth", "new england"),
+        host="www.digitalcommonwealth.org",
+        endpoint="https://www.digitalcommonwealth.org/search.json?q=<query>",
+        access_method="Open Blacklight JSON API & IIIF public-domain images (no login/PoW)",
+        holdings="Massachusetts municipal archives, directories, photographs, maps, and town records",
+        aliases=("digitalcommonwealth.org",),
+    ),
+    OpenArchiveAdapter(
+        id="mo-sos-death-certificates",
+        name="Missouri Secretary of State — Digital Death Certificates (1910-1975)",
+        regions=("us_general", "missouri"),
+        keywords=("missouri", "st louis", "kansas city", "death certificate", "sos mo"),
+        host="s1.sos.mo.gov",
+        endpoint="https://s1.sos.mo.gov/Records/Archives/ArchivesMvc/DeathCertificates",
+        access_method="Open public index & direct public-domain Missouri death certificate PDF scans (no login)",
+        holdings="Official statewide Missouri death certificates 1910-1975 naming parents, birthplaces, informants, and burial places",
+    ),
+    OpenArchiveAdapter(
+        id="ga-archives-vault",
+        name="Georgia Archives Virtual Vault (CONTENTdm JSON & IIIF)",
+        regions=("us_general", "georgia"),
+        keywords=("georgia", "atlanta", "savannah", "gadeaths", "georgia archives"),
+        host="vault.georgiaarchives.org",
+        endpoint="https://vault.georgiaarchives.org/digital/bl/dmwebservices/index.php & /digital/iiif/<alias>/<ptr>/full/full/0/default.jpg",
+        access_method="Open CONTENTdm JSON API & direct IIIF JPEG downloads (no login/PoW)",
+        holdings="Georgia death certificates (1919-1943), county deeds/wills, and historical photographs",
+    ),
+    OpenArchiveAdapter(
         id="nara-catalog-api",
         name="U.S. National Archives (NARA) Catalog API",
         regions=("us_general", "puerto_rico"),
@@ -256,7 +316,7 @@ OPEN_ARCHIVES: tuple[OpenArchiveAdapter, ...] = (
         endpoint="https://www.dloc.com/ & https://ufdcimages.uflib.ufl.edu/UF/...",
         access_method="Open HTTP METS XML, page OCR text, and native JP2 scans",
         holdings="Digitized 19th- and early-20th-century Puerto Rican, Caribbean, and Florida newspapers, gazettes, and directories",
-        aliases=("dloc.com", "www.dloc.com", "ufdc.ufl.edu", "www.ufdc.ufl.edu"),
+        aliases=("ufdc.ufl.edu", "www.ufdc.ufl.edu"),
     ),
     OpenArchiveAdapter(
         id="nyc-historical-vital-records",
@@ -404,7 +464,7 @@ OPEN_ARCHIVES: tuple[OpenArchiveAdapter, ...] = (
         id="compgen-digibib-iiif",
         name="CompGen DigiBib Open REST & IIIF API",
         regions=("germany", "prussia", "saxony_anhalt", "westphalia"),
-        keywords=("digibib", "compgen", "adressbuch", "adressbuecher", "magdeburg"),
+        keywords=("digibib", "compgen", "adressbuch", "adressbuecher", "magdeburg", "ofb", "ortssippenbuch", "ortsfamilienbuch"),
         host="www.digibib.genealogy.net",
         endpoint="https://www.digibib.genealogy.net/viewer/api/v1/records/list & /viewer/api/v1/records/<id>/manifest/",
         access_method="Open REST & IIIF v2/v3 API (query `/viewer/api/v1/` JSON/IIIF directly)",
@@ -1007,9 +1067,10 @@ GATED_HOSTS: tuple[GatedHostEntry, ...] = (
     GatedHostEntry(
         host="gov.genealogy.net",
         gate_type="anubis_pow",
-        regions=("germany", "prussia"),
+        regions=("germany", "hessen", "prussia"),
         reason="CompGen GOV gazetteer serves Anubis PoW challenge.",
         open_alternative="Use `www.lagis-hessen.de` Ortslexikon API, `sru.k10plus.de`, or `www2.landesarchiv-bw.de`.",
+        keywords=("gov", "gazetteer", "hessen", "kurhessen", "frankenau"),
     ),
     GatedHostEntry(
         host="adressbuecher.genealogy.net",
@@ -1038,9 +1099,10 @@ GATED_HOSTS: tuple[GatedHostEntry, ...] = (
     GatedHostEntry(
         host="ofb.genealogy.net",
         gate_type="anubis_pow",
-        regions=("germany",),
+        regions=("germany", "prussia"),
         reason="CompGen OFB portal serves Anubis PoW challenge.",
         open_alternative="Skip without bypassing; inspect primary registers via Matricula, state archives, or signed-in Archion.",
+        keywords=("ofb", "ortssippenbuch", "ortsfamilienbuch", "online-ofb"),
     ),
     GatedHostEntry(
         host="www.bavarikon.de",
@@ -1135,7 +1197,7 @@ GATED_HOSTS: tuple[GatedHostEntry, ...] = (
         gate_type="bot_detection",
         regions=("us_general", "europe"),
         reason="HathiTrust HTML `/Record/` pages return HTTP 403 automated scrape block.",
-        open_alternative="Query ONLY `https://catalog.hathitrust.org/api/volumes/brief/...` JSON API or `archive.org`.",
+        open_alternative="Query ONLY HathiTrust Bibliographic API (`https://catalog.hathitrust.org/api/volumes/brief/...`) or `archive.org`.",
         keywords=("hathitrust",),
     ),
     GatedHostEntry(
@@ -1183,6 +1245,14 @@ GATED_HOSTS: tuple[GatedHostEntry, ...] = (
         regions=("us_general", "europe"),
         reason="Geni serves human-verification challenges and hosts user-compiled secondary trees.",
         open_alternative="Skip without bypassing; verify claims in primary archival registers.",
+    ),
+    GatedHostEntry(
+        host="apps.ilsos.gov",
+        gate_type="bot_detection",
+        regions=("us_general",),
+        reason="Illinois Secretary of State CyberDrive vital indexes return Akamai HTTP 403 Access Denied to non-browser clients.",
+        open_alternative="Inspect in a visible browser or check FamilySearch Illinois vital collections and Internet Archive.",
+        keywords=("illinois", "chicago", "ilsos", "cyberdrive"),
     ),
     GatedHostEntry(
         host="cemla.com",
@@ -1235,6 +1305,13 @@ def _load_custom_registry(
                 cfg_Section = {}
 
     extra_open: list[OpenArchiveAdapter] = []
+    ext_map: dict[str, dict[str, Any]] = {}
+    raw_ext = cfg_Section.get("adapter_extensions")
+    if isinstance(raw_ext, dict):
+        for k, v in raw_ext.items():
+            if isinstance(v, dict):
+                ext_map[str(k)] = v
+
     for item in cfg_Section.get("adapters") or []:
         if isinstance(item, dict) and item.get("id") and item.get("host"):
             extra_open.append(
@@ -1251,6 +1328,27 @@ def _load_custom_registry(
                     aliases=tuple(str(a) for a in (item.get("aliases") or ())),
                 )
             )
+
+    merged_builtins: list[OpenArchiveAdapter] = []
+    for a in OPEN_ARCHIVES:
+        ext = ext_map.get(a.id)
+        if ext:
+            merged_builtins.append(
+                OpenArchiveAdapter(
+                    id=a.id,
+                    name=a.name,
+                    regions=tuple(dict.fromkeys((*a.regions, *(str(r) for r in (ext.get("regions") or ()))))),
+                    keywords=tuple(dict.fromkeys((*a.keywords, *(str(k) for k in (ext.get("keywords") or ()))))),
+                    host=a.host,
+                    endpoint=a.endpoint,
+                    access_method=a.access_method,
+                    holdings=a.holdings,
+                    notes=str(ext.get("notes") or a.notes),
+                    aliases=tuple(dict.fromkeys((*a.aliases, *(str(al) for al in (ext.get("aliases") or ()))))),
+                )
+            )
+        else:
+            merged_builtins.append(a)
 
     extra_browser: list[BrowserOnlyPortalEntry] = []
     for item in cfg_Section.get("browser_only_portals") or []:
@@ -1281,7 +1379,7 @@ def _load_custom_registry(
             )
 
     return (
-        (*extra_open, *OPEN_ARCHIVES),
+        (*extra_open, *merged_builtins),
         (*extra_browser, *BROWSER_ONLY_PORTALS),
         (*extra_gated, *GATED_HOSTS),
     )
@@ -1330,6 +1428,8 @@ def check_host(url_or_host: str, *, archive_root: Path | None = None) -> dict[st
     elif host in {"huggingface.co", "datasets-server.huggingface.co"}:
         if "trans-co/us-census" in target.lower() or "americanstories" in target.lower():
             scope = "ocr"
+    elif host == "1950census.archives.gov" and path.startswith("/api/search"):
+        scope = "ocr"
     if result.get("adapter_id") == "hathitrust-bib-api":
         scope = "catalog"
     if scope:
@@ -1400,17 +1500,27 @@ def _check_access_tier(url_or_host: str, *, archive_root: Path | None = None) ->
                 "entry": asdict(g),
             }
 
+    # Pass 1: exact host match (including bare/www.) takes precedence over alias matches
     for a in open_list:
         if a.id == "hathitrust-bib-api":
             continue
         ahost = a.host.lower()
+        bare_a = ahost.removeprefix("www.")
+        if host == ahost or (not ahost.startswith("local:") and host in {bare_a, f"www.{bare_a}"}):
+            return {
+                "host": host,
+                "status": "open",
+                "adapter_id": a.id,
+                "endpoint": a.endpoint,
+                "holdings": a.holdings,
+                "entry": asdict(a),
+            }
+    # Pass 2: explicit alias match
+    for a in open_list:
+        if a.id == "hathitrust-bib-api":
+            continue
         aaliases = tuple(al.lower() for al in a.aliases)
-        if (
-            host == ahost
-            or host in aaliases
-            or (not ahost.startswith("local:") and host.endswith("." + ahost))
-            or any(host.endswith("." + al) for al in aaliases)
-        ):
+        if host in aaliases or any(host in {al.removeprefix("www."), f"www.{al.removeprefix('www.')}"} for al in aaliases):
             return {
                 "host": host,
                 "status": "open",
@@ -1951,6 +2061,8 @@ HF_AMERICAN_STORIES_RESOLVE = "https://huggingface.co/datasets/dell-research-har
 HF_US_CENSUS_1940_API = "https://huggingface.co/api/datasets/trans-co/us-census/tree/main/1940_cleaned/people"
 HF_US_CENSUS_1940_RESOLVE = "https://huggingface.co/datasets/trans-co/us-census/resolve/main/1940_cleaned/people"
 NARA_1940_SCAN_BASE = "https://nara-1940-census.s3.us-east-2.amazonaws.com"
+NARA_1950_API_SEARCH = "https://1950census.archives.gov/api/search"
+NARA_1950_IIIF_BASE = "https://1950census.archives.gov/iiif/2"
 US_CENSUS_1940_ATTRIBUTION = (
     "Transcription Collective, US Census: open readings of the handwritten pages, "
     "https://huggingface.co/datasets/trans-co/us-census, CC BY 4.0"
@@ -2856,6 +2968,143 @@ def query_us_census_1940(
 
 
 # ---------------------------------------------------------------------------
+# U.S. National Archives Open 1950 U.S. Census Search API & IIIF Scans
+# ---------------------------------------------------------------------------
+
+_US_CENSUS_1950_STATES: dict[str, str] = {
+    **_US_CENSUS_1940_STATES,
+    "ak": "Alaska",
+    "hi": "Hawaii",
+    "pr": "Puerto Rico",
+    "gu": "Guam",
+    "vi": "Virgin Islands",
+    "as": "American Samoa",
+    "cz": "Panama Canal Zone",
+}
+_US_CENSUS_1950_STATE_LOOKUP: dict[str, str] = {
+    **{code: code.upper() for code in _US_CENSUS_1950_STATES},
+    **{name.lower(): code.upper() for code, name in _US_CENSUS_1950_STATES.items()},
+    "washington dc": "DC",
+    "washington d.c.": "DC",
+    "d.c.": "DC",
+}
+
+
+def nara_1950_scan_url(image_path: str, *, width: int = 2400) -> str:
+    """Build a direct public-domain NARA 1950 Census IIIF JPEG scan URL from an API `image` path."""
+    cleaned = (image_path or "").strip()
+    if not cleaned:
+        return ""
+    if cleaned.startswith(("http://", "https://")):
+        if cleaned.endswith("/info.json"):
+            base = cleaned[: -len("/info.json")]
+            return f"{base}/full/{max(400, int(width))},/0/default.jpg"
+        return cleaned
+    return f"{NARA_1950_IIIF_BASE}/{quote(cleaned.lstrip('/'), safe='')}/full/{max(400, int(width))},/0/default.jpg"
+
+
+def query_us_census_1950(
+    *,
+    state: str = "",
+    county: str = "",
+    ed: str = "",
+    name: str = "",
+    page: int = 1,
+    size: int = 25,
+    fetch_scan: str = "",
+    scan_dest: Path | str | None = None,
+    width: int = 2400,
+    cache_dir: Path | str | None = None,
+    fetch_fn=None,
+    download_fn=None,
+) -> dict[str, Any]:
+    """Query NARA's open 1950 U.S. Census JSON API & download primary IIIF JPEG scans (zero Cloudflare)."""
+    if fetch_scan.strip():
+        url = nara_1950_scan_url(fetch_scan, width=width)
+        raw_name = Path(fetch_scan.strip().split("/full/")[0].split("?")[0]).name
+        fname = raw_name if raw_name.lower().endswith((".jpg", ".jpeg")) else "nara_1950_scan.jpg"
+        dest = (
+            Path(scan_dest).expanduser().resolve()
+            if scan_dest
+            else (_open_archives_cache_dir(cache_dir) / "us_census_1950" / "scans" / fname)
+        )
+        if download_fn is not None:
+            download_fn(url, dest)
+        else:
+            _polite_download_file(url, dest, timeout=180)
+        head = dest.read_bytes()[:12] if dest.is_file() else b""
+        if not head.startswith(b"\xff\xd8\xff"):
+            chal = detect_http200_challenge(content_type="", payload=head, expected_kind="image")
+            raise RuntimeError(
+                f"Downloaded NARA 1950 scan at {dest} is not a valid JPEG (challenge={chal.get('challenge_type') or 'unknown'})."
+            )
+        return {
+            "adapter": "us-census-1950-open",
+            "image": fetch_scan.strip(),
+            "scan_url": url,
+            "saved_path": str(dest),
+            "bytes": dest.stat().st_size,
+            "source_license": "U.S. National Archives (RG 29, 1950 Census), public domain",
+        }
+
+    params: dict[str, str] = {
+        "page": str(max(1, int(page))),
+        "size": str(max(1, min(100, int(size)))),
+    }
+    st_clean = re.sub(r"\s+", " ", (state or "").strip().lower())
+    if st_clean:
+        st_abbr = _US_CENSUS_1950_STATE_LOOKUP.get(st_clean)
+        if not st_abbr:
+            raise ValueError(f"Unrecognized 1950 U.S. Census state/territory '{state}' (e.g. CA, NY, PR, DC)")
+        params["state"] = st_abbr
+    if county.strip():
+        params["county"] = county.strip()
+    if ed.strip():
+        params["ed"] = ed.strip()
+    if name.strip():
+        params["name"] = name.strip()
+    if len(params) <= 2:
+        raise ValueError("Provide at least one filter (--state, --county, --ed, or --name) or pass --fetch-scan.")
+
+    url = f"{NARA_1950_API_SEARCH}?{urlencode(params)}"
+    fetcher = fetch_fn or _polite_fetch_text
+    payload = json.loads(fetcher(url))
+    raw_results = payload.get("results") or []
+    hits: list[dict[str, Any]] = []
+    for item in raw_results:
+        if not isinstance(item, dict):
+            continue
+        img_path = str(item.get("image") or "")
+        hi_names = ((item.get("highlight") or {}).get("transcribe.name") or [])
+        hits.append({
+            "schedule_id": item.get("scheduleId"),
+            "state": item.get("state"),
+            "abbr": item.get("abbr"),
+            "county": item.get("county"),
+            "ed": item.get("ed"),
+            "image": img_path,
+            "scan_url": nara_1950_scan_url(img_path, width=width),
+            "matched_names": hi_names,
+            "transcribed_rows": len(item.get("transcribe") or []),
+            "viewer_url": f"https://1950census.archives.gov/search/?{urlencode({'state': item.get('abbr') or '', 'county': item.get('county') or '', 'ed': item.get('ed') or ''})}",
+        })
+    return {
+        "adapter": "us-census-1950-open",
+        "route_scope": "ocr",
+        "lead_only": True,
+        "query_url": url,
+        "total": int(payload.get("total") or 0),
+        "page": int(payload.get("page") or page),
+        "returned": len(hits),
+        "hits": hits,
+        "note": (
+            "Official NARA 1950 Census name index is machine-assisted OCR (lead-only; covers all 50 states, D.C., and Puerto Rico/territories). "
+            "Inspect/download the primary IIIF `scan_url` (or `--fetch-scan <image>`) before citing or patching."
+        ),
+    }
+
+
+# ---------------------------------------------------------------------------
 # Global Community Genealogy Source Directory (Dan Munz JSON, 116+ countries)
 # ---------------------------------------------------------------------------
 
@@ -3314,9 +3563,18 @@ def format_brief_hints(
         or any(1920 <= y <= 1950 for y in yrs)
         or (bool(yrs) and 1840 <= min(yrs) <= 1940 <= max(yrs))
     )
+    is_1950_era = (
+        "1950" in low_txt
+        or any(1930 <= y <= 1965 for y in yrs)
+        or (bool(yrs) and 1850 <= min(yrs) <= 1950 <= max(yrs))
+    )
     if "us_general" in res["matched_regions"] and is_1940_era:
         lines.append(
             "- **Open 1940 U.S. Census (48 states + DC):** `genealogy open-archives us-census-1940 --state <st> --surname <name>` (OCR lead + direct NARA T627 S3 scan)."
+        )
+    if ({"us_general", "puerto_rico"} & set(res["matched_regions"])) and is_1950_era:
+        lines.append(
+            "- **Open 1950 U.S. Census (50 states + DC + PR):** `genealogy open-archives us-census-1950 --state <st> --name <name>` (NARA API lead + direct IIIF scan)."
         )
     if res["gated_hosts"]:
         low = (text or "").lower()
@@ -3459,6 +3717,21 @@ def main(argv: list[str] | None = None) -> int:
     c40.add_argument("--scan-dest", default="", help="Optional output path when using --fetch-scan")
     c40.add_argument("--limit", type=int, default=25)
     c40.add_argument("--json", action="store_true")
+
+    c50 = sub.add_parser(
+        "us-census-1950",
+        help="Search NARA's open 1950 U.S. Census JSON API (all states + DC + PR) & fetch IIIF scans",
+    )
+    c50.add_argument("--state", default="", help="2-letter state/territory code or name (e.g. CA, NY, PR, DC)")
+    c50.add_argument("--county", default="", help="County or municipio filter")
+    c50.add_argument("--ed", default="", help="Enumeration District filter (e.g. 38-243)")
+    c50.add_argument("--name", default="", help="Name search query")
+    c50.add_argument("--page", type=int, default=1)
+    c50.add_argument("--size", type=int, default=25)
+    c50.add_argument("--fetch-scan", default="", help="Download primary NARA 1950 IIIF JPEG scan for an API `image` path")
+    c50.add_argument("--scan-dest", default="", help="Optional output path when using --fetch-scan")
+    c50.add_argument("--width", type=int, default=2400, help="IIIF JPEG width when using --fetch-scan (default 2400)")
+    c50.add_argument("--json", action="store_true")
 
     disc = sub.add_parser(
         "discover",
@@ -3657,6 +3930,31 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"      occ: {h.get('occupation') or '-'} ({h.get('industry') or '-'}) | 1935: {h.get('city1935') or '-'} {h.get('state1935_std') or ''}".rstrip())
             print(f"      scan: {h['scan_url']}")
         print(f"Attribution: {res['attribution']}")
+        return 0
+
+    if args.command == "us-census-1950":
+        res = query_us_census_1950(
+            state=args.state,
+            county=args.county,
+            ed=args.ed,
+            name=args.name,
+            page=args.page,
+            size=args.size,
+            fetch_scan=args.fetch_scan,
+            scan_dest=args.scan_dest or None,
+            width=args.width,
+        )
+        if args.json:
+            print(json.dumps(res, indent=2, ensure_ascii=False))
+            return 0
+        if "saved_path" in res:
+            print(f"Saved NARA 1950 scan ({res['bytes']} B): {res['saved_path']}\n  URL: {res['scan_url']}")
+            return 0
+        print(f"Open 1950 U.S. Census ({res['total']} total hits, showing {res['returned']}; OCR lead-only — verify primary scan):")
+        for h in res["hits"]:
+            names_str = ", ".join(h["matched_names"][:5]) if h.get("matched_names") else "(ED match)"
+            print(f"  - {h.get('county') or '?'}, {h.get('abbr') or '?'} ED {h.get('ed') or '?'} [{names_str}]")
+            print(f"      scan: {h['scan_url']}")
         return 0
 
     if args.command == "discover":

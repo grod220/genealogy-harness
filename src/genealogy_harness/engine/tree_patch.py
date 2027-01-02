@@ -298,7 +298,8 @@ def schema_reference() -> dict:
         "add_relationships": {
             "parent_required": ["type='parent'", "parent", "child", "status", "sources", "note (non-empty)"],
             "spouse_required": ["type='spouse'", "person1", "person2", "status", "sources"],
-            "optional": ["basis", "parent_kind", "sibling_kind"],
+            "optional": ["basis", "identity_basis", "parent_kind", "sibling_kind"],
+            "valid_identity_bases": ["direct_match", "inferred_same_person", "unlinked_name"],
             "valid_statuses": list(VALID_STATUSES),
             "valid_bases": list(VALID_BASES),
         },

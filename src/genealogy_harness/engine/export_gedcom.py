@@ -75,6 +75,30 @@ EVENT_TAG_MAP: dict[str, str] = {
 }
 
 
+_OPEN_DEATH_DATE_RE = re.compile(
+    r"\b(?:after|aft\.?|post|since|living|alive|reserved|pre[- ]?need|cenotaph|empty|blank)\b|^\s*>",
+    re.I,
+)
+
+
+def _event_proves_death(ev: dict, current_year: int) -> bool:
+    """Return True only when an event establishes a confirmed past death/burial (never a reserved plot or future/open 'after YYYY')."""
+    etype = str(ev.get("type") or "").strip().lower()
+    if etype not in {"death", "burial", "cemetery"}:
+        return False
+    date_str = str(ev.get("date") or "").strip()
+    note_blob = f"{date_str} {ev.get('note') or ''} {ev.get('notes') or ''} {ev.get('place') or ''}"
+    if _OPEN_DEATH_DATE_RE.search(note_blob):
+        return False
+    yrs = [int(y) for y in YEAR_RE.findall(date_str)]
+    if yrs and max(yrs) > current_year:
+        return False
+    if etype == "cemetery":
+        # A bare cemetery plot or undated grave marker does not prove death unless a past year is recorded.
+        return bool(yrs and max(yrs) <= current_year)
+    return True
+
+
 def is_living_person(
     person: dict,
     current_year: int | None = None,
@@ -83,11 +107,14 @@ def is_living_person(
     assume_undated_living: bool = False,
 ) -> bool:
     """Conservatively determine whether a person may be living for --no-living redaction."""
+    if current_year is None:
+        current_year = datetime.now(timezone.utc).year
+    if cutoff_years is None:
+        cutoff_years = _default_living_cutoff_years()
+
     if person.get("living") is False:
         return False
-    evs = person.get("events", [])
-    if person.get("death") or any(str(e.get("type") or "").lower() in {"death", "burial", "cemetery"} for e in evs):
-        return False
+    # Explicit living/immediate-family privacy markers take precedence over undated cemetery plots.
     if (
         person.get("living") is True
         or person.get("birth_date_visibility") == "year"
@@ -95,10 +122,16 @@ def is_living_person(
     ):
         return True
 
-    if current_year is None:
-        current_year = datetime.now(timezone.utc).year
-    if cutoff_years is None:
-        cutoff_years = _default_living_cutoff_years()
+    evs = person.get("events", [])
+    raw_death = person.get("death")
+    if raw_death:
+        if isinstance(raw_death, dict):
+            if _event_proves_death({"type": "death", **raw_death}, current_year):
+                return False
+        elif _event_proves_death({"type": "death", "date": str(raw_death)}, current_year):
+            return False
+    if any(isinstance(e, dict) and _event_proves_death(e, current_year) for e in evs):
+        return False
 
     birth_years: list[int] = []
     other_years: list[int] = []
