@@ -24,6 +24,8 @@ import json
 import math
 from pathlib import Path
 import re
+import shutil
+import subprocess
 import sys
 import tarfile
 import tempfile
@@ -189,6 +191,20 @@ OPEN_ARCHIVES: tuple[OpenArchiveAdapter, ...] = (
         endpoint="https://huggingface.co/datasets/dell-research-harvard/AmericanStories (`genealogy open-archives american-stories`)",
         access_method="Zero-Cloudflare Hugging Face open dataset (CC-BY-4.0 yearly tarballs; inspect size with `--list-years`)",
         holdings="~20M layout-parsed Chronicling America public-domain U.S. newspaper pages (1770-1964) searchable locally offline",
+    ),
+    OpenArchiveAdapter(
+        id="us-census-1940-open",
+        name="Transcription Collective — Open 1940 U.S. Census (CC BY 4.0) & NARA T627 S3 Scans",
+        regions=("us_general",),
+        keywords=(
+            "1940 census", "us census", "united states census", "census 1940",
+            "t627", "nara 1940", "transcription collective", "federal census",
+        ),
+        host="nara-1940-census.s3.us-east-2.amazonaws.com",
+        endpoint="https://huggingface.co/datasets/trans-co/us-census (`genealogy open-archives us-census-1940`) & https://nara-1940-census.s3.us-east-2.amazonaws.com/<page>",
+        access_method="Open CC-BY-4.0 per-state Parquet readings (48 states + DC) + direct unauthenticated public-domain NARA T627 S3 JPEG scans",
+        holdings="Full-count 1940 U.S. Census (131.8M deduplicated people across 3.71M pages, 48 states + DC; excludes AK/HI/PR/territories) with 1935 residence, occupation, wages, and direct primary scan URLs",
+        notes="PP-OCR machine readings (~92% exact name agreement; lead-only). Always open/download the NARA S3 scan URL before citing or patching.",
     ),
     OpenArchiveAdapter(
         id="nara-catalog-api",
@@ -867,7 +883,11 @@ BROWSER_ONLY_PORTALS: tuple[BrowserOnlyPortalEntry, ...] = (
         max_concurrency=1,
         local_first="Check local evidence files and open primary archive APIs (`genealogy open-archives lookup`) first.",
         guidance="Use 1 signed-in browser session; NEVER reverse-engineer private XHR/GraphQL APIs or replay cookies.",
-        aliases=("www.ancestry.com", "search.ancestry.com", "www.ancestrylibrary.com", "ancestry.co.uk", "www.ancestry.co.uk"),
+        aliases=(
+            "www.ancestry.com", "search.ancestry.com", "www.ancestrylibrary.com",
+            "ancestry.co.uk", "www.ancestry.co.uk", "ancestry.de", "ancestry.ca",
+            "ancestry.com.au", "ancestry.it", "ancestry.fr", "ancestry.se", "ancestry.ie",
+        ),
     ),
     BrowserOnlyPortalEntry(
         host="newspapers.com",
@@ -1306,6 +1326,9 @@ def check_host(url_or_host: str, *, archive_root: Path | None = None) -> dict[st
         if path.startswith("/title-sets/") and path.endswith("/browse"):
             scope = "catalog"
         elif path.endswith("/search") and "pagetext" in parse_qs(url.query):
+            scope = "ocr"
+    elif host in {"huggingface.co", "datasets-server.huggingface.co"}:
+        if "trans-co/us-census" in target.lower() or "americanstories" in target.lower():
             scope = "ocr"
     if result.get("adapter_id") == "hathitrust-bib-api":
         scope = "catalog"
@@ -1925,6 +1948,56 @@ def query_ia_address(
 SANBORN_S3_BASE = "https://loc-sanborn-maps.s3.us-west-2.amazonaws.com"
 HF_AMERICAN_STORIES_API = "https://huggingface.co/api/datasets/dell-research-harvard/AmericanStories/tree/main"
 HF_AMERICAN_STORIES_RESOLVE = "https://huggingface.co/datasets/dell-research-harvard/AmericanStories/resolve/main"
+HF_US_CENSUS_1940_API = "https://huggingface.co/api/datasets/trans-co/us-census/tree/main/1940_cleaned/people"
+HF_US_CENSUS_1940_RESOLVE = "https://huggingface.co/datasets/trans-co/us-census/resolve/main/1940_cleaned/people"
+NARA_1940_SCAN_BASE = "https://nara-1940-census.s3.us-east-2.amazonaws.com"
+US_CENSUS_1940_ATTRIBUTION = (
+    "Transcription Collective, US Census: open readings of the handwritten pages, "
+    "https://huggingface.co/datasets/trans-co/us-census, CC BY 4.0"
+)
+DANMUNZ_DIRECTORY_URL = (
+    "https://gist.githubusercontent.com/danmunz/85b7725536aed8730d5b7f25018d78c2/raw"
+)
+DANMUNZ_DIRECTORY_GIST = "https://gist.github.com/danmunz/85b7725536aed8730d5b7f25018d78c2"
+DANMUNZ_CACHE_NAME = "danmunz_genealogy_sources.json"
+
+_US_CENSUS_1940_STATES: dict[str, str] = {
+    "al": "Alabama", "ar": "Arkansas", "az": "Arizona", "ca": "California",
+    "co": "Colorado", "ct": "Connecticut", "dc": "District of Columbia", "de": "Delaware",
+    "fl": "Florida", "ga": "Georgia", "ia": "Iowa", "id": "Idaho",
+    "il": "Illinois", "in": "Indiana", "ks": "Kansas", "ky": "Kentucky",
+    "la": "Louisiana", "ma": "Massachusetts", "md": "Maryland", "me": "Maine",
+    "mi": "Michigan", "mn": "Minnesota", "mo": "Missouri", "ms": "Mississippi",
+    "mt": "Montana", "nc": "North Carolina", "nd": "North Dakota", "ne": "Nebraska",
+    "nh": "New Hampshire", "nj": "New Jersey", "nm": "New Mexico", "nv": "Nevada",
+    "ny": "New York", "oh": "Ohio", "ok": "Oklahoma", "or": "Oregon",
+    "pa": "Pennsylvania", "ri": "Rhode Island", "sc": "South Carolina", "sd": "South Dakota",
+    "tn": "Tennessee", "tx": "Texas", "ut": "Utah", "va": "Virginia",
+    "vt": "Vermont", "wa": "Washington", "wi": "Wisconsin", "wv": "West Virginia",
+    "wy": "Wyoming",
+}
+_US_CENSUS_1940_EXCLUDED: dict[str, str] = {
+    "ak": "Alaska", "alaska": "Alaska",
+    "hi": "Hawaii", "hawaii": "Hawaii",
+    "pr": "Puerto Rico", "puerto rico": "Puerto Rico",
+    "gu": "Guam", "guam": "Guam",
+    "vi": "U.S. Virgin Islands", "virgin islands": "U.S. Virgin Islands",
+    "as": "American Samoa", "american samoa": "American Samoa",
+}
+_US_CENSUS_1940_STATE_LOOKUP: dict[str, str] = {
+    **{code: code for code in _US_CENSUS_1940_STATES},
+    **{name.lower(): code for code, name in _US_CENSUS_1940_STATES.items()},
+    "washington dc": "dc",
+    "washington d.c.": "dc",
+    "d.c.": "dc",
+}
+_US_CENSUS_1940_COLS: tuple[str, ...] = (
+    "page", "state", "county", "district", "line", "household",
+    "name", "relation", "relation_std", "sex", "race", "age", "age_years",
+    "marital", "birthplace", "birthplace_std", "citizen",
+    "city1935", "county1935", "state1935", "state1935_std",
+    "occupation", "industry", "wage", "home_value", "rent", "duplicate_of",
+)
 LOC_LABS_PACKAGES: dict[str, dict[str, str]] = {
     "digitized-books": {
         "title": "Selected Digitized Books (90k+ books)",
@@ -2325,6 +2398,679 @@ def query_american_stories(
     }
 
 
+# ---------------------------------------------------------------------------
+# Transcription Collective Open 1940 U.S. Census (CC BY 4.0) & NARA T627 S3
+# ---------------------------------------------------------------------------
+
+
+def nara_1940_scan_url(page: str) -> str:
+    """Resolve a `trans-co/us-census` `page` path to its direct public-domain NARA T627 S3 scan URL."""
+    cleaned = (page or "").strip().lstrip("/")
+    if not cleaned:
+        return ""
+    if cleaned.startswith(("http://", "https://")):
+        return cleaned
+    return f"{NARA_1940_SCAN_BASE}/{quote(cleaned, safe='/')}"
+
+
+def _resolve_us_census_1940_state(state: str) -> str:
+    key = re.sub(r"\s+", " ", (state or "").strip().lower())
+    if not key:
+        raise ValueError("--state is required (e.g. 'ca', 'California', 'md', 'ny', or 'dc')")
+    if key in _US_CENSUS_1940_EXCLUDED:
+        label = _US_CENSUS_1940_EXCLUDED[key]
+        raise ValueError(
+            f"{label} is not included in trans-co/us-census (the 1940 open dataset covers the 48 contiguous U.S. states and D.C. only; "
+            "Alaska, Hawaii, Puerto Rico, and other territories are excluded)."
+        )
+    code = _US_CENSUS_1940_STATE_LOOKUP.get(key)
+    if not code:
+        raise ValueError(f"Unrecognized U.S. state '{state}' (expected 2-letter code or state name among 48 contiguous states + DC)")
+    return code
+
+
+def _sql_lit(val: str) -> str:
+    cleaned = str(val).replace("\x00", "")
+    return "'" + cleaned.replace("'", "''") + "'"
+
+
+def _build_us_census_1940_sql(
+    source_expr: str,
+    *,
+    name_tokens: list[str],
+    county: str,
+    district: str,
+    age: int | None,
+    age_tol: int,
+    birthplace: str,
+    city1935: str,
+    occupation: str,
+    household_page: str,
+    household: str,
+    include_duplicates: bool,
+    limit: int,
+) -> tuple[str, list[Any]]:
+    cols = ", ".join(_US_CENSUS_1940_COLS)
+    clauses: list[str] = []
+    params: list[Any] = []
+    if not include_duplicates and not household_page:
+        clauses.append("duplicate_of IS NULL")
+    if household_page:
+        clauses.append("page = ?")
+        params.append(household_page.strip().lstrip("/"))
+        if household:
+            clauses.append("lower(coalesce(household, '')) = ?")
+            params.append(household.strip().lower())
+    for tok in name_tokens:
+        clauses.append("lower(coalesce(name, '')) LIKE ?")
+        params.append(f"%{tok}%")
+    if county:
+        c_slug = re.sub(r"\s+", "-", county.strip().lower())
+        clauses.append("(lower(coalesce(county, '')) LIKE ? OR lower(coalesce(county, '')) LIKE ?)")
+        params.extend([f"%{county.strip().lower()}%", f"%{c_slug}%"])
+    if district:
+        clauses.append("lower(coalesce(district, '')) = ?")
+        params.append(district.strip().lower())
+    if age is not None:
+        tol = max(0, int(age_tol))
+        clauses.append("age_years BETWEEN ? AND ?")
+        params.extend([int(age) - tol, int(age) + tol])
+    if birthplace:
+        bp = f"%{birthplace.strip().lower()}%"
+        clauses.append("(lower(coalesce(birthplace_std, '')) LIKE ? OR lower(coalesce(birthplace, '')) LIKE ?)")
+        params.extend([bp, bp])
+    if city1935:
+        c35 = f"%{city1935.strip().lower()}%"
+        clauses.append(
+            "(lower(coalesce(city1935, '')) LIKE ? OR lower(coalesce(county1935, '')) LIKE ? OR lower(coalesce(state1935_std, '')) LIKE ?)"
+        )
+        params.extend([c35, c35, c35])
+    if occupation:
+        occ = f"%{occupation.strip().lower()}%"
+        clauses.append("(lower(coalesce(occupation, '')) LIKE ? OR lower(coalesce(industry, '')) LIKE ?)")
+        params.extend([occ, occ])
+
+    where_sql = f" WHERE {' AND '.join(clauses)}" if clauses else ""
+    order_sql = " ORDER BY line ASC" if household_page else " ORDER BY county, district, page, line"
+    sql = f"SELECT {cols} FROM read_parquet({source_expr}){where_sql}{order_sql} LIMIT {max(1, int(limit))}"
+    return sql, params
+
+
+def _interpolate_sql_for_cli(sql: str, params: list[Any]) -> str:
+    parts = sql.split("?")
+    if len(parts) - 1 != len(params):
+        raise RuntimeError("Internal SQL parameter mismatch")
+    out: list[str] = [parts[0]]
+    for p, tail in zip(params, parts[1:]):
+        if isinstance(p, int):
+            out.append(str(p))
+        else:
+            out.append(_sql_lit(str(p)))
+        out.append(tail)
+    return "".join(out)
+
+
+def _run_parquet_census_query(
+    parquet_target: str,
+    *,
+    is_remote: bool,
+    name_tokens: list[str],
+    county: str,
+    district: str,
+    age: int | None,
+    age_tol: int,
+    birthplace: str,
+    city1935: str,
+    occupation: str,
+    household_page: str,
+    household: str,
+    include_duplicates: bool,
+    limit: int,
+) -> tuple[str, list[dict[str, Any]]]:
+    """Execute a 1940 census Parquet query via Python duckdb, duckdb CLI, or pyarrow (in preference order)."""
+    # 1. Python `duckdb` module
+    try:
+        import duckdb  # type: ignore
+    except ImportError:
+        duckdb = None  # type: ignore
+
+    if duckdb is not None:
+        con = duckdb.connect(":memory:")
+        try:
+            sql, params = _build_us_census_1940_sql(
+                "?",
+                name_tokens=name_tokens,
+                county=county,
+                district=district,
+                age=age,
+                age_tol=age_tol,
+                birthplace=birthplace,
+                city1935=city1935,
+                occupation=occupation,
+                household_page=household_page,
+                household=household,
+                include_duplicates=include_duplicates,
+                limit=limit,
+            )
+            cur = con.execute(sql, [parquet_target, *params])
+            col_names = [d[0] for d in (cur.description or [])]
+            rows = [dict(zip(col_names, r)) for r in cur.fetchall()]
+            return "duckdb-python", rows
+        finally:
+            con.close()
+
+    # 2. System `duckdb` CLI binary (version-independent across Python 3.11-3.15+)
+    duckdb_bin = shutil.which("duckdb")
+    if duckdb_bin:
+        sql, params = _build_us_census_1940_sql(
+            _sql_lit(parquet_target),
+            name_tokens=name_tokens,
+            county=county,
+            district=district,
+            age=age,
+            age_tol=age_tol,
+            birthplace=birthplace,
+            city1935=city1935,
+            occupation=occupation,
+            household_page=household_page,
+            household=household,
+            include_duplicates=include_duplicates,
+            limit=limit,
+        )
+        full_sql = _interpolate_sql_for_cli(sql, params)
+        proc = subprocess.run(
+            [duckdb_bin, "-json", "-c", full_sql],
+            capture_output=True,
+            text=True,
+            timeout=180,
+            check=False,
+        )
+        if proc.returncode != 0:
+            raise RuntimeError(f"duckdb CLI failed (exit {proc.returncode}): {(proc.stderr or proc.stdout).strip()[:400]}")
+        raw = (proc.stdout or "").strip()
+        rows = json.loads(raw) if raw else []
+        return "duckdb-cli", rows
+
+    # 3. Python `pyarrow.parquet` (local cached state Parquet only)
+    if not is_remote:
+        try:
+            import pyarrow.parquet as pq  # type: ignore
+        except ImportError:
+            pq = None  # type: ignore
+        if pq is not None:
+            pf = pq.ParquetFile(parquet_target)
+            avail_cols = [c for c in _US_CENSUS_1940_COLS if c in pf.schema.names]
+            rows: list[dict[str, Any]] = []
+            c_low = county.strip().lower()
+            c_slug = re.sub(r"\s+", "-", c_low)
+            d_low = district.strip().lower()
+            bp_low = birthplace.strip().lower()
+            c35_low = city1935.strip().lower()
+            occ_low = occupation.strip().lower()
+            hp_norm = household_page.strip().lstrip("/")
+            hh_low = household.strip().lower()
+            tol = max(0, int(age_tol))
+            cap = max(1, int(limit))
+            for batch in pf.iter_batches(batch_size=32768, columns=avail_cols):
+                for rec in batch.to_pylist():
+                    if not include_duplicates and not hp_norm and rec.get("duplicate_of") is not None:
+                        continue
+                    if hp_norm and str(rec.get("page") or "") != hp_norm:
+                        continue
+                    if hp_norm and hh_low and str(rec.get("household") or "").strip().lower() != hh_low:
+                        continue
+                    if name_tokens:
+                        nm = str(rec.get("name") or "").lower()
+                        if not all(tok in nm for tok in name_tokens):
+                            continue
+                    if c_low:
+                        ct = str(rec.get("county") or "").lower()
+                        if c_low not in ct and c_slug not in ct:
+                            continue
+                    if d_low and str(rec.get("district") or "").strip().lower() != d_low:
+                        continue
+                    if age is not None:
+                        ay = rec.get("age_years")
+                        if ay is None or abs(int(ay) - int(age)) > tol:
+                            continue
+                    if bp_low:
+                        bp_blob = f"{rec.get('birthplace_std') or ''} {rec.get('birthplace') or ''}".lower()
+                        if bp_low not in bp_blob:
+                            continue
+                    if c35_low:
+                        c35_blob = f"{rec.get('city1935') or ''} {rec.get('county1935') or ''} {rec.get('state1935_std') or ''}".lower()
+                        if c35_low not in c35_blob:
+                            continue
+                    if occ_low:
+                        occ_blob = f"{rec.get('occupation') or ''} {rec.get('industry') or ''}".lower()
+                        if occ_low not in occ_blob:
+                            continue
+                    rows.append(rec)
+                    if len(rows) >= cap:
+                        break
+                if len(rows) >= cap:
+                    break
+            if hp_norm:
+                rows.sort(key=lambda r: int(r.get("line") or 0))
+            return "pyarrow", rows
+
+    raise RuntimeError(
+        "No Parquet query backend is installed (checked Python `duckdb`, `duckdb` CLI, and `pyarrow`). "
+        "Install one to query 1940 U.S. Census state Parquet files locally or over HTTPS: "
+        "`brew install duckdb` (recommended across all Python versions) or `pip install 'genealogy-harness[census]'`."
+    )
+
+
+def query_us_census_1940(
+    *,
+    state: str = "",
+    name: str = "",
+    surname: str = "",
+    given: str = "",
+    county: str = "",
+    district: str = "",
+    age: int | None = None,
+    age_tol: int = 3,
+    birthplace: str = "",
+    city1935: str = "",
+    occupation: str = "",
+    household_page: str = "",
+    household: str = "",
+    include_duplicates: bool = False,
+    list_states: bool = False,
+    download_state: bool = False,
+    remote_parquet: bool = False,
+    fetch_scan: str = "",
+    scan_dest: Path | str | None = None,
+    limit: int = 25,
+    cache_dir: Path | str | None = None,
+    fetch_fn=None,
+    download_fn=None,
+    query_rows_fn=None,
+) -> dict[str, Any]:
+    """Query Transcription Collective's open CC-BY-4.0 1940 U.S. Census Parquets & fetch NARA T627 S3 scans."""
+    if fetch_scan.strip():
+        url = nara_1940_scan_url(fetch_scan)
+        fname = Path(fetch_scan.strip().lstrip("/")).name or "nara_1940_scan.jpg"
+        dest = Path(scan_dest).expanduser().resolve() if scan_dest else (_open_archives_cache_dir(cache_dir) / "us_census_1940" / "scans" / fname)
+        if download_fn is not None:
+            download_fn(url, dest)
+        else:
+            _polite_download_file(url, dest, timeout=180)
+        head = dest.read_bytes()[:12] if dest.is_file() else b""
+        if not head.startswith(b"\xff\xd8\xff"):
+            chal = detect_http200_challenge(content_type="", payload=head, expected_kind="image")
+            raise RuntimeError(
+                f"Downloaded NARA scan at {dest} is not a valid JPEG (challenge={chal.get('challenge_type') or 'unknown'})."
+            )
+        return {
+            "adapter": "us-census-1940-open",
+            "page": fetch_scan.strip().lstrip("/"),
+            "scan_url": url,
+            "saved_path": str(dest),
+            "bytes": dest.stat().st_size,
+            "source_license": "U.S. National Archives (RG 29, microfilm T627), public domain",
+        }
+
+    if list_states or (not state.strip() and not household_page.strip()):
+        fetcher = fetch_fn or _polite_fetch_text
+        items = json.loads(fetcher(HF_US_CENSUS_1940_API))
+        states: list[dict[str, Any]] = []
+        for x in items:
+            m = re.match(r"^1940_cleaned/people/([a-z]{2})\.parquet$", str(x.get("path") or ""))
+            if not m:
+                continue
+            st_code = m.group(1)
+            states.append({
+                "state": st_code,
+                "name": _US_CENSUS_1940_STATES.get(st_code, st_code.upper()),
+                "file": x["path"],
+                "size_mib": round(int(x.get("size") or 0) / (1024 * 1024), 1),
+                "url": f"{HF_US_CENSUS_1940_RESOLVE}/{st_code}.parquet",
+            })
+        states.sort(key=lambda r: r["state"])
+        return {
+            "adapter": "us-census-1940-open",
+            "count": len(states),
+            "total_mib": round(sum(s["size_mib"] for s in states), 1),
+            "excluded_territories": ["Alaska", "Hawaii", "Puerto Rico", "other territories"],
+            "attribution": US_CENSUS_1940_ATTRIBUTION,
+            "states": states,
+        }
+
+    # Infer state from household_page if omitted (`population-schedules/ca/...`)
+    st_input = state.strip()
+    if not st_input and household_page.strip():
+        pm = re.match(r"^population-schedules/([a-z]{2})/", household_page.strip().lstrip("/").lower())
+        if pm:
+            st_input = pm.group(1)
+    st_code = _resolve_us_census_1940_state(st_input)
+    remote_url = f"{HF_US_CENSUS_1940_RESOLVE}/{st_code}.parquet"
+    parquet_path = _open_archives_cache_dir(cache_dir) / "us_census_1940" / f"{st_code}.parquet"
+
+    if download_state and not parquet_path.is_file():
+        if download_fn is not None:
+            download_fn(remote_url, parquet_path)
+        else:
+            _polite_download_file(remote_url, parquet_path, timeout=600)
+
+    tokens_raw = " ".join(part for part in (name, surname, given) if part and part.strip())
+    name_tokens = [t.lower() for t in re.split(r"[\s,]+", tokens_raw) if t.strip()]
+    has_query = any([name_tokens, county.strip(), district.strip(), age is not None, birthplace.strip(), city1935.strip(), occupation.strip(), household_page.strip()])
+
+    if download_state and not has_query:
+        return {
+            "adapter": "us-census-1940-open",
+            "state": st_code,
+            "state_name": _US_CENSUS_1940_STATES[st_code],
+            "cached_parquet": str(parquet_path),
+            "size_mib": round(parquet_path.stat().st_size / (1024 * 1024), 1),
+            "attribution": US_CENSUS_1940_ATTRIBUTION,
+        }
+
+    if not has_query:
+        raise ValueError("Provide at least one filter (--name/--surname/--given, --county, --district, --age, --birthplace, --city1935, --occupation, or --household-page) or pass --download-state.")
+
+    use_remote = False
+    target = str(parquet_path)
+    if not parquet_path.is_file():
+        if remote_parquet:
+            use_remote = True
+            target = remote_url
+        elif query_rows_fn is None:
+            raise ValueError(
+                f"{st_code}.parquet is not cached at {parquet_path}. Check size with `us-census-1940 --list-states`, "
+                "re-run with `--download-state` to cache this state offline, or pass `--remote-parquet` (with duckdb) to query over HTTPS."
+            )
+
+    if query_rows_fn is not None:
+        backend, rows = "injected", list(query_rows_fn(target, {
+            "state": st_code,
+            "name_tokens": name_tokens,
+            "county": county,
+            "district": district,
+            "age": age,
+            "age_tol": age_tol,
+            "birthplace": birthplace,
+            "city1935": city1935,
+            "occupation": occupation,
+            "household_page": household_page,
+            "household": household,
+            "include_duplicates": include_duplicates,
+            "limit": limit,
+        }))
+    else:
+        backend, rows = _run_parquet_census_query(
+            target,
+            is_remote=use_remote,
+            name_tokens=name_tokens,
+            county=county,
+            district=district,
+            age=age,
+            age_tol=age_tol,
+            birthplace=birthplace,
+            city1935=city1935,
+            occupation=occupation,
+            household_page=household_page,
+            household=household,
+            include_duplicates=include_duplicates,
+            limit=limit,
+        )
+
+    enriched: list[dict[str, Any]] = []
+    for r in rows[: max(1, int(limit))]:
+        item = dict(r)
+        item["scan_url"] = nara_1940_scan_url(str(item.get("page") or ""))
+        enriched.append(item)
+
+    return {
+        "adapter": "us-census-1940-open",
+        "route_scope": "ocr",
+        "lead_only": True,
+        "backend": backend,
+        "source": target,
+        "state": st_code,
+        "state_name": _US_CENSUS_1940_STATES[st_code],
+        "returned": len(enriched),
+        "hits": enriched,
+        "attribution": US_CENSUS_1940_ATTRIBUTION,
+        "note": (
+            "PP-OCR machine readings (~92% letter-for-letter name agreement; not human-verified; excludes AK/HI/PR). "
+            "Treat hits and misses as discovery leads only — inspect the primary NARA T627 `scan_url` (or `--fetch-scan <page>`) before citing or patching."
+        ),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Global Community Genealogy Source Directory (Dan Munz JSON, 116+ countries)
+# ---------------------------------------------------------------------------
+
+_COUNTRY_ALIASES: dict[str, str] = {
+    "us": "united states",
+    "usa": "united states",
+    "u.s.": "united states",
+    "u.s.a.": "united states",
+    "uk": "united kingdom",
+    "u.k.": "united kingdom",
+    "england": "united kingdom",
+    "scotland": "united kingdom",
+    "wales": "united kingdom",
+    "czech republic": "czechia",
+    "bohemia": "czechia",
+    "moravia": "czechia",
+    "prussia": "germany",
+}
+
+
+def sync_source_directory(
+    *,
+    cache_dir: Path | str | None = None,
+    refresh: bool = True,
+    fetch_fn=None,
+    download_fn=None,
+) -> dict[str, Any]:
+    """Download and cache Dan Munz's global genealogy-sources-by-country.json directory."""
+    dest = _open_archives_cache_dir(cache_dir) / DANMUNZ_CACHE_NAME
+    if refresh or not dest.is_file() or dest.stat().st_size == 0:
+        if download_fn is not None:
+            download_fn(DANMUNZ_DIRECTORY_URL, dest)
+        elif fetch_fn is not None:
+            dest.write_text(fetch_fn(DANMUNZ_DIRECTORY_URL), encoding="utf-8")
+        else:
+            _polite_download_file(DANMUNZ_DIRECTORY_URL, dest, timeout=120)
+    data = json.loads(dest.read_text(encoding="utf-8"))
+    if not isinstance(data, dict) or "countries" not in data:
+        raise ValueError(f"Unexpected source directory JSON schema at {dest}")
+    counts = (data.get("metadata") or {}).get("counts") or {}
+    return {
+        "directory_source": DANMUNZ_DIRECTORY_GIST,
+        "cache_path": str(dest),
+        "countries_or_territories": counts.get("countries_or_territories", len(data.get("countries") or {})),
+        "regional_and_community_groups": counts.get(
+            "regional_and_community_groups", len(data.get("regional_and_community") or {})
+        ),
+        "total_entries": counts.get(
+            "total_entries",
+            len(data.get("general") or [])
+            + sum(len(v) for v in (data.get("regional_and_community") or {}).values() if isinstance(v, list))
+            + sum(len(v) for v in (data.get("countries") or {}).values() if isinstance(v, list)),
+        ),
+    }
+
+
+def _resolve_directory_attributions(entries: list[dict[str, Any]], metadata: dict[str, Any]) -> list[str]:
+    repos = metadata.get("repositories") or []
+    repo_index: list[tuple[str, str]] = []
+    for r in repos:
+        if not isinstance(r, dict):
+            continue
+        credit = str(r.get("credit") or "").strip()
+        if not credit:
+            continue
+        for key in ("url", "download"):
+            u = str(r.get(key) or "").strip().rstrip("/")
+            if u:
+                repo_index.append((u.lower(), credit))
+    seen: set[str] = set()
+    credits: list[str] = []
+    for e in entries:
+        for ref in e.get("references") or []:
+            r_low = str(ref or "").strip().lower()
+            if not r_low:
+                continue
+            for prefix, credit in repo_index:
+                if r_low.startswith(prefix) and credit not in seen:
+                    seen.add(credit)
+                    credits.append(credit)
+            if "x.com/uuuutya" in r_low:
+                c = "@Uuuutya (archival file-title search tip: https://x.com/Uuuutya/status/2137940068425982159)"
+                if c not in seen:
+                    seen.add(c)
+                    credits.append(c)
+            if "x.com/emiramverdi" in r_low:
+                c = "@EmiramVerdi (ArcHive lead: https://x.com/EmiramVerdi/status/2138009079427592672)"
+                if c not in seen:
+                    seen.add(c)
+                    credits.append(c)
+    return credits
+
+
+def discover_sources(
+    *,
+    country: str = "",
+    region: str = "",
+    query: str = "",
+    language: str = "",
+    access_filter: str = "all",
+    include_general: bool = False,
+    include_guidance: bool = False,
+    sync: bool = False,
+    limit: int = 25,
+    cache_dir: Path | str | None = None,
+    archive_root: Path | None = None,
+    fetch_fn=None,
+    download_fn=None,
+) -> dict[str, Any]:
+    """Search the cached global genealogy source directory (116+ countries) with live gatekeeper cross-checks & attributions."""
+    cache_path = _open_archives_cache_dir(cache_dir) / DANMUNZ_CACHE_NAME
+    if sync or (not cache_path.is_file() and (fetch_fn is not None or download_fn is not None)):
+        sync_source_directory(cache_dir=cache_dir, refresh=True, fetch_fn=fetch_fn, download_fn=download_fn)
+    if not cache_path.is_file():
+        raise ValueError(
+            f"Global source directory is not cached at {cache_path}. Run `genealogy open-archives discover --sync` first."
+        )
+
+    data = json.loads(cache_path.read_text(encoding="utf-8"))
+    metadata = data.get("metadata") or {}
+    c_raw = country.strip().lower()
+    c_norm = _COUNTRY_ALIASES.get(c_raw, c_raw)
+    r_low = region.strip().lower()
+    lang_low = language.strip().lower()
+    q_tokens = [t.lower() for t in query.split() if t.strip()]
+    af = (access_filter or "all").strip().lower()
+    if af not in {"all", "open", "browser_only", "gated", "unknown", "non_gated"}:
+        raise ValueError(f"Unsupported --access-filter '{access_filter}'")
+
+    candidates: list[tuple[str, str, dict[str, Any]]] = []
+    if include_general or (not c_norm and not r_low):
+        for item in data.get("general") or []:
+            if isinstance(item, dict):
+                candidates.append(("general", "general", item))
+    for grp, items in (data.get("regional_and_community") or {}).items():
+        if not isinstance(items, list):
+            continue
+        if r_low and r_low not in grp.lower():
+            continue
+        if c_norm and not r_low:
+            # Also include regional groups explicitly mentioning the country name
+            if c_norm not in grp.lower():
+                continue
+        for item in items:
+            if isinstance(item, dict):
+                candidates.append(("regional_and_community", grp, item))
+    for cname, items in (data.get("countries") or {}).items():
+        if not isinstance(items, list):
+            continue
+        if c_norm and c_norm != cname.lower() and c_norm not in cname.lower():
+            continue
+        if r_low and not c_norm:
+            continue
+        for item in items:
+            if isinstance(item, dict):
+                candidates.append(("countries", cname, item))
+
+    matched: list[dict[str, Any]] = []
+    total_matched = 0
+    cap = max(1, int(limit))
+    for section, group, item in candidates:
+        langs = item.get("language") or []
+        if isinstance(langs, str):
+            langs = [langs]
+        if lang_low and not any(lang_low in str(lg).lower() for lg in langs):
+            continue
+        url = str(item.get("url") or "").strip()
+        src_name = str(item.get("source") or "").strip()
+        notes = str(item.get("notes") or "").strip()
+        if q_tokens:
+            blob = f"{src_name} {notes} {url} {group}".lower()
+            if not all(tok in blob for tok in q_tokens):
+                continue
+        gate = check_host(url, archive_root=archive_root) if url else {"status": "unknown", "host": ""}
+        acc_status = str(gate.get("status") or "unknown")
+        if af == "non_gated" and acc_status == "gated":
+            continue
+        if af not in {"all", "non_gated"} and acc_status != af:
+            continue
+        total_matched += 1
+        if len(matched) < cap:
+            rec: dict[str, Any] = {
+                "section": section,
+                "group": group,
+                "source": src_name,
+                "url": url,
+                "language": langs,
+                "notes": notes,
+                "access_status": acc_status,
+                "references": item.get("references") or [],
+            }
+            if gate.get("adapter_id"):
+                rec["adapter_id"] = gate["adapter_id"]
+            if gate.get("gate_type"):
+                rec["gate_type"] = gate["gate_type"]
+            if gate.get("portal"):
+                rec["portal"] = gate["portal"]
+            matched.append(rec)
+
+    res: dict[str, Any] = {
+        "adapter": "global-source-directory",
+        "directory_source": DANMUNZ_DIRECTORY_GIST,
+        "cache_path": str(cache_path),
+        "filters": {
+            "country": country,
+            "region": region,
+            "query": query,
+            "language": language,
+            "access_filter": af,
+        },
+        "total_matches": total_matched,
+        "returned": len(matched),
+        "results": matched,
+        "attributions": _resolve_directory_attributions(matched, metadata),
+        "note": (
+            "Directory entries are discovery leads curated across community repositories; respect each entry's "
+            "`access_status` (`open` vs `browser_only` vs `gated` vs `unknown`) and never batch-fetch `unknown` or `gated` URLs unattended."
+        ),
+    }
+    if include_guidance and isinstance(metadata.get("search_guidance"), dict):
+        sg = metadata["search_guidance"]
+        res["search_guidance"] = {
+            k: sg[k]
+            for k in ("selection", "reading_records", "finding_aids", "archival_file_titles", "military_unit_diaries", "archive_requests", "evidence_limits")
+            if k in sg
+        }
+    return res
+
+
 def _cognomix_slug(text: str) -> str:
     s = (text or "").strip().upper()
     s = re.sub(r"['\u2019`]", "_", s)
@@ -2559,6 +3305,16 @@ def format_brief_hints(
         )
         g_bits = [f"`{g['host']}` ({g['gate_type']})" for g in sorted_gated[:max_gated]]
         lines.append(f"- **Gated Hosts (SKIP / NEVER BYPASS):** {', '.join(g_bits)}")
+    if not res["open_archives"]:
+        cache_file = (
+            (archive_root / ".cache" / "open_archives" / DANMUNZ_CACHE_NAME)
+            if archive_root is not None
+            else (_open_archives_cache_dir() / DANMUNZ_CACHE_NAME)
+        )
+        if cache_file.is_file():
+            lines.append(
+                "- **Global Source Directory (116 countries cached):** run `genealogy open-archives discover --country \"<country>\"` to surface additional primary leads & attributions."
+            )
     return lines
 
 
@@ -2652,6 +3408,52 @@ def main(argv: list[str] | None = None) -> int:
     ams.add_argument("--year-to", type=int, default=None)
     ams.add_argument("--limit", type=int, default=25)
     ams.add_argument("--json", action="store_true")
+
+    c40 = sub.add_parser(
+        "us-census-1940",
+        help="Search Transcription Collective's open CC-BY-4.0 1940 U.S. Census (48 states + DC) & fetch NARA T627 S3 scans",
+    )
+    c40.add_argument("--list-states", action="store_true", help="List all 49 available state Parquet files and sizes")
+    c40.add_argument("--state", default="", help="2-letter state code or name (48 contiguous states + DC; excludes AK/HI/PR)")
+    c40.add_argument("--download-state", action="store_true", help="Download and cache this state's Parquet file offline")
+    c40.add_argument("--remote-parquet", action="store_true", help="Query Hugging Face Parquet directly via HTTPS (requires duckdb)")
+    c40.add_argument("--name", default="", help="Full or partial name tokens (all tokens matched case-insensitively)")
+    c40.add_argument("--surname", default="", help="Surname token filter")
+    c40.add_argument("--given", default="", help="Given-name token filter")
+    c40.add_argument("--county", default="", help="County substring filter")
+    c40.add_argument("--district", default="", help="Exact Enumeration District (e.g. 21-15)")
+    c40.add_argument("--age", type=int, default=None, help="Target age in 1940")
+    c40.add_argument("--age-tol", type=int, default=3, help="Age tolerance (+/- years, default 3)")
+    c40.add_argument("--birthplace", default="", help="Birthplace substring filter")
+    c40.add_argument("--city1935", default="", help="1935 residence city/county/state substring filter")
+    c40.add_argument("--occupation", default="", help="Occupation or industry substring filter")
+    c40.add_argument("--household-page", default="", help="Exact `page` path to fetch full household / page lines")
+    c40.add_argument("--household", default="", help="Optional household number filter when using --household-page")
+    c40.add_argument("--include-duplicates", action="store_true", help="Include double-photographed pages (excluded by default)")
+    c40.add_argument("--fetch-scan", default="", help="Download the primary NARA T627 JPEG scan for a `page` path")
+    c40.add_argument("--scan-dest", default="", help="Optional output path when using --fetch-scan")
+    c40.add_argument("--limit", type=int, default=25)
+    c40.add_argument("--json", action="store_true")
+
+    disc = sub.add_parser(
+        "discover",
+        help="Search Dan Munz's cached 116-country genealogy source directory with gatekeeper status & repository attributions",
+    )
+    disc.add_argument("--sync", action="store_true", help="Download/refresh the latest genealogy-sources-by-country.json into cache")
+    disc.add_argument("--country", default="", help="Country or territory filter (e.g. Germany, Italy, Poland, Croatia, United States)")
+    disc.add_argument("--region", default="", help="Regional/community group filter (e.g. Galicia, Habsburg, Jewish, passenger)")
+    disc.add_argument("--query", default="", help="Keyword filter across source title, notes, and URL")
+    disc.add_argument("--language", default="", help="Language filter (e.g. German, Italian, Polish, English)")
+    disc.add_argument(
+        "--access-filter",
+        default="all",
+        choices=("all", "open", "browser_only", "gated", "unknown", "non_gated"),
+        help="Filter results by live open_archives gatekeeper status",
+    )
+    disc.add_argument("--include-general", action="store_true", help="Include worldwide `general` resources alongside country/region hits")
+    disc.add_argument("--guidance", action="store_true", help="Include structured archival search_guidance (file titles, military diaries, finding aids)")
+    disc.add_argument("--limit", type=int, default=25)
+    disc.add_argument("--json", action="store_true")
 
     args = parser.parse_args(argv)
     if args.command == "ia-fulltext":
@@ -2776,6 +3578,110 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"  - [{h['date'] or '?'}] {h['newspaper']} p.{h['page'] or '?'} — {h['headline'] or '(no headline)'}")
             return 0
         print(f"Cached {res['cached_tarball']} ({res['size_mib']} MiB)")
+        return 0
+
+    if args.command == "us-census-1940":
+        res = query_us_census_1940(
+            state=args.state,
+            name=args.name,
+            surname=args.surname,
+            given=args.given,
+            county=args.county,
+            district=args.district,
+            age=args.age,
+            age_tol=args.age_tol,
+            birthplace=args.birthplace,
+            city1935=args.city1935,
+            occupation=args.occupation,
+            household_page=args.household_page,
+            household=args.household,
+            include_duplicates=args.include_duplicates,
+            list_states=args.list_states,
+            download_state=args.download_state,
+            remote_parquet=args.remote_parquet,
+            fetch_scan=args.fetch_scan,
+            scan_dest=args.scan_dest or None,
+            limit=args.limit,
+        )
+        if args.json:
+            print(json.dumps(res, indent=2, ensure_ascii=False))
+            return 0
+        if "saved_path" in res:
+            print(f"Saved NARA 1940 T627 scan ({res['bytes']} B): {res['saved_path']}\n  URL: {res['scan_url']}")
+            return 0
+        if "states" in res:
+            print(f"Open 1940 U.S. Census ({res['count']} state Parquets, {res['total_mib']} MiB total; excludes AK/HI/PR):")
+            for st in res["states"]:
+                print(f"  - {st['state'].upper()} ({st['name']}): {st['size_mib']} MiB")
+            return 0
+        if "cached_parquet" in res:
+            print(f"Cached 1940 Census {res['state_name']} ({res['size_mib']} MiB): {res['cached_parquet']}")
+            return 0
+        print(
+            f"Open 1940 U.S. Census [{res['state_name']}] via {res['backend']} "
+            f"({res['returned']} hit(s); OCR lead-only — verify primary scan):"
+        )
+        for h in res["hits"]:
+            print(
+                f"  - {h.get('name') or '?'} | {h.get('relation_std') or h.get('relation') or '?'}, "
+                f"age {h.get('age_years') if h.get('age_years') is not None else (h.get('age') or '?')}, "
+                f"bp {h.get('birthplace_std') or h.get('birthplace') or '?'} | "
+                f"{h.get('county') or '?'} ED {h.get('district') or '?'} hh {h.get('household') or '?'} line {h.get('line') or '?'}"
+            )
+            if h.get("occupation") or h.get("city1935"):
+                print(f"      occ: {h.get('occupation') or '-'} ({h.get('industry') or '-'}) | 1935: {h.get('city1935') or '-'} {h.get('state1935_std') or ''}".rstrip())
+            print(f"      scan: {h['scan_url']}")
+        print(f"Attribution: {res['attribution']}")
+        return 0
+
+    if args.command == "discover":
+        if args.sync and not any([args.country, args.region, args.query, args.language, args.include_general, args.guidance]):
+            info = sync_source_directory(refresh=True)
+            if args.json:
+                print(json.dumps(info, indent=2, ensure_ascii=False))
+                return 0
+            print(
+                f"Synced global source directory: {info['total_entries']} entries across "
+                f"{info['countries_or_territories']} countries/territories & {info['regional_and_community_groups']} regional groups\n"
+                f"  Cache: {info['cache_path']}"
+            )
+            return 0
+        res = discover_sources(
+            country=args.country,
+            region=args.region,
+            query=args.query,
+            language=args.language,
+            access_filter=args.access_filter,
+            include_general=args.include_general,
+            include_guidance=args.guidance,
+            sync=args.sync,
+            limit=args.limit,
+        )
+        if args.json:
+            print(json.dumps(res, indent=2, ensure_ascii=False))
+            return 0
+        print(
+            f"Global Source Directory ({res['total_matches']} match(es), showing {res['returned']}; "
+            f"access={res['filters']['access_filter']}):"
+        )
+        for item in res["results"]:
+            tag = item["access_status"].upper()
+            if item.get("gate_type"):
+                tag += f":{item['gate_type']}"
+            elif item.get("adapter_id"):
+                tag += f":{item['adapter_id']}"
+            langs = ", ".join(item["language"]) if item.get("language") else "?"
+            print(f"  - [{tag}] {item['source']} ({item['group']} | {langs}) — {item['url']}")
+            if item.get("notes"):
+                print(f"      {item['notes'][:180]}")
+        if res.get("attributions"):
+            print("Source Acknowledgments:")
+            for cr in res["attributions"]:
+                print(f"  - {cr}")
+        if res.get("search_guidance"):
+            print("Search Guidance:")
+            for k, v in res["search_guidance"].items():
+                print(f"  - {k}: {v}")
         return 0
 
     if args.command == "parse-links":

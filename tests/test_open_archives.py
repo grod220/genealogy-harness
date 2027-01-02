@@ -394,6 +394,212 @@ class TestOpenArchivesEngine(unittest.TestCase):
             issues_ok, _ = check_contribution.preverify_lint(delta_ok, root=root)
             self.assertFalse(any("unresolved uncertainty marker" in i for i in issues_ok), issues_ok)
 
+    def test_us_census_1940_adapter_offline(self) -> None:
+        # NARA S3 primary scans are open (exit 0) without OCR penalty; HF dataset URL is tagged OCR
+        scan_url = open_archives.nara_1940_scan_url("population-schedules/ca/marin-county/ed/21-15/m-t0627-00261-00102.jpg")
+        self.assertEqual(
+            scan_url,
+            "https://nara-1940-census.s3.us-east-2.amazonaws.com/population-schedules/ca/marin-county/ed/21-15/m-t0627-00261-00102.jpg",
+        )
+        nara_chk = open_archives.check_host(scan_url)
+        self.assertEqual(nara_chk["status"], "open")
+        self.assertEqual(nara_chk["adapter_id"], "us-census-1940-open")
+        self.assertIsNone(nara_chk.get("route_scope"))
+
+        hf_chk = open_archives.check_host("https://huggingface.co/datasets/trans-co/us-census")
+        self.assertEqual(hf_chk["status"], "open")
+        self.assertEqual(hf_chk.get("route_scope"), "ocr")
+
+        # Excluded territories fail loudly with an explicit explanation
+        for excluded in ("PR", "Puerto Rico", "Alaska", "hi"):
+            with self.subTest(excluded=excluded):
+                with self.assertRaises(ValueError) as ctx:
+                    open_archives.query_us_census_1940(state=excluded, name="Vance")
+                self.assertIn("48 contiguous", str(ctx.exception))
+
+        # --list-states parses HF tree JSON
+        fake_tree = json.dumps([
+            {"path": "1940_cleaned/people/nv.parquet", "size": 2_600_000},
+            {"path": "1940_cleaned/people/ca.parquet", "size": 162_900_000},
+            {"path": "1940_cleaned/people/README.md", "size": 120},
+        ])
+        listed = open_archives.query_us_census_1940(list_states=True, fetch_fn=lambda _u: fake_tree)
+        self.assertEqual(listed["count"], 2)
+        self.assertEqual([s["state"] for s in listed["states"]], ["ca", "nv"])
+
+        # SQL escaping prevents quote injection
+        sql, params = open_archives._build_us_census_1940_sql(
+            "'/tmp/ca.parquet'",
+            name_tokens=["o'connor"],
+            county="Marin",
+            district="",
+            age=40,
+            age_tol=2,
+            birthplace="Italy",
+            city1935="",
+            occupation="",
+            household_page="",
+            household="",
+            include_duplicates=False,
+            limit=10,
+        )
+        interp = open_archives._interpolate_sql_for_cli(sql, params)
+        self.assertIn("'%o''connor%'", interp)
+        self.assertIn("BETWEEN 38 AND 42", interp)
+
+        # Injected query returns OCR lead-only framing, scan_url, and CC BY 4.0 attribution
+        with tempfile.TemporaryDirectory() as tmp:
+            cache = Path(tmp)
+            fake_rows = [
+                {
+                    "page": "population-schedules/ca/marin-county/ed/21-15/m-t0627-00261-00102.jpg",
+                    "state": "ca",
+                    "county": "marin-county",
+                    "district": "21-15",
+                    "line": 12,
+                    "household": "44",
+                    "name": "vance arthur",
+                    "relation_std": "Head",
+                    "age_years": 41,
+                    "birthplace_std": "California",
+                    "occupation": "carpenter",
+                }
+            ]
+            res = open_archives.query_us_census_1940(
+                state="California",
+                surname="Vance",
+                age=40,
+                cache_dir=cache,
+                query_rows_fn=lambda _t, _q: fake_rows,
+            )
+            self.assertEqual(res["route_scope"], "ocr")
+            self.assertTrue(res["lead_only"])
+            self.assertIn("CC BY 4.0", res["attribution"])
+            self.assertEqual(res["returned"], 1)
+            self.assertTrue(res["hits"][0]["scan_url"].startswith("https://nara-1940-census.s3.us-east-2.amazonaws.com/"))
+
+            # --fetch-scan validates JPEG header and rejects disguised HTML
+            good_dest = cache / "good.jpg"
+            saved = open_archives.query_us_census_1940(
+                fetch_scan="population-schedules/ca/marin-county/ed/21-15/m-t0627-00261-00102.jpg",
+                scan_dest=good_dest,
+                download_fn=lambda _u, p: p.write_bytes(b"\xff\xd8\xff\xe0FAKEJPEG"),
+            )
+            self.assertEqual(saved["saved_path"], str(good_dest.resolve()))
+
+            bad_dest = cache / "bad.jpg"
+            with self.assertRaises(RuntimeError):
+                open_archives.query_us_census_1940(
+                    fetch_scan="population-schedules/ca/marin-county/ed/21-15/m-t0627-00261-00102.jpg",
+                    scan_dest=bad_dest,
+                    download_fn=lambda _u, p: p.write_bytes(b"<html><title>Just a moment...</title></html>"),
+                )
+
+    def test_global_source_directory_discover_and_attributions_offline(self) -> None:
+        fake_dir = {
+            "metadata": {
+                "counts": {"countries_or_territories": 2, "regional_and_community_groups": 1, "total_entries": 4},
+                "repositories": [
+                    {
+                        "url": "https://github.com/sliday/genealogy-research",
+                        "credit": "Maintainers and contributors of sliday/genealogy-research (https://github.com/sliday/genealogy-research)",
+                    },
+                    {
+                        "url": "https://mastergenealogist.org/",
+                        "credit": "Master Genealogist — creator and contributors (https://mastergenealogist.org/).",
+                    },
+                ],
+                "search_guidance": {
+                    "archival_file_titles": "Search file titles when records are not digitized.",
+                    "military_unit_diaries": "Use service records to pin unit before reading war diaries.",
+                    "finding_aids": "Directories locate records, not identity.",
+                },
+            },
+            "general": [
+                {
+                    "source": "FamilySearch",
+                    "url": "https://www.familysearch.org/",
+                    "language": ["English"],
+                    "notes": "Global genealogical records.",
+                    "references": ["https://github.com/sliday/genealogy-research/blob/main/refs.md#L1"],
+                }
+            ],
+            "regional_and_community": {
+                "Central and Eastern Europe": [
+                    {
+                        "source": "Archival File Title Guide",
+                        "url": "https://example.org/file-titles",
+                        "language": ["Russian"],
+                        "notes": "Search ancestor names in unindexed file titles.",
+                        "references": ["https://x.com/Uuuutya/status/2137940068425982159"],
+                    }
+                ]
+            },
+            "countries": {
+                "Czechia": [
+                    {
+                        "source": "DigiArchiv Trebon",
+                        "url": "https://digi.ceskearchivy.cz/",
+                        "language": ["Czech"],
+                        "notes": "South Bohemian parish registers.",
+                        "references": ["https://github.com/sliday/genealogy-research/blob/main/cz.md#L10"],
+                    },
+                    {
+                        "source": "Gated Example Archive",
+                        "url": "https://gallica.bnf.fr/",
+                        "language": ["Czech"],
+                        "notes": "Known gated host for test.",
+                        "references": ["https://mastergenealogist.org/master-genealogist.zip#L1"],
+                    },
+                ],
+                "Uruguay": [
+                    {
+                        "source": "Uruguay Civil Registry Guide",
+                        "url": "https://uruguay-civil.example.org/",
+                        "language": ["Spanish"],
+                        "notes": "Civil registration lookup.",
+                        "references": [],
+                    }
+                ],
+            },
+        }
+        payload = json.dumps(fake_dir)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cache = Path(tmp)
+            # Country alias ("Czech Republic" -> "Czechia"), gatekeeper cross-check, and attributions
+            res = open_archives.discover_sources(
+                country="Czech Republic",
+                access_filter="non_gated",
+                include_guidance=True,
+                cache_dir=cache,
+                fetch_fn=lambda _u: payload,
+            )
+            self.assertEqual(res["total_matches"], 1)
+            self.assertEqual(res["results"][0]["source"], "DigiArchiv Trebon")
+            self.assertEqual(res["results"][0]["access_status"], "open")
+            self.assertEqual(res["results"][0]["adapter_id"], "czech-regional-parish-archives")
+            self.assertTrue(any("sliday/genealogy-research" in c for c in res["attributions"]))
+            self.assertIn("archival_file_titles", res["search_guidance"])
+
+            # Gated filter isolates gallica.bnf.fr cleanly
+            gated = open_archives.discover_sources(country="Czechia", access_filter="gated", cache_dir=cache)
+            self.assertEqual(gated["total_matches"], 1)
+            self.assertEqual(gated["results"][0]["access_status"], "gated")
+            self.assertTrue(any("Master Genealogist" in c for c in gated["attributions"]))
+
+            # Regional search emits @Uuuutya credit
+            reg = open_archives.discover_sources(region="Eastern Europe", cache_dir=cache)
+            self.assertEqual(reg["total_matches"], 1)
+            self.assertTrue(any("@Uuuutya" in c for c in reg["attributions"]))
+
+            # format_brief_hints surfaces cached directory fallback when no built-in open adapter matches
+            fake_root = cache / "archive"
+            (fake_root / ".cache" / "open_archives").mkdir(parents=True)
+            (fake_root / ".cache" / "open_archives" / open_archives.DANMUNZ_CACHE_NAME).write_text(payload, encoding="utf-8")
+            hints = open_archives.format_brief_hints("Montevideo Uruguay", archive_root=fake_root)
+            self.assertTrue(any("open-archives discover" in h for h in hints), hints)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -62,7 +62,7 @@ Then open `~/my-family-archive` in **Antigravity, Claude Code, or Codex**—it r
 - `genealogy portals [preflight|configure|budget|start-session|record-usage]` — portal health, local subscriptions, and pacing
 - `genealogy subscriptions [status|check|recommend|configure|record-limit]` — AI subscription headroom caps (`90%` default), zero-credit-spillover guard, and cross-provider load balancing
 - `genealogy acquire` / `checkpoint` / `antenati` — register verified local archival scans (`verify-artifact` catches truncated PDF/TIFF/ZIP/images & disguised login HTML) & fetch open Italian Antenati IIIF registers
-- `genealogy open-archives [lookup|check|list|ia-fulltext|ia-address]` — discover free primary archives & IIIF/REST endpoints across 30+ countries and flag WAF/PoW-gated hosts
+- `genealogy open-archives [lookup|check|list|ia-fulltext|ia-address|us-census-1940|discover]` — discover free primary archives & IIIF/REST endpoints across 30+ countries (plus Dan Munz's syncable 116-country directory), query the CC-BY-4.0 full-count 1940 U.S. Census + NARA T627 S3 scans, and flag WAF/PoW-gated hosts
 - `genealogy check-updates [--file PATH|--url URL|--posts N] [--since-last --save-state]` — cross-reference newly added/updated FamilySearch collections against your open tasks, frontier ceilings, and deceased open leaves (with exact collection-ID matching, homonym guards, and date-range filtering)
 - `genealogy htr-search <dir> --term "..." [--known canary.csv]` — fuzzy multilingual HTR/OCR search over PAGE/ALTO XML, JSON & TXT with inline-gap matching (`[illegible]`), Latin/Slavic/German folding, and recall-canary testing
 - `genealogy scan-tools [audit-frames|spread|crop]` — audit scan sequences for missing/corrupt frames, stitch facing pages side-by-side, and cut provenance-linked crops with marked full-page context
@@ -82,7 +82,9 @@ Then open `~/my-family-archive` in **Antigravity, Claude Code, or Codex**—it r
 - [CONTRIBUTING.md](CONTRIBUTING.md) — Development workflow, testing, and zero-PII contribution rules
 
 ## Acknowledgments
-Evidence copy-chain (`independence_group`), multilingual HTR/OCR search heuristics, forensic artifact/GEDCOM baseline checks, historical dating tables, and blind A/B behavioral eval methodology were informed in part by [sliday/genealogy-research](https://github.com/sliday/genealogy-research) (MIT License).
+- Evidence copy-chain (`independence_group`), multilingual HTR/OCR search heuristics, forensic artifact/GEDCOM baseline checks, historical dating tables, and blind A/B behavioral eval methodology were informed in part by [sliday/genealogy-research](https://github.com/sliday/genealogy-research) (MIT License).
+- Global source discovery (`genealogy open-archives discover`) and archival file-title / military-diary research heuristics integrate [Dan Munz's `genealogy-sources-by-country.json`](https://gist.github.com/danmunz/85b7725536aed8730d5b7f25018d78c2) (preserving per-entry repository and contributor attributions).
+- Open 1940 U.S. Census discovery (`genealogy open-archives us-census-1940`) queries [Transcription Collective, *US Census: open readings of the handwritten pages*](https://huggingface.co/datasets/trans-co/us-census) (CC BY 4.0) paired with public-domain U.S. National Archives (RG 29, microfilm T627) scans.
 
 ## License
 MIT — see [LICENSE](LICENSE).
